@@ -2734,8 +2734,7 @@ void Qwen4::draft_step(int32_t token, int i) {
     copy2(r_, own, hc_dim_, nullptr, nullptr, 0, st_);
     // Final MTP head collapses 4 streams via nextn.hc_head_* then projects via shared output.weight
     gr_read(d_hc_head_, r_, xn_, xq_, nullptr, 1);
-    Dev head = output_;
-    head.n_out = Engine::draft_rows();
+    Dev head = draft_head_dev();   // output_, or the compact --draft-vocab-file head
     lin(head, xn_, logits_, 1, xq_);
     finish_logits(logits_, 1);
 }

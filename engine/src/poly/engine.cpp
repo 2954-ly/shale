@@ -32,6 +32,9 @@
 #endif
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/pdl.hpp"
+#include "strata/kernels/verify_kernels.hpp"
+#include "strata/quant/types.hpp"
+#include <fstream>
 #include "strata/platform/memory.hpp"
 
 #include "gguf_types.hpp"
@@ -3977,6 +3980,39 @@ void Engine::follow(int written) {
     }
 }
 
+// --draft-vocab-file FILE: a frequency-selected draft vocabulary, not the first N ids.  Gather exactly those
+// rows of output_ into a private compact head; the main output_ stays untouched for sampling.  The file is
+// int32 little-endian token ids in draft-head order.  This is the implementation of research/PATCH-SPEC.md B.
+void Engine::build_draft_vocab_head() {
+    if (opt_.draft_vocab_file.empty()) return;
+    std::ifstream f(opt_.draft_vocab_file, std::ios::binary | std::ios::ate);
+    if (!f) throw std::runtime_error("--draft-vocab-file: cannot open " + opt_.draft_vocab_file);
+    const std::streamoff bytes = f.tellg();
+    if (bytes <= 0 || bytes % 4 != 0) throw std::runtime_error("--draft-vocab-file: not int32 ids");
+    const size_t n = (size_t) bytes / 4;
+    std::vector<int32_t> ids(n);
+    f.seekg(0);
+    f.read((char*) ids.data(), bytes);
+    if (!f) throw std::runtime_error("--draft-vocab-file: read failed");
+    for (int32_t id : ids)
+        if (id < 0 || id >= n_vocab_) throw std::runtime_error("--draft-vocab-file: token id outside the vocabulary");
+    const size_t row = strata::quant::row_bytes((int) output_.type, n_embd_);
+    if (row == 0 || output_.p == nullptr) throw std::runtime_error("--draft-vocab-file: output head has no usable rows");
+    draft_ids_ = std::move(ids);
+    draft_head_ = output_;
+    draft_head_.n_in = n_embd_;
+    draft_head_.n_out = (int) draft_ids_.size();
+    draft_head_.p = dmalloc(row * draft_ids_.size() + 256, "the draft head subset");
+    draft_ids_dev_ = (int32_t*) dmalloc(draft_ids_.size() * sizeof(int32_t), "the draft vocabulary map");
+    h2d(draft_ids_dev_, draft_ids_.data(), draft_ids_.size() * sizeof(int32_t));
+    kernels::gather_rows((const uint8_t*) output_.p, (int64_t) row, draft_ids_dev_, draft_ids_.size(),
+                         (uint8_t*) draft_head_.p, cs(st_));
+    ck(cudaStreamSynchronize(cs(st_)), "the draft head gather");
+    std::fprintf(stderr, "strata-poly: draft-vocab-file %s: %zu rows, %.1f MiB, compact head %d/%d\n",
+                 opt_.draft_vocab_file.c_str(), draft_ids_.size(),
+                 (double) (row * draft_ids_.size()) / 1048576.0, (int) draft_ids_.size(), n_vocab_);
+}
+
 void Engine::load(const Options& o) {
 #if defined(STRATA_GPU_METAL)
     gpu::metal::set_optimize(o.metal_optimize);
@@ -4206,6 +4242,7 @@ void Engine::load(const Options& o) {
     if (opt_.window == 0) opt_.window = recurrent_floats() == 0 || snaps_spread() ? 8 : 4;
     opt_.window = std::min({opt_.window, opt_.prompt_batch, opt_.max_context});
     load_block_drafter();
+    if (!own_blocks()) build_draft_vocab_head();   // --draft-vocab-file: MTP's compact head, before the expert cache
     // A model that guesses its own block runs every layer for it, so on one card.  Off unless STRATA_BLOCK_GUESS=1:
     // a call of a few tokens costs about as much more as it has tokens, each with experts of its own, and the block is
     // one more such call a round.  With every expert on an RTX PRO 6000 Clover wrote 157 tokens/s after a 30K prompt
@@ -10256,8 +10293,7 @@ void Engine::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeli
     if (moe(L, n_layer_, n)) moe_add(n);
     axpy(fo_, 1.f, x, n * n_embd_, true, st_);
     rms_norm(x, fp(d_head_), step_h_, n_embd_, n, rms_eps_, st_);
-    Dev head = output_;   // the matrix's first rows are the common tokens'
-    head.n_out = draft_rows();
+    Dev head = draft_head_dev();   // output_, or the compact --draft-vocab-file head
     lin(head, step_h_, wlogits_, n);
     finish_logits(wlogits_, n);
     for (int r = 0; r < n; ++r) likeliest(wlogits_ + (size_t) r * head.n_out, head.n_out, out + r, st_);
@@ -10293,7 +10329,7 @@ void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* 
             hold(rows[r].seq);
             ahead_pos_ = rows[r].pos;
             ahead_tok_ = toks[r];
-            guesses[of[r]] = h_guesses_[r].token;
+            guesses[of[r]] = draft_real_id(h_guesses_[r].token);   // compact index -> real token id
         }
     }
     hold(home);
@@ -11257,8 +11293,7 @@ void Engine::draft_step(int32_t token, int i) {
     if (moe(L, n_layer_, 1)) moe_add(1);
     axpy(fo_, 1.f, x, n_embd_, true, st_);
     rms_norm(x, fp(d_head_), own, n_embd_, 1, rms_eps_, st_);
-    Dev head = output_;   // the matrix's first rows are the common tokens'
-    head.n_out = draft_rows();
+    Dev head = draft_head_dev();   // output_, or the compact --draft-vocab-file head
     lin(head, own, logits_, 1);
     finish_logits(logits_, 1);
 }
@@ -11282,13 +11317,13 @@ void Engine::guess_block(int32_t token) {
         throw;
     }
     block_pass_ = false;
-    Dev head = output_;   // the matrix's first rows are the common tokens'
-    head.n_out = draft_rows();
+    Dev head = draft_head_dev();   // output_, or the compact --draft-vocab-file head
     output_rows(1, n - 1, xn_);
     lin(head, xn_, wlogits_, n - 1);
     finish_logits(wlogits_, n - 1);
     for (int r = 0; r < n - 1; ++r) likeliest(wlogits_ + (size_t) r * head.n_out, head.n_out, h_block_ + r, st_);
     ck(cudaStreamSynchronize(cs(st_)), "draft");
+    for (int r = 0; r < n - 1; ++r) h_block_[r].token = draft_real_id(h_block_[r].token);
     block_n_ = n - 1;
 }
 
@@ -11308,8 +11343,9 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
     draft_step(token, i);
     // The guess and its probability are found on the card.  On the host a vocabulary's softmax takes up to 2 ms
     // where the block is unsure, four times what the block takes.
-    likeliest(logits_, draft_rows(), h_guess_, st_);
+    likeliest(logits_, draft_head_rows(), h_guess_, st_);
     ck(cudaStreamSynchronize(cs(st_)), "draft");
+    h_guess_->token = draft_real_id(h_guess_->token);   // compact index -> real token id
     if (i == 0) {
         ahead_pos_ = pos_;
         ahead_tok_ = token;

@@ -133,6 +133,7 @@ struct Options {
     bool draft = true;            ///< run the block that guesses ahead, when there is one and window is above 1
     int draft_vocab = -1;         ///< the guesses come from the vocabulary's first this many tokens; 0: all of it;
                                   ///< -1: as many as the architecture's vocabulary has in order of use (guess_vocab())
+    std::string draft_vocab_file; ///< --draft-vocab-file FILE: int32 ids, a frequency-selected draft head (not first N)
     std::string draft_model;      ///< a file of the same model to take that block from, when the model's has none;
                                   ///< for an architecture that guesses with a model of its own, that model's file
     int tail_skip = 0;            ///< a routed expert outside VRAM that every token of a call ranks this far down or
@@ -282,8 +283,25 @@ public:
     /// The rows of the output a guess is picked from.  A guess that is never right costs a window's place and no
     /// token, so the rare tokens may be left out, where the vocabulary has the common ones first.
     int draft_rows() const {
+        if (!draft_ids_.empty()) return (int) draft_ids_.size();   // --draft-vocab-file: compact head rows
         const int v = opt_.draft_vocab >= 0 ? opt_.draft_vocab : guess_vocab();
         return v > 0 ? std::min(v, n_vocab_) : n_vocab_;
+    }
+    /// The MTP draft head: the main output_ unless --draft-vocab-file gathered a separate compact copy.
+    Dev draft_head_dev() const {
+        if (!draft_head_.p) {
+            Dev h = output_;
+            h.n_out = draft_rows();
+            return h;
+        }
+        Dev h = draft_head_;
+        h.n_out = (int) draft_ids_.size();
+        return h;
+    }
+    int draft_head_rows() const { return draft_head_.p ? (int) draft_ids_.size() : draft_rows(); }
+    /// The real token id of a compact draft-head index (unchanged without a map).
+    int32_t draft_real_id(int32_t i) const {
+        return draft_ids_.empty() || i < 0 || i >= (int32_t) draft_ids_.size() ? i : draft_ids_[(size_t) i];
     }
     int n_embd() const { return n_embd_; }
     int max_context() const { return opt_.max_context; }
@@ -1194,6 +1212,10 @@ protected:
 
     std::vector<Layer> layers_;   ///< the model's, and after them the draft block
     Dev out_norm_, output_;
+    Dev draft_head_;                 ///< --draft-vocab-file: output_'s selected rows, gathered once (empty: use output_)
+    std::vector<int32_t> draft_ids_;  ///< compact draft-head row -> real token id
+    int32_t* draft_ids_dev_ = nullptr;///< the same ids on the card, only for gather_rows() at load
+    void build_draft_vocab_head();    ///< load: read --draft-vocab-file and gather the rows
     bool draft_ = false;
     bool block_layer_ = false;    ///< what guesses ahead is a block after the model's layers (layers_' last)
     bool block_guess_ = false;    ///< the model guesses a window's tokens itself, in a block (block_mask())
