@@ -53,6 +53,26 @@ void copy_rows(void* dst, size_t dpitch, const void* src, size_t spitch, size_t 
     ck(cudaMemcpy(dst, src, n * width, kind), what);
 }
 
+// RTX 20-series decode on Qwen4 is dominated by dynamic MTP/draft/top-k paths.  The
+// per-layer recordings still capture correctly, but the capture/instantiate cost and
+// the graph/direct boundary lose to plain launches on sm_75.  Default to direct
+// launches there; STRATA_QWEN4_GRAPHS=1 restores the generic behaviour explicitly.
+int qwen4_graphs_env() {
+    const char* v = std::getenv("STRATA_QWEN4_GRAPHS");
+    return v && *v ? std::atoi(v) : -1;
+}
+
+bool qwen4_sm75() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    int dev = 0;
+    cudaDeviceProp p{};
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&p, dev) != cudaSuccess) return false;
+    return p.major == 7 && p.minor == 5;
+#else
+    return false;
+#endif
+}
+
 }  // namespace
 
 void Qwen4::begin_pass() {
@@ -91,6 +111,15 @@ void Qwen4::check_draft_block() {
 }
 
 void Qwen4::load_geometry() {
+    const int graphs_env = qwen4_graphs_env();
+    if (graphs_env >= 0) {
+        opt_.graphs = graphs_env != 0;
+    } else if (qwen4_sm75() && opt_.graphs) {
+        opt_.graphs = false;
+        std::fprintf(stderr,
+                     "strata-poly: Qwen4 sm_75: CUDA graphs off by default "
+                     "(STRATA_QWEN4_GRAPHS=1 restores them)\n");
+    }
     gdn_mma_.capture_request();
     load_shape();
     auto find = [&](const char* key) { return meta_in(*gg_, key); };
