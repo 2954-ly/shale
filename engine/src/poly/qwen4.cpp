@@ -1861,10 +1861,17 @@ void Qwen4::attn_run_stream(Block& B, int il, int64_t pos, int n) {
         lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, nullptr);
         idx_store_pool(B, pos, n);
     }
-    lin(B.wq, xn_, qg_, n, xq_);
+    // Batch q/k/v of one layer into one native_mmvq_many launch (each matrix keeps its own call's bits).
+    bool qkv_done = false;
+    {
+        const Dev* ws3[3] = {&B.wq, &B.wk, &B.wv};
+        float* ys3[3] = {qg_, kraw_, v_};
+        qkv_done = lin_mixed(ws3, ys3, 3, n);
+    }
+    if (!qkv_done) lin(B.wq, xn_, qg_, n, xq_);
     head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
                    st_, nullptr, axes, sections_, nullptr);
-    attn_store(B, pos, n);
+    attn_store(B, pos, n, qkv_done);
     if (B.idx_block > 0 && pos + n > qsa_dense_limit(B.idx_block)) {
         head_norm_rope(idx_qraw_, idx_dim_, fp(B.idx_q_norm), idx_q_, idx_dim_, idx_heads_, n_rot_, theta_scale_,
                        first, n, rms_eps_, st_, nullptr, axes, sections_, nullptr);
@@ -1974,7 +1981,14 @@ void Qwen4::attn_basinkv(Block& B, int, int64_t pos, int n) {
     const int32_t* axes = turns(pos, n, &first);
     const bool graph_cap = recording_ && !direct_;
     const long long* at = graph_cap ? at_ : nullptr;
-    lin(B.wq, xn_, qg_, n, xq_);
+    // Batch q/k/v of one layer into one native_mmvq_many launch (each matrix keeps its own call's bits).
+    bool qkv_done = false;
+    {
+        const Dev* ws3[3] = {&B.wq, &B.wk, &B.wv};
+        float* ys3[3] = {qg_, kraw_, v_};
+        qkv_done = lin_mixed(ws3, ys3, 3, n);
+    }
+    if (!qkv_done) lin(B.wq, xn_, qg_, n, xq_);
     head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
                    st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
 
@@ -1984,7 +1998,7 @@ void Qwen4::attn_basinkv(Block& B, int, int64_t pos, int n) {
 
     if (graph_cap) {
         if (n != 1) throw std::logic_error("BasinKV graph capture supports single-token decode only");
-        attn_store(B, pos, 1);
+        attn_store(B, pos, 1, qkv_done);
         const long long* d_epos = basinkv_->d_eff_pos(B.basin_layer);
         const int eff_room = pos < res ? std::min({room(1), res, opt_.max_context}) : std::min(res, opt_.max_context);
         const int64_t bucket_pos = pos < res ? pos : (int64_t) res - 1;
@@ -1995,7 +2009,7 @@ void Qwen4::attn_basinkv(Block& B, int, int64_t pos, int n) {
                    d_epos, eff_room, 0, Kvq8{}, Kvq8{}, nullptr, score_floats_);
         basinkv_->submit_lookahead_graph_f32(B.basin_layer, q_, st_);
     } else if (n == 1) {
-        attn_store(B, pos, 1);
+        attn_store(B, pos, 1, qkv_done);
         const int64_t epos = basinkv_->effective_pos(pos);
         if (!(fdec_ && epos >= fdec_from_ &&
               fdec_f16(q_, hk, hv, epos, 1, nullptr, 0, att_, head_dim_, n_head_, n_kv_, attn_scale_, score_,
@@ -2004,7 +2018,7 @@ void Qwen4::attn_basinkv(Block& B, int, int64_t pos, int n) {
                    nullptr, 0, 0, Kvq8{}, Kvq8{}, nullptr, score_floats_);
         basinkv_->submit_lookahead_f32(B.basin_layer, q_, st_);
     } else if (pos + n <= res) {
-        attn_store(B, pos, n);
+        attn_store(B, pos, n, qkv_done);
         if (n >= kStageRows) {
             if (!(fattn_ && fattn_f16(q_, hk, hv, pos, n, att_, head_dim_, n_head_, n_kv_, attn_scale_, score_,
                                       score_floats_, st_)))
@@ -2019,7 +2033,7 @@ void Qwen4::attn_basinkv(Block& B, int, int64_t pos, int n) {
     } else if (n < kStageRows && (windowed_ || in_keep_replay_)) {
         // Long-context speculative decoding window / keep replay: compute K/V once, then step by contiguous
         // block segments so every token attends over the zero-hole sparse hot slab with exact causal ordering.
-        lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+        if (!qkv_done) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
         head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_,
                        st_, nullptr, axes, sections_, nullptr);
         const int blk_sz = basinkv_->config().block_size;
@@ -2049,7 +2063,7 @@ void Qwen4::attn_basinkv(Block& B, int, int64_t pos, int n) {
     } else {
         // Long-context prefill chunk (including prompt tail 1 < n < kStageRows): exact chunked online softmax
         // over materialized host KV + prime sparse working set with the final prompt query for decode token 0.
-        attn_store(B, pos, n);
+        attn_store(B, pos, n, qkv_done);
         attn_basinkv_exact(B, pos, n, q_, att_);
         const float* q_last = q_ + (size_t) (n - 1) * (size_t) n_head_ * (size_t) head_dim_;
         const int prime_cap = std::min(64, basinkv_->config().sparse_blocks);
@@ -2201,8 +2215,17 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
         }
     }
 
-    lin(B.wq, xn_, qg_, n, xq_);
-    lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+    // Batch q/k/v of one layer into one native_mmvq_many launch (each matrix keeps its own call's bits).
+    bool qkv_done = false;
+    {
+        const Dev* ws3[3] = {&B.wq, &B.wk, &B.wv};
+        float* ys3[3] = {qg_, kraw_, v_};
+        qkv_done = lin_mixed(ws3, ys3, 3, n);
+    }
+    if (!qkv_done) {
+        lin(B.wq, xn_, qg_, n, xq_);
+        lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+    }
 
     // Check if any sequence exceeds idx_top_k_ (requiring QSA sparse path).
     bool any_sparse = false;
@@ -2362,6 +2385,17 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
         q4_moe_combine_gr_write(r_, fo_, sg_, d_, d_wts_, moe_left_scale_, d_ids_, gr_inj_ffn_,
                                 tap_dst, tap_stride, n_embd_, n_used_, hc_, n, st_);
     } else {
+        // CUDA parity with the Metal path: when nothing between this layer's tail and the next layer's
+        // head reads r_, defer the residual write into that head's gr_read_after_write so its norm kernel
+        // performs the write in registers (bitwise: q4_gr_norm_kernel<WRITE_PREV> does r = fmaf(fo, gw, r)
+        // exactly as q4_gr_write does), saving one launch and one r_ round-trip per layer.
+        const bool can_defer = !opt_.dump && il + 1 < hi_ && !blocks_[(size_t) (il + 1)].has_ple &&
+                               !(df2_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size() &&
+                                 df2_tap_slot_[(size_t) il] >= 0);
+        if (can_defer) {
+            gr_deferred_write_ = true;
+            return;
+        }
         q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, n, st_);
     }
 #endif
