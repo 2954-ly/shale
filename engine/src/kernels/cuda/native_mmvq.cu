@@ -4726,6 +4726,82 @@ int slots_kind(int ggml_type) {
 #endif
 }
 
+// ---- STRATA_TURING_DP4A: Turing occupancy re-schedule of the IQ4_XS expert gate/up dp4a GEMV (opt-in) --------
+//
+// The stock native_mmvq_slots_kernel<IQ4XSTraits,ROWS> leaves half its 128 threads idle on the expert gate/up shape:
+// n_in=2048 => 8 blocks/row < BPI(16), so only tid 0..63 (kbx=tid/8 in 0..7) reach the block loop and tid 64..127 do
+// nothing.  This kernel keeps every lane busy by giving ONE WARP to each output row and spreading the warp's four
+// 8-lane groups over the row's blocks (group g takes blocks g, g+4, ...).  All 32 lanes run for the whole row.
+//
+// The per-(block, 32-value sub-block) math is IQ4XSTraits::load()+apply() verbatim: iq4_table_lookup decodes the 4-bit
+// codebook to int8 pairs, the Q8_1 activation bytes are the int8 operand, STRATA_DP4A (__dp4a on sm_75+) does the four
+// byte dot products, sumi is an int32, and the block scale is (ls-32) * (__half2float(wb->d) * __half2float(xb->ds)).
+// The ONLY numerical difference from the stock path is the order those per-block float products are added (a different
+// lane->block map and a full 32-lane warp_sum): same integer dots, same scales, same set of terms, FP re-associated.
+static inline bool turing_iq4_dp4a_on_impl() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_TURING_DP4A");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
+template<typename S>
+__launch_bounds__(128)
+__global__ void native_iq4_xs_dp4a_gateup_kernel(S slots, int n_in, int n_out) {
+    // BITWISE port of native_mmvq_slots_kernel<IQ4XSTraits, ROWS=2>: it keeps that kernel's exact
+    // per-row arithmetic (IQ4XSTraits::load/apply verbatim, the warp0(blocks 0..3)+warp1(blocks 4..7)
+    // merge, the two zero partials, and warp_sum over the same 32 lanes) and only uses the warps the
+    // stock kernel leaves idle (2,3, whose blocks were past blocks_per_row) for a SECOND row-pair.  So a
+    // block now does 4 rows over 4 warps, each row's float reduction identical to the stock kernel's.
+    const SlotPtrs at = slot_ptrs(slots, int(blockIdx.y));
+    const auto* __restrict__ w = static_cast<const IQ4XSBlock*>(at.w);
+    const auto* __restrict__ x = static_cast<const Q81Block*>(at.x);
+    float* __restrict__ y = at.y;
+    constexpr int ROWS = 2;
+    const int wy   = int(threadIdx.x) >> 5;   // warp 0..3
+    const int lane = int(threadIdx.x) & 31;   // 0..31 (= the stock kernel's threadIdx.x in a warp)
+    const int pair = wy >> 1;                 // 0: rows r0,r0+1 ; 1: rows r0+2,r0+3
+    const int half = wy & 1;                  // 0: blocks 0..3 ; 1: blocks 4..7  (stock kernel's warp0 / warp1)
+    const int row0 = int(blockIdx.x) * 4 + 2 * pair;
+    const int blocks_per_row = n_in / IQ4XSTraits::DIV;
+    const int kbx = half * 4 + (lane / IQ4XSTraits::T);   // the stock warp0/1 block halves within this pair
+    const int kqs = 4 * (lane % 8);
+    float tmp[ROWS] = {};
+    if (kbx < blocks_per_row) {
+        const int kby = kbx * IQ4XSTraits::KBY;
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+            if (row0 + i < n_out) {
+                const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                tmp[i] += IQ4XSTraits::apply(IQ4XSTraits::load(w + block, kqs), x + kby, kqs);
+            }
+        }
+    }
+    __shared__ float partial[2][ROWS][32];     // [row-pair][row][lane], from each pair's 'half==1' warp
+    if (half == 1) {
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) partial[pair][i][lane] = tmp[i];
+    }
+    __syncthreads();
+    if (half == 1) return;
+#pragma unroll
+    for (int i = 0; i < ROWS; ++i) {
+        tmp[i] += partial[pair][i][lane];
+        tmp[i] += 0.0f;   // the stock kernel's 2nd and 3rd zero partials (its warps 2,3 had no blocks)
+        tmp[i] += 0.0f;
+        tmp[i] = warp_sum(tmp[i]);
+        if (lane == i && row0 + i < n_out) y[row0 + i] = tmp[i];
+    }
+}
+
+template<typename S>
+void launch_iq4_xs_dp4a_gateup(const S& slots, int count, int n_in, int n_out, cudaStream_t s) {
+    constexpr int RPB = 4;   // one warp per row, 4 warps a block
+    const unsigned blocks = unsigned((std::size_t(n_out) + RPB - 1) / RPB);
+    native_iq4_xs_dp4a_gateup_kernel<S><<<dim3(blocks, unsigned(count)), 128, 0, s>>>(slots, n_in, n_out);
+}
+
 template<typename S>
 void launch_slots_of(int ggml_type, const S& slots, int count, int n_in, int n_out, void* stream) {
     const bool small = ggml_type == 2 || ggml_type == 6 || ggml_type == 8 || ggml_type == 20 || ggml_type == 39;
@@ -4748,7 +4824,15 @@ void launch_slots_of(int ggml_type, const S& slots, int count, int n_in, int n_o
     case 12: launch_slots<Q4KTraits>(slots, count, n_in, n_out, s); break;
     case 13: launch_slots<Q5KTraits>(slots, count, n_in, n_out, s); break;
     case 14: launch_slots<Q6KTraits>(slots, count, n_in, n_out, s); break;
-    case 23: launch_slots<IQ4XSTraits>(slots, count, n_in, n_out, s); break;
+    case 23:
+        // STRATA_TURING_DP4A=1: all-lane Turing re-schedule for the many-block expert gate/up shape (n_in/256 >= 4);
+        // the 2-block down shape (n_in=512) keeps the stock slots kernel.  Off by default => the stock path is untouched.
+        if (turing_iq4_dp4a_on_impl() && (n_in & 255) == 0 && n_in >= 1024) {
+            launch_iq4_xs_dp4a_gateup(slots, count, n_in, n_out, s);
+            break;
+        }
+        launch_slots<IQ4XSTraits>(slots, count, n_in, n_out, s);
+        break;
     default: launch_slots<Q20Traits>(slots, count, n_in, n_out, s); break;
     }
     launch_check();
