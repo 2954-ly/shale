@@ -1271,7 +1271,12 @@ struct I8mCard {
 #if defined(__HIPCC__)
 std::atomic<bool> i8m_turing{true};
 #else
-std::atomic<bool> i8m_turing{false};
+// STRATA_PF_I8MMA_TURING=1 enables the int8 prompt kernel on Turing (sm_75, m8n8k16), where it is off by default.
+// Read at static init so i8m_card() (which caches `on` per device) sees it; unset keeps the original off behaviour.
+std::atomic<bool> i8m_turing{ [] {
+    const char* v = std::getenv("STRATA_PF_I8MMA_TURING");
+    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+}() };
 #endif
 
 // the current card: int8 tensor cores in the code it runs (Ampere's, or Turing's when asked), and the shared memory
