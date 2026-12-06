@@ -1323,35 +1323,13 @@ q4_gr_down_q8_kernel(const Q80B* __restrict__ w, const QB* xn_xq,
     for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
 
     const int n_pairs = nb << 2;  // 4 VDR=2 pairs per Q8_0 block (exact small_q8_dot layout)
-    // Software double-buffer: keep the next pair's Q8_0 block in registers while the
-    // current one feeds the dp4a chain.  sm_75 has no cp.async; this is the only useful
-    // prefetch level here (the weight is much larger than the 64 KiB shared memory).
-    // The loop order and every arithmetic operation stay exactly as they were.
-    constexpr int kPf = 2;
-    int pf_v0[kPf], pf_v1[kPf];
-    float pf_dw[kPf];
-    const auto load_pair = [&](int pp, int slot) {
-        const int b = pp >> 2;
-        const int iqs = (pp & 3) << 1;
-        const Q80B* wb = wrow + b;
-        pf_v0[slot] = load_int_b2(wb->qs, iqs);
-        pf_v1[slot] = load_int_b2(wb->qs, iqs + 1);
-        pf_dw[slot] = __half2float(wb->d);
-    };
-#pragma unroll
-    for (int j = 0; j < kPf; ++j) {
-        const int pp = tid + j * 128;
-        if (pp < n_pairs) load_pair(pp, j);
-    }
-    int slot = 0;
-    for (int p = tid; p < n_pairs; p += 128, slot = (slot + 1) % kPf) {
-        const int v0 = pf_v0[slot];
-        const int v1 = pf_v1[slot];
-        const float dw = pf_dw[slot];
-        const int pn = p + kPf * 128;
-        if (pn < n_pairs) load_pair(pn, slot);
+    for (int p = tid; p < n_pairs; p += 128) {
         const int b = p >> 2;
         const int iqs = (p & 3) << 1;
+        const Q80B* wb = wrow + b;
+        const int v0 = load_int_b2(wb->qs, iqs);
+        const int v1 = load_int_b2(wb->qs, iqs + 1);
+        const float dw = __half2float(wb->d);
 #pragma unroll
         for (int t = 0; t < MAX_T; ++t) {
             if (t < rows) {
