@@ -120,6 +120,13 @@ void Qwen4::load_geometry() {
                      "strata-poly: Qwen4 sm_75: CUDA graphs off by default "
                      "(STRATA_QWEN4_GRAPHS=1 restores them)\n");
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (qwen4_sm75() && std::getenv("STRATA_Q8_V70") == nullptr) {
+        setenv("STRATA_Q8_V70", "1", 0);
+        std::fprintf(stderr, "strata-poly: Qwen4 sm_75: Q8_0 V70 unrolled GEMV on by default "
+                             "(STRATA_Q8_V70=0 disables it)\n");
+    }
+#endif
     gdn_mma_.capture_request();
     load_shape();
     auto find = [&](const char* key) { return meta_in(*gg_, key); };

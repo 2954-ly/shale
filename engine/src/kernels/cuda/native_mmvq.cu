@@ -1840,7 +1840,7 @@ __global__ void q8_v70_kernel(const typename F::Block* __restrict__ w, const Q81
                               int n_in, int n_out) {
     static_assert(F::BPI == 32 && F::T == 4, "the Q8_0 traits' thread layout");
     static_assert(NCOLS >= 2 && NCOLS <= 4 && NIT >= 2 && NIT <= 8, "q8_v70_launch's instantiations");
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 700
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 700 && __CUDA_ARCH__ != 750
     (void) w; (void) x; (void) y; (void) n_in; (void) n_out;
 #else
     constexpr int ROWS = 2;
@@ -1896,7 +1896,7 @@ bool q8_v70_on() {
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        per_dev[dev] = ok && maj == 7 && mnr == 0 ? 2 : 1;
+        per_dev[dev] = ok && maj == 7 && (mnr == 0 || mnr == 5) ? 2 : 1;
         if (per_dev[dev] == 2) std::fprintf(stderr, "strata: STRATA_Q8_V70=1: the unrolled Q8_0 GEMV for 2-4 columns on CUDA%d "
                                                     "(bitwise the default kernel)\n", dev);
     }
