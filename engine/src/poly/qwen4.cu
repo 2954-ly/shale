@@ -1239,13 +1239,13 @@ q4_swiglu_clamp_q8_1_kernel(const float* gate, const float* up,
 
 // ---- 6B. Fused GR Down(+Inject) + SiLU(/hc) + Q8_1 Quantization ----
 
-template <int MAX_T, bool QUANT>
+template <int MAX_T, bool QUANT, int WARPS = 4>
 __device__ __forceinline__ void gr_down_epilogue(float (&acc)[MAX_T], int r, int hc_lr, int hc, int rows,
                                                  float* __restrict__ lo, QB* __restrict__ lo_xq,
                                                  float* __restrict__ inject, unsigned* __restrict__ q8_cnt) {
     // Match native_mmvq's exact reduction order: sum warps 1..3 into warp 0 per lane FIRST, then warp_sum across lanes.
     // This makes Q8_0 and Q6_K down projections bit-for-bit identical to native_mmvq.
-    __shared__ float part[3][MAX_T][32];
+    __shared__ float part[WARPS - 1][MAX_T][32];
     __shared__ float s_out[MAX_T];
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -1263,9 +1263,8 @@ __device__ __forceinline__ void gr_down_epilogue(float (&acc)[MAX_T], int r, int
         for (int t = 0; t < MAX_T; ++t) {
             if (t < rows) {
                 float v = acc[t];
-                v += part[0][t][lane];
-                v += part[1][t][lane];
-                v += part[2][t][lane];
+#pragma unroll
+                for (int l = 0; l < WARPS - 1; ++l) v += part[l][t][lane];
                 v = warp_sum(v);
                 if (lane == 0) s_out[t] = v;
             }
@@ -1299,15 +1298,15 @@ __device__ __forceinline__ void gr_down_epilogue(float (&acc)[MAX_T], int r, int
         if (!is_last) return;
         __threadfence();
         const int g0 = r & ~31;
-        for (int t = warp; t < rows; t += 4) {
+        for (int t = warp; t < rows; t += WARPS) {
             const float y = *reinterpret_cast<const volatile float*>(lo + (size_t) t * hc_lr + g0 + lane);
             q8_put(lo_xq + (size_t) t * (hc_lr >> 5), g0 + lane, y);
         }
     }
 }
 
-template <int MAX_T, bool QUANT>
-__global__ void __launch_bounds__(128)
+template <int MAX_T, bool QUANT, int WARPS = 4>
+__global__ void __launch_bounds__(WARPS * 32)
 q4_gr_down_q8_kernel(const Q80B* __restrict__ w, const QB* xn_xq,
                      float* lo, QB* lo_xq,
                      float* inject, unsigned* q8_cnt,
@@ -1323,7 +1322,7 @@ q4_gr_down_q8_kernel(const Q80B* __restrict__ w, const QB* xn_xq,
     for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
 
     const int n_pairs = nb << 2;  // 4 VDR=2 pairs per Q8_0 block (exact small_q8_dot layout)
-    for (int p = tid; p < n_pairs; p += 128) {
+    for (int p = tid; p < n_pairs; p += WARPS * 32) {
         const int b = p >> 2;
         const int iqs = (p & 3) << 1;
         const Q80B* wb = wrow + b;
@@ -1341,7 +1340,7 @@ q4_gr_down_q8_kernel(const Q80B* __restrict__ w, const QB* xn_xq,
             }
         }
     }
-    gr_down_epilogue<MAX_T, QUANT>(acc, r, hc_lr, hc, rows, lo, lo_xq, inject, q8_cnt);
+    gr_down_epilogue<MAX_T, QUANT, WARPS>(acc, r, hc_lr, hc, rows, lo, lo_xq, inject, q8_cnt);
 }
 
 template <int MAX_T, bool QUANT>
@@ -2051,10 +2050,10 @@ template <int MAX_T>
 void launch_gr_down_q8(const void* w, const void* xn_xq, float* lo, void* lo_xq, float* inject, unsigned* q8_cnt,
                        int n_out, int hc_dim, int hc_lr, int hc, int rows, void* stream) {
     if (lo_xq)
-        launch_pdl(q4_gr_down_q8_kernel<MAX_T, true>, dim3(n_out), dim3(128), 0, cs(stream),
+        launch_pdl(q4_gr_down_q8_kernel<MAX_T, true, 8>, dim3(n_out), dim3(256), 0, cs(stream),
                    (const Q80B*) w, (const QB*) xn_xq, lo, (QB*) lo_xq, inject, q8_cnt, hc_dim, hc_lr, hc, rows);
     else
-        launch_pdl(q4_gr_down_q8_kernel<MAX_T, false>, dim3(n_out), dim3(128), 0, cs(stream),
+        launch_pdl(q4_gr_down_q8_kernel<MAX_T, false, 8>, dim3(n_out), dim3(256), 0, cs(stream),
                    (const Q80B*) w, (const QB*) xn_xq, lo, (QB*) nullptr, inject, (unsigned*) nullptr, hc_dim, hc_lr, hc, rows);
 }
 
