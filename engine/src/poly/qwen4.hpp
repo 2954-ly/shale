@@ -46,6 +46,7 @@ protected:
     void on_keep(int64_t pos0, int n) override;
     void on_keep_replay(bool active) override;
     void on_reset() override;
+    void set_df2_active(bool on) override;
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;
     bool can_record(int n) const override;
@@ -334,6 +335,7 @@ private:
     int df2_row_off_ = 0;
     bool df2_in_replay_ = false;
     bool df2_ring_dirty_ = false;
+    bool df2_active_ = true;   ///< set_df2_active(): off skips the tap/drafter setup, the plain forward
     bool full_snaps_ = false;
 };
 

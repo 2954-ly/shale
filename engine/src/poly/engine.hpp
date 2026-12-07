@@ -401,6 +401,9 @@ public:
     /// a step() takes it back.  picked() is the token either way.
     void step_picks() { step_picks_ = !next_; }
     int32_t picked(int i) const;
+    /// DFlash2 at run time: off skips its hidden-tap capture, tap flush/upload and drafter setup, so a forward is
+    /// the plain one -- the same launches as --no-dflash2.  The drafter's memory stays; on re-arms it.
+    virtual void set_df2_active(bool) {}
     /// The same for the next eval() of one token with its logits, or the next window(): picked(i) is row i's most
     /// likely token, and logits() / logits_of() are not copied to the host (Inkling 2's 201,024 scores are 0.8 MB to
     /// copy and to search a token).  On a layer split the last card picks: it has the logits.

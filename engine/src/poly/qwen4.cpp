@@ -921,7 +921,7 @@ void Qwen4::shift_rows(ptrdiff_t by) {
 }
 
 void Qwen4::begin_step(const int32_t* tokens, int n) {
-    if (df2_ && df2_pending_n_ > 0 && !df2_in_replay_) flush_df2_pending();
+    if (df2_ && df2_active_ && df2_pending_n_ > 0 && !df2_in_replay_) flush_df2_pending();
     if (!has_ple_ || !runs(ple_layer_)) return;
     prepare_ple(tokens, n, n >= kStageRows, n < kStageRows);
     ple_prepared_rows_ = n;
@@ -2398,7 +2398,7 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
     // Inside a whole-pass recording, defer the FFN residual write into the next layer's hc_attn
     // gr_read_after_write (eliminating 1 kernel dispatch, 1 memory barrier, and 1 full r_ round-trip per layer).
     const bool can_defer = whole_rec_ && !opt_.dump && il + 1 < hi_ && !blocks_[(size_t) (il + 1)].has_ple &&
-                           !(df2_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size() &&
+                           !(df2_ && df2_active_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size() &&
                              df2_tap_slot_[(size_t) il] >= 0);
     if (can_defer) {
         gr_deferred_write_ = true;
@@ -2409,7 +2409,7 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
     if (std::exchange(moe_left_, false)) {
         float* tap_dst = nullptr;
         int64_t tap_stride = 0;
-        if (df2_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size()) {
+        if (df2_ && df2_active_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size()) {
             const int slot = df2_tap_slot_[(size_t) il];
             if (slot >= 0 && !in_read_ && df2_row_off_ + n <= DFlash2Drafter::kMaxRows) {
                 const int nt = df2_->n_taps();
@@ -2426,7 +2426,7 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
         // performs the write in registers (bitwise: q4_gr_norm_kernel<WRITE_PREV> does r = fmaf(fo, gw, r)
         // exactly as q4_gr_write does), saving one launch and one r_ round-trip per layer.
         const bool can_defer = !opt_.dump && il + 1 < hi_ && !blocks_[(size_t) (il + 1)].has_ple &&
-                               !(df2_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size() &&
+                               !(df2_ && df2_active_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size() &&
                                  df2_tap_slot_[(size_t) il] >= 0);
         if (can_defer) {
             gr_deferred_write_ = true;
@@ -2436,7 +2436,7 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
     }
 #endif
     dbg("l_last", il, r_, hc_dim_);
-    if (!tap_done && df2_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size()) {
+    if (!tap_done && df2_ && df2_active_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size()) {
         const int slot = df2_tap_slot_[(size_t) il];
         if (slot >= 0) {
             const int nt = df2_->n_taps();
@@ -2466,7 +2466,7 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
 }
 
 void Qwen4::flush_df2_pending() {
-    if (!df2_ || df2_pending_n_ <= 0) return;
+    if (!df2_ || !df2_active_ || df2_pending_n_ <= 0) return;
     ck(cudaStreamWaitEvent(cs(df2_->stream()), (cudaEvent_t) ev_df2_tap_, 0), "df2 wait tap");
     std::string err;
     if (!df2_->context(df2_->landing(), df2_pending_n_, df2_pending_pos0_, err))
@@ -2475,7 +2475,7 @@ void Qwen4::flush_df2_pending() {
 }
 
 void Qwen4::upload_df2_ring(int64_t pos0, int64_t n) {
-    if (!df2_ || n <= 0) return;
+    if (!df2_ || !df2_active_ || n <= 0) return;
     ck(cudaStreamSynchronize(cs(st_)), "df2 ring sync");
     const size_t tap_floats = (size_t) df2_->n_taps() * (size_t) n_embd_;
     const int64_t keep = df2_->config().use_sliding_window ? df2_->config().sliding_window : kDf2Ring;
@@ -2496,7 +2496,7 @@ void Qwen4::upload_df2_ring(int64_t pos0, int64_t n) {
 }
 
 void Qwen4::on_eval_done(int64_t pos0, int n) {
-    if (!df2_ || n <= 0) return;
+    if (!df2_ || !df2_active_ || n <= 0) return;
     if (df2_ring_dirty_) {
         if (df2_pending_n_ > 0) flush_df2_pending();
         upload_df2_ring(pos0, n);
@@ -2508,14 +2508,14 @@ void Qwen4::on_eval_done(int64_t pos0, int n) {
 }
 
 void Qwen4::on_read_done(int64_t pos0, int n) {
-    if (!df2_ || n <= 0) return;
+    if (!df2_ || !df2_active_ || n <= 0) return;
     if (df2_pending_n_ > 0) flush_df2_pending();
     if (df2_ring_dirty_) upload_df2_ring(pos0, n);
 }
 
 void Qwen4::on_keep_replay(bool active) {
     in_keep_replay_ = active;
-    if (!df2_) return;
+    if (!df2_ || !df2_active_) return;
     const size_t bytes =
         (size_t) DFlash2Drafter::kMaxRows * (size_t) df2_->n_taps() * (size_t) n_embd_ * sizeof(float);
     if (active) {
@@ -2528,14 +2528,14 @@ void Qwen4::on_keep_replay(bool active) {
 }
 
 void Qwen4::on_keep(int64_t pos0, int n) {
-    if (!df2_ || n <= 0) return;
+    if (!df2_ || !df2_active_ || n <= 0) return;
     ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "ev_df2_tap");
     df2_pending_pos0_ = pos0;
     df2_pending_n_ = n;
 }
 
 void Qwen4::on_reset() {
-    if (df2_) {
+    if (df2_ && df2_active_) {
         df2_->reset();
         df2_pending_pos0_ = 0;
         df2_pending_n_ = 0;
@@ -2544,9 +2544,22 @@ void Qwen4::on_reset() {
     if (basinkv_) basinkv_->reset_all(st_);
 }
 
+// DFlash2 at run time.  Off: no hidden-tap capture in the layers (and no fusion disabled for it), no tap flush or
+// ring upload, no drafter pass -- the forward is the plain one, the same launches as --no-dflash2.  The drafter's
+// memory stays; re-arming costs nothing until its taps are captured again.
+void Qwen4::set_df2_active(bool on) {
+    df2_active_ = on;
+    if (!on) {
+        df2_pending_pos0_ = 0;
+        df2_pending_n_ = 0;
+        df2_ring_dirty_ = false;
+        df2_in_replay_ = false;
+    }
+}
+
 void Qwen4::guess_block(int32_t token) {
     block_n_ = 0;
-    if (!df2_) return;
+    if (!df2_ || !df2_active_) return;
     const int room = (int) std::min<int64_t>(opt_.window - 1, opt_.max_context - pos_ - 1);
     const int nd = std::min(room, df2_->block_size() - 1);
     if (nd < 1) return;
@@ -2834,7 +2847,7 @@ void Qwen4::load_extra(const uint8_t* src, int64_t pos) {
         }
     }
     if (copied) ck(cudaStreamSynchronize(cs(st_)), "load extra");
-    if (df2_) {
+    if (df2_ && df2_active_) {
         df2_->reset();
         df2_pending_pos0_ = 0;
         df2_pending_n_ = 0;

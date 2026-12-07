@@ -798,6 +798,7 @@ struct Session {
             constexpr int kDf2Window = 8;
             bool use_df2 = df2_use_env;
             int df2_acc = 0, df2_rounds = 0;
+            engine.set_df2_active(use_df2);   // re-arm DFlash2 per request (a breaker pause is this request only)
             int32_t t = pick(engine.logits());   // picked, and not shown yet
             while (show(t)) {
                 maybe_shrink_host_ram(false);
@@ -903,6 +904,7 @@ struct Session {
                                          "strata-poly: DFlash2 paused: %.2f accepted drafts a round over %d rounds "
                                          "-> lookup3\n",
                                          (double) df2_acc / df2_rounds, df2_rounds);
+                            engine.set_df2_active(false);   // skip the tap capture and drafter, not just its guesses
                             use_df2 = false;
                         }
                         df2_acc = 0;
