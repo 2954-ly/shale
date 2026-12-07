@@ -762,11 +762,19 @@ struct Session {
             else return r.produced < max_new;
             return false;
         };
-        // a greedy pick that nothing else reads the logits for: a token at a time the card picks it.  Not with a
-        // draft block that guesses a token at a time: Qwen3.6 with its MTP block wrote 0.4% slower after a short
-        // prompt (RTX 5090, UD-Q3_K_M).
+        // a greedy pick that nothing else reads the logits for: a token at a time the card picks it.
+        // Commit4: also for a draft block that guesses a token at a time (MTP/lookup3). The full-vocabulary
+        // scores are R x n_vocab floats to copy (7.9 MB a step at 8 rows) and to search on the host; likeliest_rows()
+        // leaves one Likeliest (8 bytes) a row on the host and picked() is the token either way (same argmax, the
+        // lowest id on ties -- likeliest_kernel's min(at,i) == most_likely()'s std::find). STRATA_PICKS=0 restores
+        // the old full-logits path for A/B and for a byte-for-byte greedy self-check.
+        static const bool card_picks_all = [] {
+            const char* v = std::getenv("STRATA_PICKS");
+            return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
+        }();
         const bool card_picks =
-            Sampler::greedy(s) && !follow && !reads_logits && (!engine.drafts() || engine.guesses_at_once());
+            Sampler::greedy(s) && !follow && !reads_logits &&
+            (card_picks_all || !engine.drafts() || engine.guesses_at_once());
         if (max_new > 0) {
             int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
             float dp[strata::spec::DraftPolicy::kMaxT];
