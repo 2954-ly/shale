@@ -783,6 +783,21 @@ struct Session {
             bool prefetched_draft = false;
             int32_t prefetched_anchor = -1;
             int64_t prefetched_pos = -1;
+            // DFlash2 routing: an explicit on/off (STRATA_DF2_USE=0) and an automatic acceptance breaker (default on).
+            // The breaker watches the block's accepted drafts a round: when their average over a small window is below
+            // one -- the block's extra tokens no longer pay for its draft -- it pauses DFlash2 for the rest of THIS
+            // request and the loop falls back to lookup3 (repeats) and plain token-at-a-time decode, silently.
+            static const bool df2_use_env = [] {
+                const char* v = std::getenv("STRATA_DF2_USE");
+                return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
+            }();
+            static const bool df2_breaker_on = [] {
+                const char* v = std::getenv("STRATA_DF2_BREAKER");
+                return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
+            }();
+            constexpr int kDf2Window = 8;
+            bool use_df2 = df2_use_env;
+            int df2_acc = 0, df2_rounds = 0;
             int32_t t = pick(engine.logits());   // picked, and not shown yet
             while (show(t)) {
                 maybe_shrink_host_ram(false);
@@ -797,7 +812,8 @@ struct Session {
                 // A repeat that fills the window, from a match of a length that has been right nine times in ten,
                 // is taken as it is: the block would mostly say the same, and asking it takes time.  Otherwise the
                 // block guesses, each guess from the one before, while a guess more pays (Guesses).
-                const bool blocks = engine.drafts() && room && !(k == widest - 1 && policy.lookup_rate(match) >= 0.9);
+                const bool blocks =
+                    use_df2 && engine.drafts() && room && !(k == widest - 1 && policy.lookup_rate(match) >= 0.9);
                 const bool ask = guesses.begin(blocks, policy, engine.guesses_at_once());
                 // the round's time, as the policy counts it: a window of `in` tokens wrote n of them
                 const auto count = [&](int in, int n, bool fused = false) {
@@ -862,7 +878,7 @@ struct Session {
                 if (!use.lookup) std::copy(d, d + use.t - 1, w + 1);
                 if (card_picks) {
                     engine.eval_picks();
-                    if (engine.can_fuse_draft() && !use.lookup && k == 0 &&
+                    if (use_df2 && engine.can_fuse_draft() && !use.lookup && k == 0 &&
                         engine.pos() + use.t + engine.draft_block_cap() <= engine.max_context() &&
                         r.produced + use.t < max_new)
                         engine.fuse_draft_next();
@@ -879,6 +895,20 @@ struct Session {
                 kept.read(w, right + 1);
                 r.guessed += use.t - 1;
                 r.guessed_right += right + (more ? 0 : 1);
+                if (ask && use_df2) {   // a round the DFlash2 block drafted: its accepted drafts
+                    df2_acc += right;
+                    if (++df2_rounds >= kDf2Window) {
+                        if (df2_breaker_on && (double) df2_acc / df2_rounds < 1.0) {
+                            std::fprintf(stderr,
+                                         "strata-poly: DFlash2 paused: %.2f accepted drafts a round over %d rounds "
+                                         "-> lookup3\n",
+                                         (double) df2_acc / df2_rounds, df2_rounds);
+                            use_df2 = false;
+                        }
+                        df2_acc = 0;
+                        df2_rounds = 0;
+                    }
+                }
                 if (use_dcut && !use.lookup && dcut_sent > 0) guesses.observe_block(use.t - 1, right);
                 policy.observe(use.lookup, use.t, right, match,
                                count(use.t, right + 1, engine.fused_draft_ready()));
