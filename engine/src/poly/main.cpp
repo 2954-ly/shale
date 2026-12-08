@@ -796,7 +796,10 @@ struct Session {
                 return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
             }();
             constexpr int kDf2Window = 8;
-            bool use_df2 = df2_use_env;
+            const bool df2_loaded = engine.has_dflash2();   // a real --dflash2 drafter, not a native block guess
+            // With no DFlash2 loaded, keep use_df2 true so the native lookup3 block guess is never disabled;
+            // the breaker below is additionally gated on df2_loaded so it can never misfire on lookup3.
+            bool use_df2 = df2_loaded ? df2_use_env : true;
             int df2_acc = 0, df2_rounds = 0;
             engine.set_df2_active(use_df2);   // re-arm DFlash2 per request (a breaker pause is this request only)
             int32_t t = pick(engine.logits());   // picked, and not shown yet
@@ -896,7 +899,7 @@ struct Session {
                 kept.read(w, right + 1);
                 r.guessed += use.t - 1;
                 r.guessed_right += right + (more ? 0 : 1);
-                if (ask && use_df2) {   // a round the DFlash2 block drafted: its accepted drafts
+                if (ask && use_df2 && df2_loaded) {   // a round the DFlash2 block drafted: its accepted drafts
                     df2_acc += right;
                     if (++df2_rounds >= kDf2Window) {
                         if (df2_breaker_on && (double) df2_acc / df2_rounds < 1.0) {

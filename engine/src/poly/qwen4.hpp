@@ -47,6 +47,7 @@ protected:
     void on_keep_replay(bool active) override;
     void on_reset() override;
     void set_df2_active(bool on) override;
+    bool has_dflash2() const override { return df2_ != nullptr; }
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;
     bool can_record(int n) const override;

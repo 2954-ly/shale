@@ -404,6 +404,10 @@ public:
     /// DFlash2 at run time: off skips its hidden-tap capture, tap flush/upload and drafter setup, so a forward is
     /// the plain one -- the same launches as --no-dflash2.  The drafter's memory stays; on re-arms it.
     virtual void set_df2_active(bool) {}
+    /// Whether an external DFlash2 drafter is actually loaded (Qwen4: df2_ != nullptr).  The accept-rate
+    /// breaker and set_df2_active(false) must only act when this is true; otherwise a pure lookup3 block
+    /// guess (no --dflash2) is mistaken for DFlash2 rounds and its block drafting is killed after the window.
+    virtual bool has_dflash2() const { return false; }
     /// The same for the next eval() of one token with its logits, or the next window(): picked(i) is row i's most
     /// likely token, and logits() / logits_of() are not copied to the host (Inkling 2's 201,024 scores are 0.8 MB to
     /// copy and to search a token).  On a layer split the last card picks: it has the logits.
