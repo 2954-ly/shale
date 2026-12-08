@@ -1451,10 +1451,10 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
 // 4 warps (128 threads, 16 output rows/CTA), bank-conflict-free s_xq[8][8][9] & s_red[4][8][17],
 // funnelshift-aligned 32-bit loads for 2-byte-aligned Q6_K, each warp covers 2 sub-blocks (b = warp, warp + 4).
 // Achieves REG <= 56, STACK == 0, LOCAL == 0, 8 blocks/SM (100% occupancy) on sm_75.
-template <int GTYPE>
+template <int GTYPE, bool KSPLIT = false>
 __global__ void __launch_bounds__(128, 8) dense_i8_tc_decode_sm75_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
-    int n_in, int n_out, int T) {
+    int n_in, int n_out, int T, int ks_cnt = 1) {
 #if STRATA_DENSE_I8_SM80 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 750)
     static_assert(GTYPE == kTypeQ6_K || GTYPE == kTypeQ5_K || GTYPE == kTypeQ4_K ||
                   GTYPE == kTypeIQ4_XS || GTYPE == kTypeQ8_0);
@@ -1478,6 +1478,10 @@ __global__ void __launch_bounds__(128, 8) dense_i8_tc_decode_sm75_kernel(
     const bool v1 = r1 < n_out;
 
     const int nb32 = n_in >> 5;
+    const int ks = KSPLIT ? (int) blockIdx.y : 0;
+    const int nb_ks = KSPLIT ? (nb32 / ks_cnt) : nb32;
+    const int k_start = KSPLIT ? (ks * nb_ks) : 0;
+    const int k_end = KSPLIT ? (k_start + nb_ks) : nb32;
     const size_t rbytes = row_bytes_of(GTYPE, n_in);
 
     __shared__ uint32_t s_xq[8][8][9];
@@ -1491,8 +1495,8 @@ __global__ void __launch_bounds__(128, 8) dense_i8_tc_decode_sm75_kernel(
     const int t0 = 2 * tig;
     const int t1 = t0 + 1;
 
-    for (int k_blk0 = 0; k_blk0 < nb32; k_blk0 += 8) {
-        const int nb_here = min(8, nb32 - k_blk0);
+    for (int k_blk0 = k_start; k_blk0 < k_end; k_blk0 += 8) {
+        const int nb_here = min(8, k_end - k_blk0);
         const size_t blk_off = (GTYPE == kTypeQ8_0) ? ((size_t) k_blk0 * 34u) :
                                ((size_t) (k_blk0 >> 3) * kChunkBytes);
 
@@ -1762,13 +1766,27 @@ __global__ void __launch_bounds__(128, 8) dense_i8_tc_decode_sm75_kernel(
         const int lr = tid & 15;
         const int row = r_base + lr;
         if (row < n_out) {
-            y[(size_t) tk * n_out + row] =
-                s_red[0][tk][lr] + s_red[1][tk][lr] + s_red[2][tk][lr] + s_red[3][tk][lr];
+            const float v = s_red[0][tk][lr] + s_red[1][tk][lr] + s_red[2][tk][lr] + s_red[3][tk][lr];
+            if constexpr (KSPLIT) {
+                y[((size_t) ks * T + tk) * n_out + row] = v;
+            } else {
+                y[(size_t) tk * n_out + row] = v;
+            }
         }
     }
 #else
-    (void) weights; (void) xq; (void) y; (void) n_in; (void) n_out; (void) T;
+    (void) weights; (void) xq; (void) y; (void) n_in; (void) n_out; (void) T; (void) ks_cnt;
 #endif
+}
+
+__global__ void __launch_bounds__(256) dense_i8_tc_ksplit_reduce_sm75_kernel(
+    const float* __restrict__ part, float* __restrict__ y, int n_out, int T, int ks_cnt) {
+    const int i = (int) blockIdx.x * 256 + (int) threadIdx.x;
+    const int t = (int) blockIdx.y;
+    if (i >= n_out || t >= T) return;
+    float s = 0.0f;
+    for (int ks = 0; ks < ks_cnt; ++ks) s += part[((size_t) ks * T + t) * n_out + i];
+    y[(size_t) t * n_out + i] = s;
 }
 
 // ---- Decode / Verify Kernel (legacy multi-warp, unused when ksplit runs) ----
@@ -2033,6 +2051,21 @@ bool dense_i8_tc_type_ok(int ggml_type) noexcept {
            ggml_type == kTypeIQ4_XS;
 }
 
+static float* get_sm75_ksplit_scratch(cudaStream_t s) {
+    static float* buf = nullptr;
+    if (buf != nullptr) return buf;
+    if (s != nullptr) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) return nullptr;
+    }
+    constexpr size_t kBytes = 4u * 8u * 2048u * sizeof(float);  // 256 KiB
+    if (cudaMalloc(&buf, kBytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        buf = nullptr;
+    }
+    return buf;
+}
+
 bool dense_i8_tc_decode_enabled() {
     static const int env = [] {
         const char* v = std::getenv("STRATA_DENSE_I8_TC");
@@ -2040,7 +2073,15 @@ bool dense_i8_tc_decode_enabled() {
         return std::atoi(v) != 0 ? 1 : 0;
     }();
     if (env == 0) return false;
-    return dense_i8_tc_supported();
+    const bool ok = dense_i8_tc_supported();
+    if (ok && current_cc() == 75) {
+        static const bool p3_on = [] {
+            const char* v = std::getenv("STRATA_DECODE_P3_SM75");
+            return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+        }();
+        if (p3_on) (void) get_sm75_ksplit_scratch(nullptr);
+    }
+    return ok;
 }
 
 bool dense_i8_tc_prefill_enabled() {
@@ -2071,12 +2112,27 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
         const char* v = std::getenv("STRATA_DECODE_KERNELS_SM75");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
+    static const bool sm75_p3 = [] {
+        if (current_cc() != 75) return false;
+        const char* v = std::getenv("STRATA_DECODE_P3_SM75");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
     auto launch = [&](auto type_tag) {
         constexpr int GT = decltype(type_tag)::value;
         if constexpr (GT == kTypeQ6_K || GT == kTypeQ5_K || GT == kTypeQ4_K ||
                       GT == kTypeIQ4_XS || GT == kTypeQ8_0) {
             if (T <= 8 && sm75_fast) {
-                dense_i8_tc_decode_sm75_kernel<GT><<<grid, 128, 0, s>>>(w, xq, y, n_in, n_out, T);
+                if (sm75_p3 && n_out <= 2048 && n_in >= 2048 && (n_in % 1024) == 0) {
+                    if (float* part = get_sm75_ksplit_scratch(s)) {
+                        constexpr int kSplits = 4;
+                        dense_i8_tc_decode_sm75_kernel<GT, true><<<dim3(grid, kSplits), 128, 0, s>>>(
+                            w, xq, part, n_in, n_out, T, kSplits);
+                        dense_i8_tc_ksplit_reduce_sm75_kernel<<<dim3((unsigned) ((n_out + 255) / 256), (unsigned) T), 256, 0, s>>>(
+                            part, y, n_out, T, kSplits);
+                        return;
+                    }
+                }
+                dense_i8_tc_decode_sm75_kernel<GT, false><<<grid, 128, 0, s>>>(w, xq, y, n_in, n_out, T, 1);
                 return;
             }
         }
