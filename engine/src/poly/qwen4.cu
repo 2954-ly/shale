@@ -1002,6 +1002,31 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
     }
 }
 
+// ---- P3 QSA-PA: q8_0 (int8 codes [cell][kvh][dim], fp16 scale per 32) -> per-kvh contiguous FP16 pool [cell][kvh][dim] --------
+// Only cells [0, ncells). Coalesced by dim; register-light (spill-free). page_size=1 identity layout consumed by qsa_prompt_attn_batch.
+__global__ void q4_qsa_pa_dequant_kernel(const int8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
+                                         uint16_t* __restrict__ pool, int n_kv, int dim, int ncells) {
+    const int g = dim >> 5;                       // scale groups per row (dim/32)
+    const size_t cs = (size_t) n_kv * dim;
+    const size_t ss = (size_t) n_kv * g;
+    const size_t total = (size_t) ncells * cs;
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += stride) {
+        const int d = (int) (i % (size_t) dim);
+        const size_t r = i / (size_t) dim;        // cell*n_kv + kvh  (qsa pool row = page*n_kv + kvh, page=cell)
+        const int kvh = (int) (r % (size_t) n_kv);
+        const size_t cell = r / (size_t) n_kv;
+        const int8_t c = codes[cell * cs + (size_t) kvh * dim + d];
+        const float sc = __half2float(__ushort_as_half(scales[cell * ss + (size_t) kvh * g + (d >> 5)]));
+        pool[i] = __half_as_ushort(__float2half(float(c) * sc));
+    }
+}
+// steps[qi*4 + 3(=kStepWidth)] = sel_count[qi]; the FP16 v1 prompt kernel reads only that field.
+__global__ void q4_qsa_pa_steps_kernel(const int32_t* __restrict__ counts, int32_t* __restrict__ steps, int n) {
+    const int qi = blockIdx.x * blockDim.x + threadIdx.x;
+    if (qi < n) steps[(size_t) qi * 4 + 3] = counts[qi];
+}
+
 // ---- 4. MTP (blk.40) Input Fusion Kernel ----
 
 __global__ void __launch_bounds__(256)
@@ -1986,6 +2011,19 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
         }
     }
     launched("q4_qsa_attend");
+}
+
+void q4_qsa_pa_dequant(const int8_t* codes, const uint16_t* scales, uint16_t* pool, int n_kv, int dim, int ncells, void* stream) {
+    if (ncells <= 0 || dim <= 0 || n_kv <= 0) return;
+    const size_t tot = (size_t) ncells * (size_t) n_kv * (size_t) dim;
+    const int threads = 256; int blocks = (int) ((tot + threads - 1) / threads); if (blocks > 4096) blocks = 4096;
+    q4_qsa_pa_dequant_kernel<<<blocks, threads, 0, cs(stream)>>>(codes, scales, pool, n_kv, dim, ncells);
+    launched("q4_qsa_pa_dequant");
+}
+void q4_qsa_pa_steps(const int32_t* counts, int32_t* steps, int n, void* stream) {
+    if (n <= 0) return;
+    q4_qsa_pa_steps_kernel<<<(n + 255) / 256, 256, 0, cs(stream)>>>(counts, steps, n);
+    launched("q4_qsa_pa_steps");
 }
 
 void q4_mtp_eh_concat(const float* e, const float* h, const float* w_enorm, const float* w_hnorm,

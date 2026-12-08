@@ -292,6 +292,10 @@ private:
     float *qg_ = nullptr, *q_ = nullptr, *kraw_ = nullptr, *k_ = nullptr, *v_ = nullptr, *att_ = nullptr;
     float *idx_qraw_ = nullptr, *idx_q_ = nullptr, *idx_kraw_ = nullptr;
     int32_t *qsa_sel_ids_ = nullptr, *qsa_sel_count_ = nullptr;
+    // P3 QSA-PA: single FP16 pool scratch reused across all QSA layers (STRATA_POLY_QSA_PA)
+    uint16_t *qsa_pa_k_ = nullptr, *qsa_pa_v_ = nullptr;
+    int32_t *qsa_pa_page_ = nullptr, *qsa_pa_steps_ = nullptr;
+    int qsa_pa_cells_ = 0;
     float *score_ = nullptr, *awork_ = nullptr, *q8w_ = nullptr, *sg_ = nullptr;
     size_t score_floats_ = 0, work_halves_ = 0;
     bool fattn_ = false, fdec_ = false;

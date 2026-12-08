@@ -10,6 +10,8 @@
 #include "runtime.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
+#include "strata/kernels/qsa_prompt_attn.hpp"
+#include "strata/kernels/qsa.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "strata/gpu/runtime.hpp"
 #endif
@@ -699,6 +701,20 @@ void Qwen4::alloc_caches() {
     }
 
     if (ring > 0) {
+        {   // P3 QSA-PA scratch: ONE FP16 pool pair + identity page table + steps, reused by all QSA layers
+            const char* v = std::getenv("STRATA_POLY_QSA_PA");
+            const bool pa_on = !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
+            if (pa_on) {
+                qsa_pa_cells_ = ring;
+                qsa_pa_k_ = (uint16_t*) dmalloc((size_t) ring * n_kv_ * head_dim_ * sizeof(uint16_t), "QSA-PA K fp16 pool");
+                qsa_pa_v_ = (uint16_t*) dmalloc((size_t) ring * n_kv_ * head_dim_ * sizeof(uint16_t), "QSA-PA V fp16 pool");
+                qsa_pa_page_ = (int32_t*) dmalloc((size_t) ring * sizeof(int32_t), "QSA-PA page table");
+                std::vector<int32_t> idt((size_t) ring); for (int i = 0; i < ring; ++i) idt[(size_t) i] = i;
+                ck(cudaMemcpy(qsa_pa_page_, idt.data(), (size_t) ring * sizeof(int32_t), cudaMemcpyHostToDevice), "QSA-PA page init");
+                const int maxq = std::max(std::max(rows_, opt_.prompt_batch > 0 ? opt_.prompt_batch : 2048), 2048);
+                qsa_pa_steps_ = (int32_t*) dmalloc((size_t) maxq * 4 * sizeof(int32_t), "QSA-PA steps");
+            }
+        }
         const size_t srows = (size_t) std::max(kv_stage_rows(), qsa_sel_cap_ + 64);
         q4_stage_srows_ = std::max((int) srows, opt_.prompt_batch > 0 ? opt_.prompt_batch : 2048);
         if (opt_.kv_format == KvFmt::kQ4_0) {
@@ -1833,6 +1849,21 @@ void Qwen4::attn_stream_qsa(Block& B, int, int64_t pos, int n, const float* q, f
                     top_blocks, B.idx_block, pos + off, m, st_, nullptr);
         // If all rows of this sub-batch still fit in VRAM ring without wrapping, attend directly from VRAM.
         if (pos + off + m <= ring) {
+            static const bool qsa_pa = [] { const char* v = std::getenv("STRATA_POLY_QSA_PA"); return !(v && (v[0]=='0'||v[0]=='n'||v[0]=='N')); }();
+            if (qsa_pa && q8 && qsa_pa_k_ && pos + off + m <= qsa_pa_cells_) {
+                const int active = (int) (pos + off + m);
+                q4_qsa_pa_dequant(B.k_codes, B.k_scales, qsa_pa_k_, n_kv_, head_dim_, active, st_);
+                q4_qsa_pa_dequant(B.v_codes, B.v_scales, qsa_pa_v_, n_kv_, head_dim_, active, st_);
+                q4_qsa_pa_steps(qsa_sel_count_, qsa_pa_steps_, m, st_);
+                strata::kernels::QsaShapes shp;
+                shp.n_head = n_head_; shp.n_head_kv = n_kv_; shp.head_dim = head_dim_; shp.n_rot = n_rot_;
+                shp.idx_n_head = idx_heads_; shp.idx_dim = idx_dim_; shp.idx_block = B.idx_block; shp.idx_top_k = idx_top_k_; shp.page_size = 1;
+                strata::kernels::QsaAttnPools pl; pl.k_pool = qsa_pa_k_; pl.v_pool = qsa_pa_v_; pl.page_table = qsa_pa_page_;
+                if (strata::kernels::qsa_prompt_attn_batch(q + (size_t) off * hq, pl, qsa_sel_ids_, qsa_pa_steps_,
+                                                          qsa_sel_cap_, shp, out + (size_t) off * hq, m, st_)) {
+                    continue;
+                }
+            }
             q4_qsa_attend(q + (size_t) off * hq, q8 ? nullptr : B.keys, q8 ? nullptr : B.vals,
                           q8 ? Kvq8{B.k_codes, B.k_scales} : Kvq8{}, q8 ? Kvq8{B.v_codes, B.v_scales} : Kvq8{},
                           qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_, out + (size_t) off * hq,
