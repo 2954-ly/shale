@@ -110,10 +110,13 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                    float* out, float* part_buf, size_t part_floats,
                    int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
-
 /// P3 QSA-PA: q8_0 -> per-kvh contiguous FP16 pool dequant (cells [0,ncells)) and steps scatter.
 void q4_qsa_pa_dequant(const int8_t* codes, const uint16_t* scales, uint16_t* pool, int n_kv, int dim, int ncells, void* stream);
 void q4_qsa_pa_steps(const int32_t* counts, int32_t* steps, int n, void* stream);
+/// For tests: false makes q4_qsa_attend() take the general batch kernel for eight query heads a KV head too, the
+/// code the eight-head instance stands in for, so the two can be compared bit for bit (default true).
+void q4_qsa_attend_g8(bool on);
+void q4_qsa_score_tiled(bool on);   // the tiled prompt kernel (default) or the warp-per-block one, for tests
 
 // ---- 4. MTP (blk.40) Input Fusion ----
 

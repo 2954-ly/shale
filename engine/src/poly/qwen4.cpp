@@ -703,7 +703,7 @@ void Qwen4::alloc_caches() {
     if (ring > 0) {
         {   // P3 QSA-PA scratch: ONE FP16 pool pair + identity page table + steps, reused by all QSA layers
             const char* v = std::getenv("STRATA_POLY_QSA_PA");
-            const bool pa_on = !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
+            const bool pa_on = v != nullptr && std::atoi(v) != 0;   // default 0: upstream a5063 native G=8; =1 opts into Commit6 tensor core
             if (pa_on) {
                 qsa_pa_cells_ = ring;
                 qsa_pa_k_ = (uint16_t*) dmalloc((size_t) ring * n_kv_ * head_dim_ * sizeof(uint16_t), "QSA-PA K fp16 pool");
@@ -1849,7 +1849,7 @@ void Qwen4::attn_stream_qsa(Block& B, int, int64_t pos, int n, const float* q, f
                     top_blocks, B.idx_block, pos + off, m, st_, nullptr);
         // If all rows of this sub-batch still fit in VRAM ring without wrapping, attend directly from VRAM.
         if (pos + off + m <= ring) {
-            static const bool qsa_pa = [] { const char* v = std::getenv("STRATA_POLY_QSA_PA"); return !(v && (v[0]=='0'||v[0]=='n'||v[0]=='N')); }();
+            static const bool qsa_pa = [] { const char* v = std::getenv("STRATA_POLY_QSA_PA"); return v != nullptr && std::atoi(v) != 0; }();   // default 0 = upstream a5063 G=8
             if (qsa_pa && q8 && qsa_pa_k_ && pos + off + m <= qsa_pa_cells_) {
                 const int active = (int) (pos + off + m);
                 q4_qsa_pa_dequant(B.k_codes, B.k_scales, qsa_pa_k_, n_kv_, head_dim_, active, st_);
