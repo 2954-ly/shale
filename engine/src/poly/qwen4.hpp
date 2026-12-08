@@ -235,6 +235,12 @@ private:
 
     // Attention & QSA indexer geometry
     int n_head_ = 0, n_kv_ = 0, head_dim_ = 0, n_rot_ = 0;
+    // opt-in Q4_0 draft LM head (STRATA_DRAFT_HEAD_Q4, default 1; =0 keeps the native head)
+    void* mtp_head_q4_ = nullptr;
+    void* mtp_head_q4_act_ = nullptr;
+    int32_t* mtp_dvocab_ = nullptr;
+    int mtp_head_rows_ = 0;
+    bool draft_head_q4_ = false;
     float theta_scale_ = 0.f, attn_scale_ = 0.f;
     int sections_ = 1;
     int idx_heads_ = 0, idx_dim_ = 0, idx_top_k_ = 0;

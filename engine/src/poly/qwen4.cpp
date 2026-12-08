@@ -7,6 +7,7 @@
 #include "mmq.hpp"
 #include "q35_scratch_arena.hpp"
 #include "qwen4_kernels.hpp"
+#include "draft_head_q4.hpp"
 #include "runtime.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
@@ -105,6 +106,9 @@ Qwen4::~Qwen4() {
     }
     if (kv_store_ev_) cudaEventDestroy((cudaEvent_t) kv_store_ev_);
     if (kv_stream_) cudaStreamDestroy(cs(kv_stream_));
+    if (mtp_head_q4_) cudaFree(mtp_head_q4_);
+    if (mtp_head_q4_act_) cudaFree(mtp_head_q4_act_);
+    if (mtp_dvocab_) cudaFree(mtp_dvocab_);
 }
 
 void Qwen4::check_draft_block() {
@@ -414,6 +418,43 @@ void Qwen4::load_drafter() {
     d_enorm_ = part("nextn.enorm.weight", n_embd_, 1, kF32);
     d_hnorm_ = load_hc_norm(tensor(n_layer_, "nextn.hnorm.weight"), blk(n_layer_, "nextn.hnorm.weight"));
     d_hc_head_ = load_gr(n_layer_, "nextn.hc_head", false);
+
+    // ---- opt-in Q4_0 draft LM head (STRATA_DRAFT_HEAD_Q4, default 1; =0 keeps the native head) ----
+    {
+        const char* hq = std::getenv("STRATA_DRAFT_HEAD_Q4");
+        draft_head_q4_ = !(hq != nullptr && hq[0] == '0');
+        const bool mtp_active = opt_.draft && opt_.window != 1 && (opt_.draft_model.empty() || dg_ != nullptr);
+        if (draft_head_q4_ && mtp_active && output_.p) {
+            if (!q4_draft_head_type_supported(output_.type))
+                throw std::runtime_error("qwen4: STRATA_DRAFT_HEAD_Q4 does not support output.weight GGUF type " +
+                                         std::to_string(output_.type));
+            const int align = q4_draft_head_type_align(output_.type);
+            if ((n_embd_ % align) != 0)
+                throw std::runtime_error("qwen4: Q4 draft head requires n_embd divisible by " + std::to_string(align));
+            std::vector<int32_t> dv_ids;
+            if (!opt_.draft_vocab_file.empty()) {
+                std::string err;
+                if (!load_draft_vocab_file(opt_.draft_vocab_file, n_vocab_, dv_ids, err))
+                    throw std::runtime_error("qwen4: " + err);
+                draft_ids_ = dv_ids;   // compact row -> real token id (mapping for the pick)
+                mtp_dvocab_ = (int32_t*) dmalloc(dv_ids.size() * sizeof(int32_t), "Q4 draft head vocab map");
+                h2d(mtp_dvocab_, dv_ids.data(), dv_ids.size() * sizeof(int32_t));
+            }
+            const int64_t n_rows = !dv_ids.empty() ? (int64_t) dv_ids.size() : (int64_t) Engine::draft_rows();
+            const size_t q4_bytes = q4_draft_head_bytes(n_embd_, n_rows);
+            mtp_head_q4_ = dmalloc(q4_bytes, "Q4 draft head");
+            mtp_head_q4_act_ = dmalloc(q4_draft_head_act_bytes(n_embd_, 1), "Q4 draft head scratch");
+            q4_draft_head_pack(output_.p, output_.type, n_embd_, n_vocab_, mtp_dvocab_, n_rows, mtp_head_q4_, st_);
+            ck(cudaStreamSynchronize(cs(st_)), "Q4 draft head pack");
+            mtp_head_rows_ = (int) n_rows;
+            std::fprintf(stderr,
+                         "strata-poly: qwen4: Q4_0 draft head %d/%d rows (src type %u, %.1f MiB; "
+                         "target output.weight untouched)\n",
+                         mtp_head_rows_, n_vocab_, (unsigned) output_.type, (double) q4_bytes / 1048576.0);
+        } else if (mtp_active && output_.p) {
+            std::fprintf(stderr, "strata-poly: qwen4: draft head native (STRATA_DRAFT_HEAD_Q4=0)\n");
+        }
+    }
 }
 
 void Qwen4::load_block_drafter() {
@@ -2814,6 +2855,11 @@ void Qwen4::draft_step(int32_t token, int i) {
     copy2(r_, own, hc_dim_, nullptr, nullptr, 0, st_);
     // Final MTP head collapses 4 streams via nextn.hc_head_* then projects via shared output.weight
     gr_read(d_hc_head_, r_, xn_, xq_, nullptr, 1);
+    if (mtp_head_q4_) {
+        q4_draft_head_gemv(mtp_head_q4_, xn_, mtp_head_q4_act_, logits_, n_embd_, mtp_head_rows_, 1, output_.scale, st_);
+        finish_logits(logits_, 1);
+        return;
+    }
     Dev head = draft_head_dev();   // output_, or the compact --draft-vocab-file head
     lin(head, xn_, logits_, 1, xq_);
     finish_logits(logits_, 1);

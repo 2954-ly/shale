@@ -4002,15 +4002,23 @@ void Engine::build_draft_vocab_head() {
     draft_head_ = output_;
     draft_head_.n_in = n_embd_;
     draft_head_.n_out = (int) draft_ids_.size();
-    draft_head_.p = dmalloc(row * draft_ids_.size() + 256, "the draft head subset");
-    draft_ids_dev_ = (int32_t*) dmalloc(draft_ids_.size() * sizeof(int32_t), "the draft vocabulary map");
-    h2d(draft_ids_dev_, draft_ids_.data(), draft_ids_.size() * sizeof(int32_t));
-    kernels::gather_rows((const uint8_t*) output_.p, (int64_t) row, draft_ids_dev_, draft_ids_.size(),
-                         (uint8_t*) draft_head_.p, cs(st_));
-    ck(cudaStreamSynchronize(cs(st_)), "the draft head gather");
-    std::fprintf(stderr, "strata-poly: draft-vocab-file %s: %zu rows, %.1f MiB, compact head %d/%d\n",
-                 opt_.draft_vocab_file.c_str(), draft_ids_.size(),
-                 (double) (row * draft_ids_.size()) / 1048576.0, (int) draft_ids_.size(), n_vocab_);
+    const char* hq_env = std::getenv("STRATA_DRAFT_HEAD_Q4");
+    const bool q4_head = !(hq_env != nullptr && hq_env[0] == '0');
+    if (!q4_head) {
+        draft_head_.p = dmalloc(row * draft_ids_.size() + 256, "the draft head subset");
+        draft_ids_dev_ = (int32_t*) dmalloc(draft_ids_.size() * sizeof(int32_t), "the draft vocabulary map");
+        h2d(draft_ids_dev_, draft_ids_.data(), draft_ids_.size() * sizeof(int32_t));
+        kernels::gather_rows((const uint8_t*) output_.p, (int64_t) row, draft_ids_dev_, draft_ids_.size(),
+                             (uint8_t*) draft_head_.p, cs(st_));
+        ck(cudaStreamSynchronize(cs(st_)), "the draft head gather");
+        std::fprintf(stderr, "strata-poly: draft-vocab-file %s: %zu rows, %.1f MiB, compact head %d/%d\n",
+                     opt_.draft_vocab_file.c_str(), draft_ids_.size(),
+                     (double) (row * draft_ids_.size()) / 1048576.0, (int) draft_ids_.size(), n_vocab_);
+    } else {
+        draft_head_.p = nullptr;   // the Q4_0 draft head owns the rows (STRATA_DRAFT_HEAD_Q4)
+        std::fprintf(stderr, "strata-poly: draft-vocab-file %s: %zu rows, native gather skipped (Q4 draft head)\n",
+                     opt_.draft_vocab_file.c_str(), draft_ids_.size());
+    }
 }
 
 void Engine::load(const Options& o) {
