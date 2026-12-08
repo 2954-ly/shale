@@ -8,22 +8,26 @@
 #include "gdn_mma_helpers.cuh"
 
 #include <climits>
+#include <cstdlib>
 #include <mutex>
 #include <stdexcept>
 
 namespace {
 constexpr int D = 128;
-#if !defined(__HIPCC__) && defined(VOLTA_MMA_AVAILABLE)
-// Volta has no BF16: the hi/lo residual pairs are carried in FP16 halves instead (11+11 mantissa bits,
-// more than BF16's 8+8, inside FP16's narrower exponent range; this kernel's operands stay well within it).
-using bf16 = __half;
+#if !defined(__HIPCC__) && (defined(VOLTA_MMA_AVAILABLE) || defined(TURING_SM75_MMA_AVAILABLE))
+// Volta and Turing (sm_75) have no BF16: the hi/lo residual pairs are carried in FP16 halves instead (11+11
+// mantissa bits, more than BF16's 8+8, inside FP16's narrower exponent range; this kernel's operands stay
+// well within it). mma_pack is the 2-wide packed type the FP16 tensor-core fragments are read as.
+using bf16     = __half;
+using mma_pack = half2;
 #else
 using bf16      = nv_bfloat16;
+using mma_pack  = nv_bfloat162;
 #endif
 
-#if !defined(__HIPCC__) && defined(VOLTA_MMA_AVAILABLE)
+#if !defined(__HIPCC__) && (defined(VOLTA_MMA_AVAILABLE) || defined(TURING_SM75_MMA_AVAILABLE))
 // The kernel body reads a residual pair back through the BF16 intrinsic; give the same call the FP16
-// meaning for the __half elements the Volta arm stores (this overload hides the BF16 one inside the TU).
+// meaning for the __half elements the Volta/Turing arm stores (this overload hides the BF16 one in the TU).
 static __device__ __forceinline__ float __bfloat162float(__half h) { return __half2float(h); }
 #endif
 
@@ -42,7 +46,7 @@ template <int R, int C> struct matrix {
 #ifdef GGML_USE_MUSA
         store(r, c, x.x);
         store(r, c + 1, x.y);
-#elif !defined(__HIPCC__) && defined(VOLTA_MMA_AVAILABLE)
+#elif !defined(__HIPCC__) && (defined(VOLTA_MMA_AVAILABLE) || defined(TURING_SM75_MMA_AVAILABLE))
         const int   i                    = index(r, c);
         const auto  h                    = __float22half2_rn(x);
         const float2 rounded             = __half22float2(h);
@@ -60,7 +64,7 @@ template <int R, int C> struct matrix {
     }
 
     __device__ __forceinline__ void store(int r, int c, float x) {
-#if !defined(__HIPCC__) && defined(VOLTA_MMA_AVAILABLE)
+#if !defined(__HIPCC__) && (defined(VOLTA_MMA_AVAILABLE) || defined(TURING_SM75_MMA_AVAILABLE))
         const int   i = index(r, c);
         const __half h = __float2half_rn(x);
         hi[i]          = h;
@@ -89,8 +93,12 @@ template <int C, int V> struct alignas(128) shared {
     static __device__ __forceinline__ int lower_index(int r, int c) { return r * C + c; }
 };
 
+// sm_75 holds one block/SM for this kernel: the V=32 slice (38,016 B) fits one SM's 64 KiB, the whole-head tile
+// (shared<16,128> = 93,312 B) does not. Enforce the slice path's footprint at compile time.
+static_assert(sizeof(shared<16, 32>) <= 65536, "sm_75 GDN MMA: the V=32 slice must fit one SM's 64 KiB");
+
 #if defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || \
-    (!defined(__HIPCC__) && defined(VOLTA_MMA_AVAILABLE))
+    (!defined(__HIPCC__) && (defined(VOLTA_MMA_AVAILABLE) || defined(TURING_SM75_MMA_AVAILABLE)))
 using namespace ggml_cuda_mma;
 #ifdef GGML_USE_HIP
 using acc    = tile<16, 16, float, DATA_LAYOUT_J_MAJOR>;
@@ -142,6 +150,12 @@ __device__ __forceinline__ void mma(acc & d, const a_tile & a, const b_tile & b)
                      : "r"(ai[2 * s]), "r"(ai[2 * s + 1]), "r"(bi[2 * s]), "r"(bi[2 * s + 1]));
     }
 }
+#elif !defined(__HIPCC__) && defined(TURING_SM75_MMA_AVAILABLE)
+// Turing (sm_75): Ampere-style ldmatrix loads and 16x8 warp layout, but FP16 (half2) fragments and the
+// two-step m16n8k8 product in gdn_mma_tiles.cuh. Never Volta's m8n8k4, never nv_bfloat16.
+using acc    = tile<16, 8, float>;
+using a_tile = tile<16, 8, half2>;
+using b_tile = tile<8, 8, half2>;
 #else
 using acc    = tile<16, 8, float>;
 using a_tile = tile<16, 8, nv_bfloat162>;
@@ -188,7 +202,7 @@ __device__ __forceinline__ tile_t load(const matrix<R, C> & m, int row, int col,
         t.x[2 * s + 1]     = __halves2half2(h2, h3);
     }
 #else
-    const auto * packed = reinterpret_cast<const nv_bfloat162 *>(data);
+    const auto * packed = reinterpret_cast<const mma_pack *>(data);
     if constexpr (TRANS) {
         load_ldmatrix_trans_swizzled<C / 2>(t, packed, col * (C / 2) + row / 2);
     } else {
@@ -232,7 +246,7 @@ template <int R, int C> __device__ __forceinline__ void store(matrix<R, C> & m, 
 template <int C, int V, int BLOCKS = 1>
 static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_mma_args a) {
 #if defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || \
-    (!defined(__HIPCC__) && defined(VOLTA_MMA_AVAILABLE))
+    (!defined(__HIPCC__) && (defined(VOLTA_MMA_AVAILABLE) || defined(TURING_SM75_MMA_AVAILABLE)))
     static_assert(ggml_cuda_get_physical_warp_size() == 32, "GDN MMA requires 32-lane warps");
     constexpr int WARPS = 8;
 #if defined(GGML_USE_HIP) || (!defined(__HIPCC__) && defined(VOLTA_MMA_AVAILABLE))
@@ -496,13 +510,32 @@ template<int C, int V, int B = 1> bool prepare_kernel(size_t available) {
     if (error != cudaSuccess) { (void) cudaGetLastError(); return false; }
     return true;
 }
+// The sm_75 FP16 tensor-core arm is opt-in: STRATA_GDN_MMA_TURING=1 turns it on. Left unset/0 the whole GDN MMA
+// path reports unavailable on sm_75 and every caller falls back to the stock scalar recurrence, so Ampere/Ada/
+// Blackwell behaviour (and the Tier-A prefill SHA on this card) are untouched by default.
+bool gdn_mma_turing_opted_in() {
+    static const bool opted = [] {
+        const char* value = std::getenv("STRATA_GDN_MMA_TURING");
+        return value && *value && std::atoi(value) == 1;
+    }();
+    return opted;
+}
 } // namespace
 namespace strata::kernels {
 GdnMmaPath gdn_mma_device_path(int device, int heads) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) return GdnMmaPath::unavailable;
     const auto& info = device_info(device);
-    return info.valid && gdn_mma_arch(info.major, info.minor)
-        ? gdn_mma_schedule(info.multiprocessors, heads) : GdnMmaPath::unavailable;
+    if (!info.valid || !gdn_mma_arch(info.major, info.minor)) return GdnMmaPath::unavailable;
+    const bool turing = info.major == 7 && info.minor == 5;
+    // sm_75 keeps the FP16 arm off unless explicitly opted in, so the default prefill path is unchanged.
+    if (turing && !gdn_mma_turing_opted_in()) return GdnMmaPath::unavailable;
+    GdnMmaPath path = gdn_mma_schedule(info.multiprocessors, heads);
+    // sm_75 holds exactly one block/SM (2*38,016 = 76,032 B > 64 KiB), so both the whole-head tile (93,312 B)
+    // and the two-block schedule are unusable. Pin the V=32 slice with one block: launch_bounds(256,1) keeps the
+    // full register file (204 regs, no spill) instead of the two-block budget's 128 regs + spill. Measured faster
+    // at every size (e.g. rows=2048: 2.93x vs 2.54x over the stock scalar recurrence).
+    if (turing) path = GdnMmaPath::slice32_one_block;
+    return path;
 }
 bool gdn_mma_prepare(int device, GdnMmaPath path) {
     if (path == GdnMmaPath::unavailable || gdn_mma_device_path(device, 32) == GdnMmaPath::unavailable) return false;

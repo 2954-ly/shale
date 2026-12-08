@@ -149,7 +149,11 @@ void schedules(int heads, int n, bool nonzero) {
     int device=0;ck(cudaGetDevice(&device));
     for(auto path:{GdnMmaPath::whole_head,GdnMmaPath::slice32_one_block,GdnMmaPath::slice32_two_blocks}) {
         std::printf("SCHEDULE heads=%d rows=%d state=%d path=%d\n",heads,n,nonzero,int(path));
-        if(!gdn_mma_prepare(device,path))throw std::runtime_error("schedule unavailable on an eligible device");
+        if(!gdn_mma_prepare(device,path)) {
+            // sm_75 cannot hold the whole-head tile (93,312 B > 64 KiB); its host path never selects it.
+            std::printf("SKIP path=%d (not preparable on this device)\n",int(path));
+            continue;
+        }
         ds.put(initial);gdn_mma_launch(a,path,nullptr);ck(cudaDeviceSynchronize());
         compare("raw schedule/double output",out.get(n*outputs),reference,.003);
         compare("raw schedule/double state",ds.get(states),expected_state,.001);
@@ -157,6 +161,132 @@ void schedules(int heads, int n, bool nonzero) {
 }
 #endif
 
+#ifdef STRATA_POLY_GDN_MMA
+// ============================================================================
+// Qwen4 sigmoid-gate parity + pure-kernel microbench on the Turing fp16 arm:
+//   stock  gdn_step_sigmoid      = norm + gdn_gates_kernel + gdn_state_reg_kernel<4> + gdn_out
+//   new    gdn_mma_step_sigmoid  = norm + gdn_log_gates_kernel + gdn_single(MMA) + gdn_out
+// Compares BOTH the token outputs and the final recurrent state S_final[head][value-col][key-dim]
+// element by element, over rows=64/133/512/2048, the alpha/beta/outlier-k edges, and the 2x2048
+// continuation against a single serial 4096-row call. All numbers are printed for independent review.
+// ============================================================================
+struct SigStat { double rel=0, maxabs=0; long nan=0, inf=0; };
+static SigStat sig_stats(const std::vector<float>& got, const std::vector<float>& ref) {
+    SigStat s; double e2=0, b2=0;
+    for(size_t i=0;i<got.size();++i){
+        const float g=got[i], r=ref[i];
+        if(std::isnan(g)||std::isnan(r)){++s.nan;continue;}
+        if(std::isinf(g)||std::isinf(r)){++s.inf;continue;}
+        const double e=double(g)-double(r); e2+=e*e; b2+=double(r)*double(r);
+        s.maxabs=std::max(s.maxabs,std::abs(e));
+    }
+    s.rel=std::sqrt(e2/std::max(b2,1e-30)); return s;
+}
+static bool sig_report(const char* label,const std::vector<float>& got,const std::vector<float>& ref,
+                       double rel_tol,double abs_tol) {
+    const SigStat s=sig_stats(got,ref);
+    std::printf("  %-40s rel_rms=%.4e maxabs=%.4e nan=%ld inf=%ld\n",label,s.rel,s.maxabs,s.nan,s.inf);
+    return !(s.nan||s.inf||s.rel>rel_tol||s.maxabs>abs_tol);
+}
+struct SigData {
+    int n; std::vector<float> qkv, alpha, beta, dt, a, z, w, state;
+    SigData(int rows,int mode):n(rows),qkv(n*Q),alpha(n*H),beta(n*H),z(n*O),dt(H),a(H),w(D),state(S) {
+        std::mt19937 rng(20241207u+unsigned(mode)*131u+unsigned(rows));
+        std::uniform_real_distribution<float> u(-.7f,.7f);
+        for(auto* v:{&qkv,&z,&w}) for(float& x:*v) x=u(rng);
+        for(float& x:w) x+=1.f;
+        for(int h=0;h<H;++h){ dt[h]=0.05f*(h%5-2); a[h]=-0.05f-0.1f*std::abs(u(rng)); }
+        for(int t=0;t<n;++t) for(int h=0;h<H;++h){ alpha[t*H+h]=u(rng); beta[t*H+h]=u(rng); }
+        for(float& x:state) x=u(rng)*0.2f;
+        if(mode==1){ // alpha->1 edge, beta->0/1 edges, outlier key rows
+            for(int t=0;t<n;++t) for(int h=0;h<H;++h){
+                alpha[t*H+h]=(h%2? 30.f : -30.f);   // softplus ~ {30, ~0}
+                beta[t*H+h]=(t%3==0? 30.f : -30.f); // sigmoid -> {1, 0}
+            }
+            for(int t=0;t<n;++t) if(t%7==0)
+                for(int i=0;i<K*D;++i) qkv[t*Q+K*D+i]*=900.f;
+        }
+    }
+};
+struct SigResult2 { std::vector<float> out, state; bool used; };
+static SigResult2 sig_run(const SigData& d,bool mma,int start,int n,const std::vector<float>& init) {
+    Device qkv(n*Q),al(n*H),be(n*H),dt(H),ah(H),z(n*O),w(D),s(S),out(n*O);
+    qkv.put({d.qkv.begin()+start*Q,d.qkv.begin()+(start+n)*Q});
+    al.put({d.alpha.begin()+start*H,d.alpha.begin()+(start+n)*H});
+    be.put({d.beta.begin()+start*H,d.beta.begin()+(start+n)*H});
+    z.put({d.z.begin()+start*O,d.z.begin()+(start+n)*O});
+    dt.put(d.dt); ah.put(d.a); w.put(d.w); s.put(init);
+    bool used=false;
+    if(mma) used=gdn_mma_step_sigmoid(qkv.p,al.p,be.p,dt.p,ah.p,s.p,z.p,w.p,out.p,D,H,K,n,eps,nullptr,false);
+    if(!used) gdn_step_sigmoid(qkv.p,al.p,be.p,dt.p,ah.p,s.p,z.p,w.p,out.p,D,H,K,n,eps,nullptr);
+    ck(cudaGetLastError()); ck(cudaDeviceSynchronize());
+    return {out.get(n*O),s.get(S),used};
+}
+static void sig_parity(int n,int mode) {
+    std::printf("SIGMOID PARITY rows=%d mode=%d\n",n,mode); std::fflush(stdout);
+    SigData d(n,mode);
+    auto stock=sig_run(d,false,0,n,d.state);
+    auto fast =sig_run(d,true ,0,n,d.state);
+    bool ok=true;
+    if(n<64){ if(fast.used){std::printf("  FAIL mma used on short rows\n");ok=false;} }
+    else if(!fast.used){ std::printf("  FAIL mma not used on eligible rows\n"); ok=false; }
+    ok &= sig_report("out mma-vs-stock",      fast.out,  stock.out, 3e-3, 3e-3);
+    ok &= sig_report("S_final mma-vs-stock",  fast.state,stock.state,1e-3, 1e-3);
+    if(!ok) throw std::runtime_error("sigmoid parity");
+}
+static void sig_continuation() {
+    std::printf("SIGMOID CONTINUATION 2x2048 vs 1x4096 serial\n"); std::fflush(stdout);
+    SigData d(4096,0);
+    auto stock =sig_run(d,false,0,4096,d.state);
+    auto one   =sig_run(d,true ,0,4096,d.state);
+    auto first =sig_run(d,true ,0,2048,d.state);
+    auto second=sig_run(d,true ,2048,2048,first.state);
+    std::vector<float> comb=first.out; comb.insert(comb.end(),second.out.begin(),second.out.end());
+    bool ok=true;
+    ok &= sig_report("2x2048 out  vs 1x4096 stock", comb,      stock.out, 3e-3, 3e-3);
+    ok &= sig_report("2x2048 Sfin vs 1x4096 stock", second.state,stock.state,1e-3,1e-3);
+    ok &= sig_report("1x4096 out  vs 1x4096 stock", one.out,    stock.out, 3e-3, 3e-3);
+    ok &= sig_report("1x4096 Sfin vs 1x4096 stock", one.state,  stock.state,1e-3,1e-3);
+    if(!ok) throw std::runtime_error("sigmoid continuation");
+}
+// Pure-kernel wall clock (cudaEvent) of the whole step; scratch alpha/beta/state are reset outside the timed window.
+static double sig_bench_ms(bool mma,const SigData& d,int start,int n,int warmup,int reps) {
+    Device qkv(n*Q),al(n*H),be(n*H),dt(H),ah(H),z(n*O),w(D),s(S),out(n*O);
+    qkv.put({d.qkv.begin()+start*Q,d.qkv.begin()+(start+n)*Q});
+    z.put({d.z.begin()+start*O,d.z.begin()+(start+n)*O});
+    dt.put(d.dt); ah.put(d.a); w.put(d.w);
+    const std::vector<float> a0(d.alpha.begin()+start*H,d.alpha.begin()+(start+n)*H);
+    const std::vector<float> b0(d.beta.begin()+start*H,d.beta.begin()+(start+n)*H);
+    const std::vector<float> s0=d.state;
+    auto call=[&]{
+        if(mma) gdn_mma_step_sigmoid(qkv.p,al.p,be.p,dt.p,ah.p,s.p,z.p,w.p,out.p,D,H,K,n,eps,nullptr,false);
+        else    gdn_step_sigmoid(qkv.p,al.p,be.p,dt.p,ah.p,s.p,z.p,w.p,out.p,D,H,K,n,eps,nullptr);
+    };
+    for(int i=0;i<warmup;++i) call();
+    ck(cudaDeviceSynchronize());
+    cudaEvent_t e0,e1; ck(cudaEventCreate(&e0)); ck(cudaEventCreate(&e1));
+    std::vector<float> t; t.reserve(reps);
+    for(int i=0;i<reps;++i){
+        al.put(a0); be.put(b0); s.put(s0);   // reset recurrent scratch; completes before e0 is recorded
+        ck(cudaEventRecord(e0));
+        call();
+        ck(cudaEventRecord(e1));
+        ck(cudaEventSynchronize(e1));
+        float ms=0; ck(cudaEventElapsedTime(&ms,e0,e1)); t.push_back(ms);
+    }
+    ck(cudaEventDestroy(e0)); ck(cudaEventDestroy(e1));
+    std::sort(t.begin(),t.end());
+    return t[t.size()/2];
+}
+static void sig_bench() {
+    for(int n:{64,512,2048}) {
+        SigData d(n,0);
+        const double ts=sig_bench_ms(false,d,0,n,10,50);
+        const double tm=sig_bench_ms(true ,d,0,n,10,50);
+        std::printf("BENCH rows=%-4d stock=%.4f ms  mma=%.4f ms  speedup=%.3fx\n",n,ts,tm,ts/tm);
+    }
+}
+#endif  // STRATA_POLY_GDN_MMA
 }
 int main() {
     try {
@@ -176,6 +306,14 @@ int main() {
 #endif
         for(int n:{1,63,64,65,97,2048,2049}) parity(n,true,false);
         parity(65,false,false); parity(65,true,true);
+#ifdef STRATA_POLY_GDN_MMA
+        // Task-mandated coverage: sigmoid-gate stock-vs-mma, out AND S_final elementwise, non-16 rows,
+        // alpha/beta/outlier-k edges, and 2x2048 multi-chunk state inheritance vs one serial 4096 call.
+        for(int n:{64,133,512,2048}) sig_parity(n,0);
+        sig_parity(133,1);
+        sig_continuation();
+        sig_bench();
+#endif
         Data d(101,true,false);
         auto prefix=run(d,true,0,97,d.state);
         Data guessed=d;

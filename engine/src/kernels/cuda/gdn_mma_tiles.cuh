@@ -16,6 +16,11 @@
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #define AMPERE_MMA_AVAILABLE
 #endif
+// Turing-only (sm_75, no Ampere/Ada/Blackwell): FP16 m16n8k8 tensor cores through the same A/B/C register
+// fragments as m16n8k16. Kept distinct from TURING_MMA_AVAILABLE (which also lights ldmatrix on Ampere+).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800
+#define TURING_SM75_MMA_AVAILABLE
+#endif
 // Volta arm of gdn_mma.cu (STRATA_EXPERIMENTAL_SM60 builds only; the host gate is gdn_mma_policy.hpp)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
 #define VOLTA_MMA_AVAILABLE
@@ -111,6 +116,28 @@ static __device__ __forceinline__ void mma(tile<16, 8, float>& D, const tile<16,
         "{%0, %1, %2, %3};"
         : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    GGML_UNUSED_VARS(D, A, B);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// Turing (sm_75) has FP16 m16n8k8 with the SAME A/B/C register mapping as m16n8k16 at half the k-depth, so a k=16
+// step is two k=8 steps over the fragments as they are already laid out: A's first two registers (rows lane/4 and
+// +8, k 0..7) with B's first, then A's last two (k 8..15) with B's last. This is exactly qsa_prompt_attn.cu:58-74's
+// mma16816(); the sum rounds twice so it is not bit-identical to a true m16n8k16, which the caller accepts.
+static __device__ __forceinline__ void mma(tile<16, 8, float>& D, const tile<16, 8, half2>& A,
+                                           const tile<8, 8, half2>& B) {
+#if defined(TURING_SM75_MMA_AVAILABLE)
+    const uint32_t* a = reinterpret_cast<const uint32_t*>(A.x);
+    const uint32_t* b = reinterpret_cast<const uint32_t*>(B.x);
+    float*          d = D.x;
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(b[0]));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[2]), "r"(a[3]), "r"(b[1]));
 #else
     GGML_UNUSED_VARS(D, A, B);
     NO_DEVICE_CODE;
