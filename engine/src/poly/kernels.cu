@@ -218,10 +218,103 @@ bool gemv_rows_fit(int n_in, int threads, int rows) {
     return rows >= 2 && rows <= GEMV_ROWS && n_in <= threads * GEMV_VALS && threads / WARP <= 32;
 }
 
+// Turing (sm_75) vectorized BF16 multi-column GEMV (rows in 2..8, n_in % 128 == 0):
+// 1 warp per output row, uint2 (4 BF16s) coalesced loads, zero __syncthreads(), zero SMEM, STACK == 0 & LOCAL == 0.
+// M=1 never enters gemv_rows, keeping Tier A 100% bit-identical.
+template<int NCOLS, int W_PER_BLK>
+__launch_bounds__(W_PER_BLK * 32, 8)
+__global__ void gemv_rows_bf16_sm75_kernel(const uint16_t* __restrict__ w1, const uint16_t* __restrict__ w2,
+                                           const float* __restrict__ x, float* __restrict__ y1, float* __restrict__ y2,
+                                           int n_in, int n_out1, int n_out2) {
+    const int warp = int(threadIdx.x >> 5);
+    const int lane = int(threadIdx.x & 31);
+    const int o_all = int(blockIdx.x) * W_PER_BLK + warp;
+    if (o_all >= n_out1 + n_out2) return;
+    const bool second = o_all >= n_out1;
+    const int o = second ? (o_all - n_out1) : o_all;
+    const int n_out = second ? n_out2 : n_out1;
+    const int n4 = n_in >> 2;
+    const uint2* wrow = reinterpret_cast<const uint2*>((second ? w2 : w1) + size_t(o) * n_in);
+    float acc[NCOLS];
+#pragma unroll
+    for (int t = 0; t < NCOLS; ++t) acc[t] = 0.0f;
+    for (int j = lane; j < n4; j += 32) {
+        const uint2 wv = __ldg(wrow + j);
+        const float w0 = __uint_as_float(wv.x << 16);
+        const float w1f = __uint_as_float(wv.x & 0xffff0000u);
+        const float w2f = __uint_as_float(wv.y << 16);
+        const float w3 = __uint_as_float(wv.y & 0xffff0000u);
+#pragma unroll
+        for (int t = 0; t < NCOLS; ++t) {
+            const float4 xa = reinterpret_cast<const float4*>(x + size_t(t) * n_in)[j];
+            acc[t] = fmaf(w0, xa.x, acc[t]);
+            acc[t] = fmaf(w1f, xa.y, acc[t]);
+            acc[t] = fmaf(w2f, xa.z, acc[t]);
+            acc[t] = fmaf(w3, xa.w, acc[t]);
+        }
+    }
+    float* const yo = second ? y2 : y1;
+#pragma unroll
+    for (int t = 0; t < NCOLS; ++t) {
+        const float s = warp_sum(acc[t]);
+        if (lane == 0) yo[size_t(t) * n_out + o] = s;
+    }
+}
+
+static bool poly_decode_kernels_sm75_on() {
+#if !defined(__HIPCC__)
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_DECODE_KERNELS_SM75");
+        if (v != nullptr && v[0] != '\0' && std::atoi(v) == 0) return false;
+        int dev = 0, major = 0, minor = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        return major == 7 && minor == 5;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
+template<int W_PER_BLK>
+static void launch_gemv_rows_bf16_sm75_w(const uint16_t* w1, const uint16_t* w2, const float* x,
+                                         float* y1, float* y2, int n_in, int n_out1, int n_out2,
+                                         int rows, cudaStream_t s) {
+    const unsigned grid = (unsigned) ((n_out1 + n_out2 + W_PER_BLK - 1) / W_PER_BLK);
+    const unsigned th = (unsigned) (W_PER_BLK * 32);
+    switch (rows) {
+    case 2: gemv_rows_bf16_sm75_kernel<2, W_PER_BLK><<<grid, th, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+    case 3: gemv_rows_bf16_sm75_kernel<3, W_PER_BLK><<<grid, th, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+    case 4: gemv_rows_bf16_sm75_kernel<4, W_PER_BLK><<<grid, th, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+    case 5: gemv_rows_bf16_sm75_kernel<5, W_PER_BLK><<<grid, th, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+    case 6: gemv_rows_bf16_sm75_kernel<6, W_PER_BLK><<<grid, th, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+    case 7: gemv_rows_bf16_sm75_kernel<7, W_PER_BLK><<<grid, th, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+    case 8: gemv_rows_bf16_sm75_kernel<8, W_PER_BLK><<<grid, th, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+    default: break;
+    }
+}
+
+static bool try_gemv_rows_bf16_sm75(const uint16_t* w1, const uint16_t* w2, const float* x,
+                                    float* y1, float* y2, int n_in, int n_out1, int n_out2,
+                                    int rows, cudaStream_t s) {
+    if (!poly_decode_kernels_sm75_on() || rows < 2 || rows > 8 || (n_in & 127) != 0) return false;
+    if ((((uintptr_t) w1 | (uintptr_t) w2) & 7u) != 0u || (((uintptr_t) x) & 15u) != 0u) return false;
+    if (n_out1 + n_out2 > 320)
+        launch_gemv_rows_bf16_sm75_w<4>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows, s);
+    else
+        launch_gemv_rows_bf16_sm75_w<2>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows, s);
+    return true;
+}
+
 template<typename W>
 void gemv(const W* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream) {
     const int threads = n_in >= 128 ? sum_threads(n_in) : 32;
     if (rows_per_x == n_out && gemv_rows_fit(n_in, threads, rows)) {
+        if constexpr (std::is_same_v<W, uint16_t>) {
+            if (try_gemv_rows_bf16_sm75(w, w, x, y, y, n_in, n_out, 0, rows, (cudaStream_t) stream)) return;
+        }
         gemv_rows_kernel<W><<<n_out, threads, 0, (cudaStream_t) stream>>>(w, w, x, y, y, n_in, n_out, 0, rows);
         return;
     }
@@ -3498,10 +3591,13 @@ void gemv_pair(int type, const void* w1, const void* w2, const float* x, float* 
                int n_out2, int rows, void* stream) {
     const int threads = n_in >= 128 ? sum_threads(n_in) : 32;
     if (gemv_rows_fit(n_in, threads, rows)) {
-        if (type == 1)
-            gemv_rows_kernel<uint16_t><<<n_out1 + n_out2, threads, 0, cs(stream)>>>(
-                (const uint16_t*) w1, (const uint16_t*) w2, x, y1, y2, n_in, n_out1, n_out2, rows);
-        else
+        if (type == 1) {
+            if (!try_gemv_rows_bf16_sm75((const uint16_t*) w1, (const uint16_t*) w2, x, y1, y2, n_in, n_out1, n_out2,
+                                         rows, cs(stream))) {
+                gemv_rows_kernel<uint16_t><<<n_out1 + n_out2, threads, 0, cs(stream)>>>(
+                    (const uint16_t*) w1, (const uint16_t*) w2, x, y1, y2, n_in, n_out1, n_out2, rows);
+            }
+        } else
             gemv_rows_kernel<float><<<n_out1 + n_out2, threads, 0, cs(stream)>>>(
                 (const float*) w1, (const float*) w2, x, y1, y2, n_in, n_out1, n_out2, rows);
         if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)

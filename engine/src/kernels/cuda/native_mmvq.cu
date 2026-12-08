@@ -4661,12 +4661,33 @@ static int dense_i8_tc_min_t() {
     return v;
 }
 
+static bool sm75_decode_kernels_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_DECODE_KERNELS_SM75");
+        if (v != nullptr && v[0] != '\0' && std::atoi(v) == 0) return false;
+        int dev = 0, major = 0, minor = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        return major == 7 && minor == 5;
+    }();
+    return on;
+}
+
+static bool sm75_dense_tc_prefer(int ggml_type, int n_out, int ncols) {
+    // On Turing sm_75, 128-thread bank-conflict-free m8n8k16 INT8 TC beats scalar B6 MMVQ by 1.4x-2.0x
+    // at ncols=5..8 on wide outputs (n_out >= 4096: 12288/8192 dense + 248320 LM head), while ncols=1..4
+    // stays on B6 (420-485 GB/s) and n_out=2048 stays on B6/multi to keep 68 SMs saturated.
+    return sm75_decode_kernels_on() && ncols >= 5 && ncols <= 8 && n_out >= 4096 &&
+           (ggml_type == 14 || ggml_type == 13 || ggml_type == 12 || ggml_type == 23);
+}
+
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
-    // Clean-room MIT coalesced INT8 Tensor Core path (sm_80+: RTX 3090 & RTX 5090):
-    // Evaluates T >= min_t (default 3; STRATA_DENSE_I8_TC=0 disables; STRATA_DENSE_I8_TC_MIN_T overrides)
-    // up to T=16 in a single coalesced smem-staged weight pass using mma.m16n8k32/k16.
-    if (n_out >= 1024 && ncols >= dense_i8_tc_min_t() && ncols <= 16 &&
+    // Clean-room MIT coalesced INT8 Tensor Core path (sm_75+: Turing..Blackwell):
+    // Evaluates T >= min_t (or sm_75 fast path at T=5..8, n_out>=4096) up to T=16 in a single coalesced pass.
+    if (((n_out >= 1024 && ncols >= dense_i8_tc_min_t() && ncols <= 16) ||
+         sm75_dense_tc_prefer(ggml_type, n_out, ncols)) &&
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled()) {
         if (dense_i8_tc_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
             strata::dispatch::kernel(strata::dispatch::kDense, 30, ggml_type, n_in, n_out, ncols);
@@ -5287,7 +5308,8 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
     if (ncols < 1 || ncols > 8 || !g_multi_exact || !il_arch_ok()) return false;
     // When coalesced INT8 Tensor Core dense GEMM covers this shape (T >= min_t, n_out >= 1024), decline native_mmvq_il
     // so callers skip the redundant q8_1_interleave launch and dispatch straight into dense_i8_tc_mmvq via native_mmvq.
-    if (g_tune_rows == 0 && n_out >= 1024 && ncols >= dense_i8_tc_min_t() &&
+    if (g_tune_rows == 0 &&
+        ((n_out >= 1024 && ncols >= dense_i8_tc_min_t()) || sm75_dense_tc_prefer(ggml_type, n_out, ncols)) &&
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled()) {
         return false;
     }

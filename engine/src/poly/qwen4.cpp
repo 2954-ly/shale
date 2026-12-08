@@ -1016,13 +1016,13 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
             down_done = q4_gr_down_silu_quant((int) w.down_inject.type, w.down_inject.p,
                                               q_first ? q8_ : nullptr, gr_xn_,
                                               gr_lo_, dst_lo_q8, out_inj, gr_q8_cnt_,
-                                              hc_dim_, hc_lr_, hc_, true, n, st_);
+                                              hc_dim_, hc_lr_, hc_, true, n, st_, gr_gate_);
             if (down_done) lo_xq_buf = dst_lo_q8;
         } else if (!w.down_inject.p && w.down.p && !w.inject.p && w.down.scale == 1.0f && (!q_up || dst_lo_q8)) {
             down_done = q4_gr_down_silu_quant((int) w.down.type, w.down.p,
                                               q_first ? q8_ : nullptr, gr_xn_,
                                               gr_lo_, dst_lo_q8, nullptr, gr_q8_cnt_,
-                                              hc_dim_, hc_lr_, hc_, false, n, st_);
+                                              hc_dim_, hc_lr_, hc_, false, n, st_, gr_gate_);
             if (down_done) lo_xq_buf = dst_lo_q8;
         }
     }

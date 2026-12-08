@@ -164,7 +164,8 @@ void q4_swiglu_clamp_q8_1(const float* gate, const float* up, void* q8, int n, i
 /// When lo_xq != nullptr, q8_cnt must point to >= (hc_lr / 32) zero-initialized uint32 counters (self-resetting).
 bool q4_gr_down_silu_quant(int w_type, const void* w, const void* xn_xq, const float* xn_f32,
                            float* lo, void* lo_xq, float* inject, unsigned* q8_cnt,
-                           int hc_dim, int hc_lr, int hc, bool has_inject, int rows, void* stream);
+                           int hc_dim, int hc_lr, int hc, bool has_inject, int rows, void* stream,
+                           float* part_scratch = nullptr);
 
 /// Fused GR up GEMV + sigmoid gate + stream mean + optional Q8_1 quantization of mixed (rows in 1..8).
 /// Eliminates the [rows, hc * n_embd] gr_gate_ DRAM round-trip and separate gate_mean launch.
