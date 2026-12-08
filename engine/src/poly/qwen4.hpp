@@ -51,6 +51,9 @@ protected:
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;
     bool can_record(int n) const override;
+    bool layer_fixed_for_whole(int il, int n) const override;
+    bool whole_graphs_only() const override;
+    bool router_rows_to_host(int n) const override;
     void on_before_capture() override;
     void on_end_capture() override;
     void on_graph_launch() override;
@@ -165,6 +168,8 @@ private:
         block_q4_0* h_v_q4 = nullptr;
         int next_attn = -1;
         int basin_layer = -1;
+        int64_t h_kv_synced = 0;   ///< rows [0..h_kv_synced) already mirrored to h_* host KV buffers
+        bool ring_wrapped = false; ///< true once store_ring() has written past kv_ring()
     };
 
     struct KvStage {
@@ -215,6 +220,8 @@ private:
     void attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
                     bool whole, float* out, float* ml_out, bool fd);
     void start_kv_stage_dma(const Block& B, int buf, int64_t row0, int m, bool wait_store = false);
+    bool hot_ring_direct(const Block& B, int64_t pos, int n) const;
+    void flush_block_to_host(Block& B, int64_t upto);
     void sync_hot_ring(int64_t pos);
     void turn_of(int64_t row, int32_t* thw) const;
     const int32_t* turns(int64_t pos, int n, int64_t* first);
@@ -348,6 +355,7 @@ private:
     bool df2_ring_dirty_ = false;
     bool df2_active_ = true;   ///< set_df2_active(): off skips the tap/drafter setup, the plain forward
     bool full_snaps_ = false;
+    bool all_moe_ids_supported_ = false;
 };
 
 }  // namespace strata::poly

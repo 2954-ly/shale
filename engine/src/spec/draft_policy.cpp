@@ -602,8 +602,15 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, int pa
     if (best_t > 0 && best > base * (1.0 + margin_)) {
         p.lookup = true;
         p.t = best_t;
-        // a wider size whose cost has gone stale is re-measured, so one slow stretch cannot price it out for good
-        if (best_t < t_full && q >= 0.85 && stale(t_full)) p.t = t_full;
+        // a wider size that is unmeasured or whose cost has gone stale is measured, so an unprobed prior or one slow
+        // stretch cannot price it out for good (unmeasured probe gated by STRATA_DECODE_GRAPH_SM75 for pure A/B)
+        static const bool probe_unmeasured = [] {
+            const char* v = std::getenv("STRATA_DECODE_GRAPH_SM75");
+            return !(v && *v && std::atoi(v) == 0);
+        }();
+        if (best_t < t_full && q >= 0.85 &&
+            (stale(t_full) || (probe_unmeasured && !fixed_ && cost_n_[bk_][t_full] == 0 && tried_[bk_][t_full] == 0)))
+            p.t = t_full;
         return p;
     }
     // a guessed cost can keep the policy from ever measuring a size: the first few times a confident lookup would

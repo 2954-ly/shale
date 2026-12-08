@@ -3215,13 +3215,38 @@ bool Engine::mind_vram() {
     return changed;
 }
 
-bool Engine::mind_card_vram() {
+bool Engine::decode_graph_sm75() const {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
+    return false;
+#else
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_DECODE_GRAPH_SM75");
+        return (v && *v) ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    }();
+    if (env >= 0) return env != 0;
+    if (sm75_cached_ < 0) {
+        cudaDeviceProp p{};
+        sm75_cached_ = (cudaGetDeviceProperties(&p, device_) == cudaSuccess && p.major == 7 && p.minor == 5) ? 1 : 0;
+    }
+    return sm75_cached_ != 0;
+#endif
+}
+
+bool Engine::mind_card_vram(bool allow_grow) {
 #if defined(STRATA_GPU_METAL)
     if (opt_.metal_balanced) return metal_mind_memory();
 #endif
     if (!exp_ || reserve_mib_ <= 0) return false;
     // As shrink_cache(): a frozen answer's cache is the one its first token saw.
     if (freeze_experts_) return false;
+    // When all experts are locked in the VRAM pool with swapping disabled, skip mid-decode cudaMemGetInfo polling.
+    if (!allow_grow && decode_graph_sm75() && all_cached() && pool_on_ && opt_.expert_swaps == 0) return false;
+    if (!allow_grow && vmm_ && (prompt_lent_ || work_lent_)) return false;
+    if (!allow_grow && vmm_ && vram_last_mid_poll_ms_ >= 0) {
+        const int64_t now_fast = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (now_fast - vram_last_mid_poll_ms_ < 500) return false;
+    }
     OnCard here(device_, split_);
     if (!vmm_) {   // a cache in one allocation is filled again
         size_t free_b = 0, total_b = 0;
@@ -3242,12 +3267,13 @@ bool Engine::mind_card_vram() {
         resize_card_cache(opt_.vram_reserve_mib);
         return true;
     }
-    const bool first_call = (minds_++ == 0);
+    const bool first_call = allow_grow && (minds_++ == 0);
     const VramBudgetConfig cfg = vram_budget_config();
     const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     const size_t cur_kv_step = kv_step_bytes();
     if (!vram_limiter_.should_poll(now_ms, cur_kv_step, first_call)) return false;
+    vram_last_mid_poll_ms_ = now_ms;
 
     const VramBudgetSnapshot snap = query_vram_snapshot(0, /*force=*/true);
     const VramPressureDecision dec = evaluate_vram_budget(cfg, snap);
@@ -3281,7 +3307,7 @@ bool Engine::mind_card_vram() {
         }
         return true;
     }
-    if (first_call) return false;   // nothing is recorded before the first request
+    if (first_call || !allow_grow) return false;   // nothing is recorded before the first request; never grow mid-decode
     if (dec.action == VramPressureAction::GrowCache) {
         if (pool_on_) {
             if (vpool_bytes() < (size_t) dec.grow_budget_bytes && pool_bytes_total() < pool_cap_bytes_) {
@@ -4679,9 +4705,11 @@ void Engine::shared_scratch() {
     xn_ = fbuf(e);
     ao_ = fbuf(e);
     fo_ = fbuf(e);
-    g_ = fbuf(ff);   // a routed expert's gate and up rows come out of one launch, back to back
+    const size_t ff_g = std::max(ff, (size_t) card_rows() * 2 * (size_t) n_ff_exp_);
+    const size_t ff_h = std::max(ff, (size_t) card_rows() * (size_t) n_ff_exp_);
+    g_ = fbuf(ff_g);   // a routed expert's gate and up rows come out of one launch, back to back
     u_ = fbuf(ff);
-    h_ = fbuf(ff);
+    h_ = fbuf(ff_h);
     d_ = fbuf((size_t) card_rows() * n_embd_);   // the routed experts of a few tokens, until they are added up
     rl_ = fbuf(n * n_expert_);
     logits_ = fbuf((size_t) n_vocab_);
@@ -4926,7 +4954,8 @@ void Engine::alloc() {
 #if defined(STRATA_GPU_METAL)
         d_slots_ = (void**) dmalloc(layers_.size() * (size_t) n_expert_ * sizeof(void*), "scratch");
 #else
-        d_slots_ = (void**) dmalloc((size_t) n_layer_ * n_expert_ * sizeof(void*), "scratch");
+        const size_t slot_n = (decode_graph_sm75() ? layers_.size() : (size_t) n_layer_) * (size_t) n_expert_;
+        d_slots_ = (void**) dmalloc(slot_n * sizeof(void*), "scratch");
 #endif
 #if !defined(STRATA_GPU_METAL)
         d_far_ = (void**) dmalloc((size_t) n_layer_ * n_expert_ * sizeof(void*), "scratch");
@@ -4951,7 +4980,7 @@ void Engine::alloc() {
             std::memset((void*) h_bell_, 0, sizeof(ExpertBell));
             d_bell_seq_ = (uint32_t*) dmalloc(4 * sizeof(uint32_t), "scratch");
             zero_vram(d_bell_seq_, 4 * sizeof(uint32_t));
-            d_zslots_ = (void**) dmalloc((size_t) n_layer_ * n_expert_ * sizeof(void*), "scratch");
+            d_zslots_ = (void**) dmalloc(slot_n * sizeof(void*), "scratch");
             most = (most + 4096 + kTail) / 256 * 256;   // past an expert's bytes, as far as a slot's padding goes
             zero_slot_ = (uint8_t*) dmalloc(most, "scratch");
             zero_vram(zero_slot_, most);
@@ -5823,7 +5852,8 @@ bool Engine::batched(const Layer& L, int n) const { return mmq_ && L.mmq && n >=
 // host and waited for the card at every layer.
 int Engine::card_rows() const {
     const int step_rows = (opt_.batch_mtp ? 2 : 1) * (opt_.batch + 1);
-    return std::max({kSumRows, (block_guess_ ? opt_.window : 1) * n_used_, step_rows * n_used_});
+    const int win_rows = (block_guess_ || decode_graph_sm75()) ? opt_.window : 1;
+    return std::max({kSumRows, win_rows * n_used_, step_rows * n_used_});
 }
 
 // The router's scores, and the copies of them and of the experts' input to the host.
@@ -7228,7 +7258,7 @@ bool Engine::card_moe(int n) {
 #if defined(STRATA_GPU_METAL)
         draft_ && !mirrored && (size_t) n_layer_ < layers_.size() && layers_[(size_t) n_layer_].moe;
 #else
-        false;
+        decode_graph_sm75() && draft_ && !mirrored && (size_t) n_layer_ < layers_.size() && layers_[(size_t) n_layer_].moe;
 #endif
     const size_t slot_layers = include_draft ? layers_.size() : (size_t) n_layer_;
     bool same = h_slots_.size() == slot_layers * (size_t) n_expert_ && (!mirrored || !h_far_.empty());
@@ -9326,7 +9356,7 @@ void Engine::trim_step_graphs(size_t keep, bool all) {
 void Engine::run(const int32_t* tokens, int n) {
     if (n < 1 || n > rows_) throw std::logic_error("eval takes 1 to max_rows() tokens");
     lock_idle_.store(false, std::memory_order_relaxed);
-    if (!block_pass_) mind_card_vram();
+    if (!block_pass_) mind_card_vram(/*allow_grow=*/false);
     if (n >= kStageRows) take_prompt();
     if (pos_ + n > opt_.max_context)
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
@@ -9549,10 +9579,10 @@ void Engine::run(const int32_t* tokens, int n) {
     bool whole = card && replay;
     for (int il = lo_; il < hi_ && whole; ++il) {
         const Layer& L = layers_[(size_t) il];
-        whole = L.fixed && (!L.moe || L.card == 1);
+        whole = layer_fixed_for_whole(il, n) && (!L.moe || L.card == 1);
     }
     // A block of guesses is recorded whole or not at all: a layer's own recordings are a window's, of other kernels.
-    if (block_pass_ && !whole) replay = false;
+    if ((block_pass_ || whole_graphs_only()) && !whole) replay = false;
     if (whole) {
         std::vector<int> key{block_pass_ ? -n : n, bell_ ? (bell_defer_ ? 2 : 1) : 0};
         for (int il = lo_; il < hi_; ++il) key.push_back(head_key(il, n));
@@ -9733,7 +9763,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     if (!step_seqs_.empty()) throw std::logic_error("step: the rows of the step before are not kept yet (keep_step())");
     OnCard here(device_, split_);
     end_read();
-    mind_card_vram();
+    mind_card_vram(/*allow_grow=*/false);
     // Validate sequence IDs, context bounds, and aggregate multi-seq KV headroom before mutating any state.
     for (int i = 0; i < n; ++i) {
         if (seqs[i] < 0 || seqs[i] >= sequences() || std::count(seqs, seqs + i, seqs[i]))
@@ -11347,7 +11377,7 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
         return i < block_n_ ? h_block_[i].token : 0;
     }
     cover(pos_ + i + 1);
-    ck(cudaStreamSynchronize(cs(st_)), "draft");
+    if (!decode_graph_sm75()) ck(cudaStreamSynchronize(cs(st_)), "draft");
     draft_step(token, i);
     // The guess and its probability are found on the card.  On the host a vocabulary's softmax takes up to 2 ms
     // where the block is unsure, four times what the block takes.

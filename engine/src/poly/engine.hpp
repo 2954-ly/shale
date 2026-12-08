@@ -741,6 +741,15 @@ protected:
     /// Above 0: a call's whole pass (run()) is recorded as two graphs, the first of this many layers' runs, so that
     /// the card starts on it while the host launches the second.
     virtual int whole_first_layers() const { return 0; }
+    /// Whether layer `il` can participate in a whole-pass CUDA graph for `n` tokens at the current pos_.
+    virtual bool layer_fixed_for_whole(int il, int n) const {
+        (void) n;
+        return layers_[(size_t) il].fixed;
+    }
+    /// True: record/replay whole-pass graphs only; skip per-layer micro-graphs when a pass cannot be recorded whole.
+    virtual bool whole_graphs_only() const { return false; }
+    /// Opt-in/default sm_75 decode acceleration (STRATA_DECODE_GRAPH_SM75=1/0; defaults to 1 on sm_75).
+    bool decode_graph_sm75() const;
     /// True: a call's whole pass is recorded with programmatic dependent launches (pdl.hpp, pdl_scope()): a kernel
     /// launched with launch_pdl() starts while the one before it ends, and waits for it in pdl_wait().
     virtual bool whole_pdl() const { return false; }
@@ -1020,7 +1029,7 @@ protected:
     void narrow_stage();
     void trim_stage();
     void resize_card_cache(int mib);   ///< resize_cache() and mind_vram() for this engine's card
-    bool mind_card_vram();
+    bool mind_card_vram(bool allow_grow = true);
     size_t trim_card_kv(int64_t end);
     int64_t kv_rows_for(int64_t end) const;   ///< the rows cover() maps for `end`
     int64_t kv_grow() const;    ///< cover()'s step: kKvGrow, or kKvGrowBatch with batch slots off Metal
@@ -1251,6 +1260,8 @@ protected:
     bool luid_valid_ = false;
     uint8_t luid_[8] = {};
     VramBudgetRateLimiter vram_limiter_;
+    int64_t vram_last_mid_poll_ms_ = -1;
+    mutable int8_t sm75_cached_ = -1;
     size_t grain_ = 0;           ///< what the card maps VRAM in
     std::vector<Kv> kv_;         ///< the attention caches that grow with the sequence
     int64_t kv_rows_ = 0;        ///< the rows they have VRAM for

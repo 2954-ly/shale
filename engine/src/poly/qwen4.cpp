@@ -120,6 +120,10 @@ void Qwen4::load_geometry() {
     const int graphs_env = qwen4_graphs_env();
     if (graphs_env >= 0) {
         opt_.graphs = graphs_env != 0;
+    } else if (decode_graph_sm75() && opt_.graphs) {
+        std::fprintf(stderr,
+                     "strata-poly: Qwen4 sm_75: whole-trunk decode CUDA graphs enabled "
+                     "(STRATA_DECODE_GRAPH_SM75=0 disables)\n");
     } else if (qwen4_sm75() && opt_.graphs) {
         opt_.graphs = false;
         std::fprintf(stderr,
@@ -836,6 +840,16 @@ void Qwen4::alloc_caches() {
     if (hc_lr_ % 32 == 0)
         gr_lo_q8_ = dmalloc(8 * kernels::native_q8_1_bytes(hc_lr_), "GR lo Q8_1 scratch");
 #endif
+    all_moe_ids_supported_ = true;
+    for (const Layer& L : layers_) {
+        if (!L.moe) continue;
+        if (!kernels::native_mmvq_ids_supported((int) L.gu_type) ||
+            !kernels::native_mmvq_ids_supported((int) L.u_type) ||
+            !kernels::native_mmvq_ids_supported((int) L.d_type)) {
+            all_moe_ids_supported_ = false;
+            break;
+        }
+    }
 }
 
 void Qwen4::assign_scratch() {
@@ -1522,8 +1536,11 @@ void Qwen4::attn_store(Block& B, int64_t pos, int n, bool kv_proj_done) {
         return;
     }
     if (kv_ring() > 0) {
-        store_ring(B, pos, n, k_, v_);
-        return;
+        if (!hot_ring_direct(B, pos, n)) {
+            store_ring(B, pos, n, k_, v_);
+            return;
+        }
+        if (pos < prefetched_m_) prefetched_il_ = -1;
     }
     const int kv_stride = n_kv_ * head_dim_;
     if (opt_.kv_format == KvFmt::kQ4_0) {
@@ -1558,10 +1575,56 @@ void Qwen4::attn_store(Block& B, int64_t pos, int n, bool kv_proj_done) {
     }
 }
 
+bool Qwen4::hot_ring_direct(const Block& B, int64_t pos, int n) const {
+    const int ring = kv_ring();
+    return decode_graph_sm75() && ring > 0 && !rows_of_ && !B.ring_wrapped &&
+           (opt_.kv_format == KvFmt::kQ8_0 || opt_.kv_format == KvFmt::kFp16) &&
+           pos + n <= ring;
+}
+
+void Qwen4::flush_block_to_host(Block& B, int64_t upto) {
+    const int ring = kv_ring();
+    if (ring <= 0 || B.gdn) return;
+    const int64_t limit = std::min<int64_t>(upto, ring);
+    if (B.h_kv_synced >= limit) return;
+    const int64_t r0 = B.h_kv_synced;
+    const int64_t m = limit - r0;
+    const int kv_stride = n_kv_ * head_dim_;
+    if (opt_.kv_format == KvFmt::kQ8_0 && B.k_codes && B.h_k_codes) {
+        const size_t crow = (size_t) kv_stride;
+        const size_t srow = (size_t) (kv_stride / 32) * sizeof(uint16_t);
+        ck(cudaMemcpyAsync((uint8_t*) B.h_k_codes + (size_t) r0 * crow,
+                           (const uint8_t*) B.k_codes + (size_t) r0 * crow, (size_t) m * crow,
+                           cudaMemcpyDeviceToHost, cs(st_)), "kv lazy flush k_codes");
+        ck(cudaMemcpyAsync((uint8_t*) B.h_k_scales + (size_t) r0 * srow,
+                           (const uint8_t*) B.k_scales + (size_t) r0 * srow, (size_t) m * srow,
+                           cudaMemcpyDeviceToHost, cs(st_)), "kv lazy flush k_scales");
+        ck(cudaMemcpyAsync((uint8_t*) B.h_v_codes + (size_t) r0 * crow,
+                           (const uint8_t*) B.v_codes + (size_t) r0 * crow, (size_t) m * crow,
+                           cudaMemcpyDeviceToHost, cs(st_)), "kv lazy flush v_codes");
+        ck(cudaMemcpyAsync((uint8_t*) B.h_v_scales + (size_t) r0 * srow,
+                           (const uint8_t*) B.v_scales + (size_t) r0 * srow, (size_t) m * srow,
+                           cudaMemcpyDeviceToHost, cs(st_)), "kv lazy flush v_scales");
+        if (kv_store_ev_) ck(cudaEventRecord((cudaEvent_t) kv_store_ev_, cs(st_)), "kv_store_ev");
+    } else if (opt_.kv_format == KvFmt::kFp16 && B.keys && B.h_keys) {
+        const size_t row = (size_t) kv_stride * sizeof(uint16_t);
+        ck(cudaMemcpyAsync((uint8_t*) B.h_keys + (size_t) r0 * row,
+                           (const uint8_t*) B.keys + (size_t) r0 * row, (size_t) m * row,
+                           cudaMemcpyDeviceToHost, cs(st_)), "kv lazy flush keys");
+        ck(cudaMemcpyAsync((uint8_t*) B.h_vals + (size_t) r0 * row,
+                           (const uint8_t*) B.vals + (size_t) r0 * row, (size_t) m * row,
+                           cudaMemcpyDeviceToHost, cs(st_)), "kv lazy flush vals");
+        if (kv_store_ev_) ck(cudaEventRecord((cudaEvent_t) kv_store_ev_, cs(st_)), "kv_store_ev");
+    }
+    B.h_kv_synced = limit;
+}
+
 void Qwen4::store_ring(Block& B, int64_t pos, int n, const float* ks, const float* vs) {
     const int ring = kv_ring();
     const int kv_stride = n_kv_ * head_dim_;
     if (pos < prefetched_m_) prefetched_il_ = -1;
+    // Ensure any earlier hot-ring rows [0..min(pos, ring)) written via lazy VRAM path are mirrored before wrapping.
+    if (B.h_kv_synced < std::min<int64_t>(pos, ring)) flush_block_to_host(B, std::min<int64_t>(pos, ring));
     if (opt_.kv_format == KvFmt::kQ4_0) {
         const int nb = kv_stride / 32;
         const size_t q4_row = (size_t) nb * sizeof(block_q4_0);
@@ -1697,6 +1760,8 @@ void Qwen4::store_ring(Block& B, int64_t pos, int n, const float* ks, const floa
         }
     }
     if (kv_store_ev_) ck(cudaEventRecord((cudaEvent_t) kv_store_ev_, cs(st_)), "kv_store_ev");
+    if (pos + n > ring) B.ring_wrapped = true;
+    if (pos <= B.h_kv_synced) B.h_kv_synced = std::max(B.h_kv_synced, pos + n);
 }
 
 void Qwen4::start_kv_stage_dma(const Block& B, int buf, int64_t row0, int m, bool wait_store) {
@@ -2011,6 +2076,16 @@ int Qwen4::head_key(int il, int n) const {
 }
 
 void Qwen4::on_keep_truncate(int64_t new_pos, int, int) {
+    const int ring = kv_ring();
+    if (ring > 0) {
+        bool need_restore = false;
+        for (const Block& B : blocks_)
+            if (!B.gdn && B.ring_wrapped && new_pos < ring) { need_restore = true; break; }
+        if (need_restore) sync_hot_ring(new_pos);
+        for (Block& B : blocks_) {
+            if (!B.gdn) B.h_kv_synced = std::min(B.h_kv_synced, new_pos);
+        }
+    }
     if (!basinkv_) return;
     for (int il = 0; il < n_layer_; ++il) {
         if (runs(il) && blocks_[(size_t) il].basin_layer >= 0)
@@ -2019,6 +2094,11 @@ void Qwen4::on_keep_truncate(int64_t new_pos, int, int) {
 }
 
 void Qwen4::on_after_keep(int64_t new_pos) {
+    if (kv_ring() > 0) {
+        for (Block& B : blocks_) {
+            if (!B.gdn) B.h_kv_synced = std::min(B.h_kv_synced, new_pos);
+        }
+    }
     if (!basinkv_ || !draft_ || (int) blocks_.size() <= n_layer_) return;
     const int bl = blocks_[(size_t) n_layer_].basin_layer;
     if (bl >= 0) basinkv_->truncate_layer(bl, (int32_t) new_pos, st_);
@@ -2027,6 +2107,24 @@ void Qwen4::on_after_keep(int64_t new_pos) {
 bool Qwen4::can_record(int n) const {
     if (!basinkv_on()) return true;
     return n == 1 && basinkv_ && basinkv_->is_using_uva();
+}
+
+bool Qwen4::layer_fixed_for_whole(int il, int n) const {
+    if (layers_[(size_t) il].fixed) return true;
+    if (basinkv_on() || rows_of_) return false;
+    return hot_ring_direct(blocks_[(size_t) il], pos_, n) && room(n) <= kv_ring();
+}
+
+bool Qwen4::whole_graphs_only() const {
+    return decode_graph_sm75() && qwen4_graphs_env() != 1;
+}
+
+bool Qwen4::router_rows_to_host(int n) const {
+    if (whole_rec_) return false;
+    if (decode_graph_sm75() && !bell_ && !opt_.dump && n < kStageRows && all_cached() &&
+        n * n_used_ <= card_rows() && all_moe_ids_supported_)
+        return false;
+    return true;
 }
 
 void Qwen4::on_before_capture() {
@@ -2196,7 +2294,8 @@ void Qwen4::attn_basinkv(Block& B, int, int64_t pos, int n) {
 void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
     if (rows_of_) return attn_rows(B, il, n);
     if (basinkv_on()) return attn_basinkv(B, il, pos, n);
-    if (kv_ring() > 0) return attn_run_stream(B, il, pos, n);
+    const bool hot_direct = hot_ring_direct(B, pos, n) && (!recording_ || room(n) <= kv_ring());
+    if (kv_ring() > 0 && !hot_direct) return attn_run_stream(B, il, pos, n);
 
     int64_t first;
     const int32_t* axes = turns(pos, n, &first);
@@ -2607,6 +2706,10 @@ void Qwen4::on_keep(int64_t pos0, int n) {
 }
 
 void Qwen4::on_reset() {
+    for (Block& B : blocks_) {
+        B.h_kv_synced = 0;
+        B.ring_wrapped = false;
+    }
     if (df2_ && df2_active_) {
         df2_->reset();
         df2_pending_pos0_ = 0;
@@ -2841,7 +2944,10 @@ void Qwen4::draft_step(int32_t token, int i) {
                             kernels::native_mmvq_ids_supported((int) L.u_type) &&
                             kernels::native_mmvq_ids_supported((int) L.d_type);
 #else
-    const bool draft_card = false;
+    const bool draft_card = decode_graph_sm75() && all_cached() && card_moe(1) && L.card != 0 &&
+                            kernels::native_mmvq_ids_supported((int) L.gu_type) &&
+                            kernels::native_mmvq_ids_supported((int) L.u_type) &&
+                            kernels::native_mmvq_ids_supported((int) L.d_type);
 #endif
     if (!draft_card) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
     moe_shared(L, n_layer_, 1);
@@ -2970,11 +3076,12 @@ void Qwen4::sync_hot_ring(int64_t pos) {
     } else if (opt_.kv_format == KvFmt::kQ8_0) {
         const size_t crow = (size_t) kv_stride;
         const size_t srow = (size_t) (kv_stride / 32) * sizeof(uint16_t);
-        for (const Block& B : blocks_) {
+        for (Block& B : blocks_) {
             if (!B.k_codes || !B.h_k_codes) continue;
-            for (int64_t r = hot_lo; r < pos; ) {
+            const int64_t copy_end = std::min(pos, B.h_kv_synced);
+            for (int64_t r = hot_lo; r < copy_end; ) {
                 const int p0 = (int) (r % ring);
-                const int m = (int) std::min<int64_t>(pos - r, ring - p0);
+                const int m = (int) std::min<int64_t>(copy_end - r, ring - p0);
                 ck(cudaMemcpy((uint8_t*) B.k_codes + (size_t) p0 * crow, (const uint8_t*) B.h_k_codes + (size_t) r * crow,
                               (size_t) m * crow, cudaMemcpyHostToDevice), "sync_hot_ring");
                 ck(cudaMemcpy((uint8_t*) B.k_scales + (size_t) p0 * srow, (const uint8_t*) B.h_k_scales + (size_t) r * srow,
@@ -2985,20 +3092,23 @@ void Qwen4::sync_hot_ring(int64_t pos) {
                               (size_t) m * srow, cudaMemcpyHostToDevice), "sync_hot_ring");
                 r += m;
             }
+            if (pos <= ring) B.ring_wrapped = false;
         }
     } else {
         const size_t row = (size_t) kv_stride * sizeof(uint16_t);
-        for (const Block& B : blocks_) {
+        for (Block& B : blocks_) {
             if (!B.keys || !B.h_keys) continue;
-            for (int64_t r = hot_lo; r < pos; ) {
+            const int64_t copy_end = std::min(pos, B.h_kv_synced);
+            for (int64_t r = hot_lo; r < copy_end; ) {
                 const int p0 = (int) (r % ring);
-                const int m = (int) std::min<int64_t>(pos - r, ring - p0);
+                const int m = (int) std::min<int64_t>(copy_end - r, ring - p0);
                 ck(cudaMemcpy((uint8_t*) B.keys + (size_t) p0 * row, (const uint8_t*) B.h_keys + (size_t) r * row,
                               (size_t) m * row, cudaMemcpyHostToDevice), "sync_hot_ring");
                 ck(cudaMemcpy((uint8_t*) B.vals + (size_t) p0 * row, (const uint8_t*) B.h_vals + (size_t) r * row,
                               (size_t) m * row, cudaMemcpyHostToDevice), "sync_hot_ring");
                 r += m;
             }
+            if (pos <= ring) B.ring_wrapped = false;
         }
     }
 }
@@ -3036,6 +3146,17 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     }
 
     const int ring = kv_ring();
+    if (ring > 0 && (opt_.kv_format == KvFmt::kQ8_0 || opt_.kv_format == KvFmt::kFp16)) {
+        bool flushed = false;
+        const int64_t need = std::min<int64_t>(first + n, ring);
+        for (Block& B : blocks_) {
+            if (!B.gdn && B.h_kv_synced < need) {
+                flush_block_to_host(B, need);
+                flushed = true;
+            }
+        }
+        if (flushed) ck(cudaStreamSynchronize(cs(st_)), "save rows lazy flush");
+    }
     if (opt_.kv_format == KvFmt::kQ4_0) {
         const size_t q4_row = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
         const size_t at = (size_t) first * q4_row, bytes = (size_t) n * q4_row;
@@ -3193,7 +3314,12 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
         }
         src += (size_t) count * key_b;
     }
-    if (ring > 0) sync_hot_ring(first + n);
+    if (ring > 0) {
+        for (Block& B : blocks_) {
+            if (!B.gdn) B.h_kv_synced = std::max(B.h_kv_synced, first + n);
+        }
+        sync_hot_ring(first + n);
+    }
 }
 
 }  // namespace strata::poly
