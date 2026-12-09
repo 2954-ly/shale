@@ -4,6 +4,7 @@
 // Pure CUDA/HIP C++ (no CUDA-only inline PTX) so CUDA and wave32 HIP build identically.
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "qwen4_kernels.hpp"
+#include "fattn_q8_sm75.hpp"
 #include "fdec_int8tc_sm75.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/pdl.hpp"
@@ -2334,6 +2335,12 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
         fdec_qsa_q8_int8tc_sm75(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, part_buf, part_floats,
                                 dim, n_head, n_kv, rows, scale, ring, stream)) {
         launched("q4_qsa_attend_int8tc");
+        return;
+    }
+    if (is_q8 && rows > 16 &&
+        fattn_q8_qsa_sm75(q, kq8, vq8, sel_ids, sel_cap, sel_count, out,
+                          dim, n_head, n_kv, rows, scale, ring, stream)) {
+        launched("q4_qsa_attend_fattn_sm75");
         return;
     }
     const int n_chunks = (sel_cap + kQsaChunk - 1) / kQsaChunk;

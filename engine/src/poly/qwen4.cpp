@@ -3,6 +3,7 @@
 #include "qwen4.hpp"
 
 #include "fattn.hpp"
+#include "fattn_q8_sm75.hpp"
 #include "fdec_int8tc_sm75.hpp"
 #include "gguf_types.hpp"
 #include "mmq.hpp"
@@ -1819,6 +1820,9 @@ void Qwen4::attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, K
                        bool whole, float* out, float* ml_out, bool fd) {
     const bool q8 = codes_read();
     if (n >= kStageRows) {
+        if (q8 && fattn_q8_dense_sm75(q, kq8, vq8, pos, n, out, head_dim_, n_head_, n_kv_, attn_scale_,
+                                      st_, whole, ml_out, 0))
+            return;
         uint16_t* kw = q8 ? (uint16_t*) q8w_ : nullptr;
         uint16_t* vw = q8 ? kw + work_halves_ : nullptr;
         attend_batch(blas_, q, kc, vc, pos, n, score_, score_floats_, awork_, out, head_dim_, n_head_, n_kv_,
@@ -1844,7 +1848,9 @@ void Qwen4::attn_stream_dense(Block& B, int il, int64_t pos, int n, const float*
         if (n >= kStageRows) {
             uint16_t* kw = q8 ? (uint16_t*) q8w_ : nullptr;
             uint16_t* vw = q8 ? kw + work_halves_ : nullptr;
-            if (!(fattn_ && (q8 ? fattn_q8(q, kq8, vq8, pos, n, out, head_dim_, n_head_, n_kv_, attn_scale_, score_,
+            if (!(q8 && fattn_q8_dense_sm75(q, kq8, vq8, pos, n, out, head_dim_, n_head_, n_kv_, attn_scale_,
+                                            st_, false, nullptr, 0)) &&
+                !(fattn_ && (q8 ? fattn_q8(q, kq8, vq8, pos, n, out, head_dim_, n_head_, n_kv_, attn_scale_, score_,
                                            score_floats_, st_)
                                 : fattn_f16(q, B.keys, B.vals, pos, n, out, head_dim_, n_head_, n_kv_, attn_scale_,
                                             score_, score_floats_, st_))))
@@ -2371,7 +2377,9 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
     } else if (n >= kStageRows) {
         uint16_t* kw = q8 ? (uint16_t*) q8w_ : nullptr;
         uint16_t* vw = q8 ? kw + work_halves_ : nullptr;
-        if (!(fattn_ && (q8 ? fattn_q8(q_, kq8, vq8, pos, n, att_, head_dim_, n_head_, n_kv_, attn_scale_, score_,
+        if (!(q8 && fattn_q8_dense_sm75(q_, kq8, vq8, pos, n, att_, head_dim_, n_head_, n_kv_, attn_scale_,
+                                        st_, false, nullptr, 0)) &&
+            !(fattn_ && (q8 ? fattn_q8(q_, kq8, vq8, pos, n, att_, head_dim_, n_head_, n_kv_, attn_scale_, score_,
                                        score_floats_, st_)
                             : fattn_f16(q_, B.keys, B.vals, pos, n, att_, head_dim_, n_head_, n_kv_, attn_scale_,
                                         score_, score_floats_, st_))))
