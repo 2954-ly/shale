@@ -51,11 +51,11 @@ __host__ __device__ constexpr bool i8m_raw_type(int t) { return i8m_raw_bytes(t)
 // -> 8192] 309 -> 297; Q4_K [2048 -> 6144] 265 -> 280, Q5_K experts 357 -> 370); 256 otherwise.
 // (HIP: 256, 8 waves, for every tile: i8m_wmma below.  RX 9070 XT, Inkling 2 Mini's experts: 512 for the widest
 // tile was no faster)
-__host__ __device__ constexpr int i8m_threads(int t, int nj, int wr = 64) {
+__host__ __device__ constexpr int i8m_threads(int t, int nj, int wr = 64, bool sm75_compact = false) {
 #if defined(__HIPCC__)
-    return (void) t, (void) nj, (void) wr, 256;
+    return (void) t, (void) nj, (void) wr, (void) sm75_compact, 256;
 #else
-    return wr == 128 || (nj == 8 && t != 12 && t != 13) ? 512 : 256;
+    return wr == 128 || (nj == 8 && (sm75_compact || (t != 12 && t != 13))) ? 512 : 256;
 #endif
 }
 // Weight rows of a block: 128 for IQ3_XXS in the widest tile, each activation row it reads going into twice the
@@ -73,9 +73,14 @@ __host__ __device__ constexpr int i8m_rows(int t, int nj) {
 // Tiles of 16 weight rows a warp multiplies: two for Q8_0, Q4_K and Q5_K in the widest tile (RTX PRO 6000, 2,048 rows:
 // Q4_K [2048 -> 6144] 265 -> 253 us, LFM2.5's Q4_K experts 647 -> 632, Q8_0 [2048 -> 8192] 297 -> 287), one otherwise
 // (Q3_K experts 578 -> 642, IQ3_XXS 473 -> 498, Q6_K 345 -> 363 with two).
-__host__ __device__ constexpr int i8m_tiles_a(int t, int nj, int wr = 64) { return wr == 128 || (nj == 8 && (t == 8 || t == 12 || t == 13)) ? 2 : 1; }
+__host__ __device__ constexpr int i8m_tiles_a(int t, int nj, int wr = 64, bool sm75_compact = false) {
+    if (sm75_compact && nj == 8 && wr == 64) {
+        return 1;   // NA=1 for T=12/13 at 512th guarantees STACK==0 on sm_75
+    }
+    return wr == 128 || (nj == 8 && (t == 8 || t == 12 || t == 13)) ? 2 : 1;
+}
 
-template <int T, int NJ, int WR, bool RAW = false>
+template <int T, int NJ, int WR, bool RAW = false, bool SM75_COMPACT = false>
 struct I8mSmem {
     static constexpr int MT = 16 * NJ;                                           // activation rows of a tile
     static constexpr int GW = !i8_gg_type(T) && i8_grid_words(T) > 4 ? (i8_grid_words(T) + 3) / 4 * 4 : 0;
@@ -85,7 +90,7 @@ struct I8mSmem {
     // A type with a minimum per 32 values keeps {scale, minimum} of a sub-block together (PK): those of two sub-blocks
     // are one 16-byte read
     static constexpr bool PK = MN && !i8m_two(T);
-    static constexpr int LDS = PK ? 2 * NS + 4 : NS + 1, LDB = 9;               // strides: no two of a warp's reads in one bank
+    static constexpr int LDS = PK ? (SM75_COMPACT ? 2 * NS : 2 * NS + 4) : NS + 1, LDB = 9;
     static constexpr int M16 = i8m_min16(T) ? 1 : 0, LDM = 17;                   // Q2_K: [WR][LDM] minimums, one per 16 values
     // The activation rows' scales of a stage, by 32-value block: the rows in pairs, {d of the even row, d of the odd one}
     // and for a type with a minimum {scale * sum of both}, so that a thread reads the two rows of its products at once.
@@ -95,7 +100,7 @@ struct I8mSmem {
     static constexpr int S16 = MT + 4;
     static constexpr int o_sg = GW, o_w = o_sg + SG, o_x = o_w + WR * I8M_LD, o_ws = o_x + MT * I8M_LD, o_wm = o_ws + WR * LDS,
                          o_xq = (o_wm + (MN && !PK) * WR * LDB + M16 * WR * LDM + 3) / 4 * 4, o_x16 = o_xq + 8 * XSTR,
-                         o_id = o_x16 + M16 * 16 * S16, o_raw = (o_id + MT + 3) / 4 * 4,
+                         o_id = o_x16 + M16 * 16 * S16, o_raw = (o_id + (SM75_COMPACT ? 0 : MT) + 3) / 4 * 4,
                          RW = !RAW ? 0 : i8m_raw_bytes(T) % 16 == 0 ? i8m_raw_bytes(T) / 4 : ((i8m_raw_bytes(T) + 15) / 16 + 1) * 4,
                          total = o_raw + WR * RW;
     static constexpr size_t bytes = (size_t) total * 4;
@@ -526,20 +531,20 @@ __global__ void __launch_bounds__(I8M_NT) i8m_quantize4_kernel(const float* __re
     }
 }
 
-template <int T, int NJ, int WR, bool RAW>
-__global__ void __launch_bounds__(i8m_threads(T, NJ, WR)) i8m_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_bytes,
+template <int T, int NJ, int WR, bool RAW, bool SM75_COMPACT = false>
+__global__ void __launch_bounds__(i8m_threads(T, NJ, WR, SM75_COMPACT)) i8m_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_bytes,
                                                                   int n_out, int K,
                                                     const uint8_t* __restrict__ X, const float* __restrict__ XD,
                                                     const float* __restrict__ XS, const int32_t* __restrict__ bounds, int ch_per_e,
                                                     const int32_t* __restrict__ ids, const int32_t* __restrict__ from,
                                                     const long long* __restrict__ at, float* __restrict__ Y, long long ldy) {
 #if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750) || I8M_HIP   // (a pass for an older card compiles this empty: the host asks i8m_arch_kernel / i8m_card first)
-    using SM = I8mSmem<T, NJ, WR, RAW>;
+    using SM = I8mSmem<T, NJ, WR, RAW, SM75_COMPACT>;
     constexpr int MT = SM::MT, LDS = SM::LDS, LDB = SM::LDB, XQ = SM::XQ, XSTR = SM::XSTR;
     // NT threads.  A warp multiplies NA tiles of 16 weight rows (two where the activation rows are many: each piece of
     // them read out of shared memory goes into two products) with NJW tiles of 8 activation rows; RG warps side by
     // side down the weight rows, CG across the activation rows.
-    constexpr int NT = i8m_threads(T, NJ, WR), NA = i8m_tiles_a(T, NJ, WR), RG = WR / (16 * NA), CG = NT / 32 / RG;
+    constexpr int NT = i8m_threads(T, NJ, WR, SM75_COMPACT), NA = i8m_tiles_a(T, NJ, WR, SM75_COMPACT), RG = WR / (16 * NA), CG = NT / 32 / RG;
     constexpr int NJW = 2 * NJ / CG, NX = MT * 16 / NT;
     (void) NJW;
     constexpr int RT = NT / WR;   // threads of a weight row: each decodes 8 / RT of its 8 sub-blocks a stage
@@ -594,7 +599,9 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR)) i8m_kernel(const uint8
     } else if constexpr (T == 39 || T == 40) {   // MXFP4 (kvalues_mxfp4) and NVFP4 (kvalues_fp4): 0 1 2 3 4 6 8 12, then 0 -1 -2 -3 -4 -6 -8 -12
         kv[0] = 0x03020100u; kv[1] = 0x0C080604u; kv[2] = 0xFDFEFF00u; kv[3] = 0xF4F8FAFCu;
     }
-    if (tid < MT) s_id[tid] = tid < ntok ? (ids ? ids[c0 + tid] : c0 + tid) : -1;
+    if constexpr (!SM75_COMPACT) {
+        if (tid < MT) s_id[tid] = tid < ntok ? (ids ? ids[c0 + tid] : c0 + tid) : -1;
+    }
 
     // this thread's weight sub-blocks: row wr of the tile, its sub-blocks r0, r0 + RT, ... of a stage's 8
     const int wr = tid / RT, r0 = tid % RT;
@@ -1233,7 +1240,8 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR)) i8m_kernel(const uint8
         if (j0 >= ntok) break;
 #pragma unroll
         for (int l = 0; l < 2; ++l) {
-            const int id = s_id[j0 + 2 * tg + l];
+            const int col = j0 + 2 * tg + l;
+            const int id = SM75_COMPACT ? (col < ntok ? (ids ? ids[c0 + col] : c0 + col) : -1) : s_id[col];
             if (id < 0) continue;
             float* out = Y + (size_t) id * (size_t) ldy;
 #pragma unroll
@@ -1328,17 +1336,17 @@ I8mCard i8m_card() {
 #endif
 }
 
-template <int T, int NJ, int WR, bool RAW>
+template <int T, int NJ, int WR, bool RAW, bool SM75_COMPACT = false>
 bool i8m_launch(int dev, dim3 grid, cudaStream_t s, const uint8_t* W, size_t mat_bytes, size_t row_bytes, int n_out, int K,
                 const uint8_t* X, const float* XD, const float* XS, const int32_t* bounds, int ch, const int32_t* ids,
                 const int32_t* from, const long long* at, float* Y, long long ldy) {
-    constexpr size_t bytes = I8mSmem<T, NJ, WR, RAW>::bytes;
+    constexpr size_t bytes = I8mSmem<T, NJ, WR, RAW, SM75_COMPACT>::bytes;
     static bool attr[64];   // the attribute belongs to a card (see gemm_iq_f16_grouped)
     if (!attr[dev]) {
-        (void) cudaFuncSetAttribute(i8m_kernel<T, NJ, WR, RAW>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
+        (void) cudaFuncSetAttribute(i8m_kernel<T, NJ, WR, RAW, SM75_COMPACT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
         attr[dev] = true;
     }
-    i8m_kernel<T, NJ, WR, RAW><<<grid, i8m_threads(T, NJ, WR), bytes, s>>>(W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, ch,
+    i8m_kernel<T, NJ, WR, RAW, SM75_COMPACT><<<grid, i8m_threads(T, NJ, WR, SM75_COMPACT), bytes, s>>>(W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, ch,
                                                                        ids, from, at, Y, ldy);
     return cudaGetLastError() == cudaSuccess;
 }
@@ -1371,6 +1379,24 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
     // many blocks a multiprocessor as without it (its shared memory took Qwen3.6's experts, 64 rows of activations, from
     // two blocks to one: 6% slower).  (The blocks a multiprocessor by shared memory, 1 KB of it the system's a block.)
     static const bool raw_on = [] { const char* v = std::getenv("STRATA_I8M_RAW"); return v == nullptr || v[0] != '0'; }();
+    static const bool pf_sm75_compact = [] {
+        const char* v = std::getenv("STRATA_PF_SM75_COMPACT");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    // Shale v0.2 Turing sm_75 compact SMEM unlock (default ON; set STRATA_PF_SM75_COMPACT=0 to disable):
+    // drops T=12 (Q4_K) / T=13 (Q5_K) NJ=8 from 66,176 B -> 64,640 B (<= 65,536 B) with 512 threads & NA=1 (STACK==0).
+    constexpr bool kCanCompact = (T == 12 || T == 13);
+    if constexpr (kCanCompact) {
+        if (pf_sm75_compact && card.arch == 750 && nj == 8 && wr == 64 &&
+            I8mSmem<T, 8, 64, false, true>::bytes <= card.shared) {
+            const long long ch = (max_rows + 127) / 128, gy = (long long) n_mats * ch;
+            if (gy <= 65535) {
+                const dim3 grid((unsigned) ((n_out + 63) / 64), (unsigned) gy);
+                return i8m_launch<T, 8, 64, false, true>(dev, grid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS,
+                                                         bounds, (int) ch, ids, from, at, Y, ldy);
+            }
+        }
+    }
     const auto per_sm = [&](size_t b) { return card.shared_sm / (b + 1024); };
     // (Turing has no cp.async to copy it with, nor has HIP)
 #if defined(__HIPCC__)
