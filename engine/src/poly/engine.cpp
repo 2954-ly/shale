@@ -954,6 +954,7 @@ Engine::Engine() = default;
 Engine::~Engine() {
     next_.reset();
     OnCard here(device_, split_);
+    kernels::lmhead_prune_sm75_destroy(&lmhead_prune_);
     map_quit_.store(true);
     if (mapper_.joinable()) mapper_.join();
     {
@@ -4259,6 +4260,10 @@ void Engine::load(const Options& o) {
             const TensorInfo* head = gg_->find("output.weight");
             output_ = upload(head ? head : gg_->find("token_embd.weight"), "output.weight", n_embd_, n_vocab_,
                              kAnyMat);
+            if (!next_ && kernels::lmhead_prune_sm75_enabled() && (int) output_.type == 14 &&
+                n_embd_ == 2048 && (n_vocab_ & 15) == 0 && output_.scale == 1.0f) {
+                dense_at_ += kernels::lmhead_prune_sm75_extra_inplace_bytes((int) n_vocab_, (int) n_embd_);
+            }
         }
         if (draft_) load_drafter();
         if (pass == 0) {
@@ -4286,6 +4291,11 @@ void Engine::load(const Options& o) {
                    opt_.window > 1;
     if (block_guess_ && !own_blocks()) std::fprintf(stderr, "strata-poly: STRATA_BLOCK_GUESS: the model guesses its own blocks\n");
     alloc();
+    if (!next_ && kernels::lmhead_prune_sm75_enabled() && output_.p && (int) output_.type == 14 &&
+        n_embd_ == 2048 && (n_vocab_ & 15) == 0 && output_.scale == 1.0f &&
+        draft_head_.p != output_.p) {
+        kernels::lmhead_prune_sm75_init(&lmhead_prune_, output_.p, (int) n_vocab_, (int) n_embd_, st_);
+    }
     if (!opt_.profile.empty()) read_profile(opt_.profile, (int) layers_.size(), n_expert_, prior_);
     fill_expert_cache();
 #if !defined(STRATA_GPU_METAL)
@@ -9888,17 +9898,39 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     const auto logits_rows = [&](int r0, int m) {
         float* lg = wlogits_ + (size_t) r0 * n_vocab_;
         output_rows(0, m, xn_);
-        lin(output_, xn_, lg, m);
-        finish_logits(lg, m);
-        if (picks) {
-            likeliest_rows(lg, n_vocab_, m, d_picks_ + r0, st_);
-            ck(cudaMemcpyAsync(h_picks_ + r0, d_picks_ + r0, (size_t) m * sizeof(Likeliest), cudaMemcpyDeviceToHost,
-                               cs(st_)),
-               "logits");
+        if (lmhead_prune_.ready) {
+            if (picks && m >= 1 && m <= 8 && output_.scale == 1.0f) {
+                kernels::lmhead_prune_sm75_picks(&lmhead_prune_, xn_, wlogits_, d_picks_ + r0, m, st_);
+                ck(cudaMemcpyAsync(h_picks_ + r0, d_picks_ + r0, (size_t) m * sizeof(Likeliest), cudaMemcpyDeviceToHost,
+                                   cs(st_)),
+                   "logits");
+            } else {
+                kernels::lmhead_split33_full_logits(&lmhead_prune_, xn_, lg, m, output_.scale, st_);
+                finish_logits(lg, m);
+                if (picks) {
+                    likeliest_rows(lg, n_vocab_, m, d_picks_ + r0, st_);
+                    ck(cudaMemcpyAsync(h_picks_ + r0, d_picks_ + r0, (size_t) m * sizeof(Likeliest),
+                                       cudaMemcpyDeviceToHost, cs(st_)),
+                       "logits");
+                } else {
+                    ck(cudaMemcpyAsync(h_wlogits_ + (size_t) r0 * n_vocab_, lg, (size_t) m * n_vocab_ * sizeof(float),
+                                       cudaMemcpyDeviceToHost, cs(st_)),
+                       "logits");
+                }
+            }
         } else {
-            ck(cudaMemcpyAsync(h_wlogits_ + (size_t) r0 * n_vocab_, lg, (size_t) m * n_vocab_ * sizeof(float),
-                               cudaMemcpyDeviceToHost, cs(st_)),
-               "logits");
+            lin(output_, xn_, lg, m);
+            finish_logits(lg, m);
+            if (picks) {
+                likeliest_rows(lg, n_vocab_, m, d_picks_ + r0, st_);
+                ck(cudaMemcpyAsync(h_picks_ + r0, d_picks_ + r0, (size_t) m * sizeof(Likeliest), cudaMemcpyDeviceToHost,
+                                   cs(st_)),
+                   "logits");
+            } else {
+                ck(cudaMemcpyAsync(h_wlogits_ + (size_t) r0 * n_vocab_, lg, (size_t) m * n_vocab_ * sizeof(float),
+                                   cudaMemcpyDeviceToHost, cs(st_)),
+                   "logits");
+            }
         }
         // with guesses: each row's output for its sequence's draft block, in its rows after the first, as window()
         // leaves them (draft_rows())
@@ -10475,6 +10507,26 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
             output_rows(n - m, m, h);
             dbg("out_norm", n_layer_, h, n_embd_);
             if (!want_logits) return;
+            if (lmhead_prune_.ready) {
+                if (picks && output_.scale == 1.0f) {
+                    kernels::lmhead_prune_sm75_picks(&lmhead_prune_, h + (size_t) (m - 1) * n_embd_, wlogits_,
+                                                     d_picks_, 1, st_);
+                    ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)), "logits");
+                    return;
+                }
+                kernels::lmhead_split33_full_logits(&lmhead_prune_, h + (size_t) (m - 1) * n_embd_, logits_, 1,
+                                                    output_.scale, st_);
+                finish_logits(logits_, 1);
+                if (picks) {
+                    likeliest(logits_, n_vocab_, d_picks_, st_);
+                    ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)), "logits");
+                    return;
+                }
+                ck(cudaMemcpyAsync(h_logits_, logits_, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,
+                                   cs(st_)),
+                   "logits");
+                return;
+            }
             lin(output_, h + (size_t) (m - 1) * n_embd_, logits_, 1);
             finish_logits(logits_, 1);
             if (picks) {   // the lowest id of the largest score, as most_likely() picks it
@@ -10532,7 +10584,12 @@ void Engine::eval_all_logits(const int32_t* tokens, int n,
     const int slice_cap = std::max(1, std::min(wlogits_rows_, 32));
     for (int off = 0; off < n; off += slice_cap) {
         const int m = std::min(slice_cap, n - off);
-        lin(output_, h + (size_t) off * (size_t) n_embd_, wlogits_, m);
+        if (lmhead_prune_.ready) {
+            kernels::lmhead_split33_full_logits(&lmhead_prune_, h + (size_t) off * (size_t) n_embd_, wlogits_, m,
+                                                output_.scale, st_);
+        } else {
+            lin(output_, h + (size_t) off * (size_t) n_embd_, wlogits_, m);
+        }
         finish_logits(wlogits_, m);
         ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) m * (size_t) n_vocab_ * sizeof(float),
                            cudaMemcpyDeviceToHost, cs(st_)),
@@ -11181,16 +11238,39 @@ void Engine::window(const int32_t* tokens, int t) {
     }
     float* h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
     output_rows(0, t, h);
-    lin(output_, h, wlogits_, t);
-    finish_logits(wlogits_, t);
-    if (picks) {
-        likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
-        ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
-           "logits");
-        if (want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
+    if (lmhead_prune_.ready) {
+        if (picks && t >= 1 && t <= 8 && output_.scale == 1.0f) {
+            kernels::lmhead_prune_sm75_picks(&lmhead_prune_, h, wlogits_, d_picks_, t, st_);
+            ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
+               "logits");
+            if (want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
+        } else {
+            kernels::lmhead_split33_full_logits(&lmhead_prune_, h, wlogits_, t, output_.scale, st_);
+            finish_logits(wlogits_, t);
+            if (picks) {
+                likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
+                ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
+                   "logits");
+                if (want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
+            } else {
+                ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,
+                                   cs(st_)),
+                   "logits");
+            }
+        }
     } else {
-        ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
-           "logits");
+        lin(output_, h, wlogits_, t);
+        finish_logits(wlogits_, t);
+        if (picks) {
+            likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
+            ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
+               "logits");
+            if (want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
+        } else {
+            ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,
+                               cs(st_)),
+               "logits");
+        }
     }
     ck(cudaStreamSynchronize(cs(st_)), "window");
     if (timed && !recorded_ && !freeze_experts_) took_way(t, ms_since(t0));

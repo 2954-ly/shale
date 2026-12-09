@@ -15,6 +15,7 @@
 #pragma once
 
 #include "cpu_experts.hpp"
+#include "strata/kernels/lmhead_prune_sm75.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
 
@@ -1228,6 +1229,7 @@ protected:
 
     std::vector<Layer> layers_;   ///< the model's, and after them the draft block
     Dev out_norm_, output_;
+    kernels::LmHeadPruneSm75State lmhead_prune_;   ///< opt-in sm_75 exact Split-3/3 pruned LM Head (STRATA_LMHEAD_PRUNE_SM75)
     Dev draft_head_;                 ///< --draft-vocab-file: output_'s selected rows, gathered once (empty: use output_)
     std::vector<int32_t> draft_ids_;  ///< compact draft-head row -> real token id
     int32_t* draft_ids_dev_ = nullptr;///< the same ids on the card, only for gather_rows() at load
