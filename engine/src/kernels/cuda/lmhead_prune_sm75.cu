@@ -1,4 +1,5 @@
 #include "strata/kernels/lmhead_prune_sm75.hpp"
+#include "strata/kernels/q8_1_finite.hpp"
 #include "strata/poly/kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -21,18 +22,13 @@ static_assert(sizeof(Q81Block) == 36);
 
 // CTA-Tile-Major Plane A (16 rows x 256 weights = 1856 B = 116 x uint4, 100% 16B aligned).
 // For V=248,320 (15,520 tiles) x 8 superblocks: 219.77 MiB total.
+// Original Q6_K output.weight stays 100% untouched for exact Stage-2 evaluation & temperature > 0 fallback!
 struct alignas(16) PlaneATileSB {
     uint32_t hi3[8][16][3];
     int8_t sc[16][16];
     half2 d_err[16];
 };
 static_assert(sizeof(PlaneATileSB) == 1856);
-
-// Row-major Plane B (lo3 residual bits only, read ONLY for surviving rows): 96 B/sb = 768 B/row (181.88 MiB total).
-struct alignas(16) PlaneBSB {
-    uint32_t lo3[8][3];
-};
-static_assert(sizeof(PlaneBSB) == 96);
 
 struct PackedActSB {
     uint4 xq4[8][8][2];
@@ -63,6 +59,11 @@ __device__ __forceinline__ uint64_t pack_pick_max(float val, int32_t row) {
 
 __device__ __forceinline__ float ld_fp16_b2(const uint8_t* p) {
     return __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(p))));
+}
+
+__device__ __forceinline__ uint32_t ld32_b2(const uint8_t* p) {
+    const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p);
+    return (uint32_t) __ldg(p16) | ((uint32_t) __ldg(p16 + 1) << 16);
 }
 
 __device__ __forceinline__ void pack32_3bit_warp(uint32_t v, int lane, uint32_t& u0, uint32_t& u1, uint32_t& u2) {
@@ -103,9 +104,9 @@ __device__ __forceinline__ void mma_s8_m8n8k16_pair(int32_t (&d)[4], uint32_t a0
 #endif
 }
 
-__global__ void __launch_bounds__(256) lmhead_repack_q6k_split33_kernel(
-    const uint8_t* __restrict__ q6k, PlaneATileSB* __restrict__ planeA, PlaneBSB* __restrict__ planeB,
-    int n_out, int n_sb) {
+// One-time load-time GPU index builder: reads Q6_K output.weight read-only, writes PlaneA (219.77 MiB).
+__global__ void __launch_bounds__(256) lmhead_build_planeA_q6k_kernel(
+    const uint8_t* __restrict__ q6k, PlaneATileSB* __restrict__ planeA, int n_out, int n_sb) {
     const int row = blockIdx.x;
     if (row >= n_out) return;
     const int sb = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -115,7 +116,6 @@ __global__ void __launch_bounds__(256) lmhead_repack_q6k_split33_kernel(
     const float d = ld_fp16_b2(blk + 208);
     const int8_t* sc_p = reinterpret_cast<const int8_t*>(blk + 192);
     PlaneATileSB* dstA = planeA + (size_t) tile * n_sb + sb;
-    PlaneBSB* dstB = planeB + (size_t) row * n_sb + sb;
     if (lane < 16) dstA->sc[lr][lane] = sc_p[lane];
     float err_sq = 0.0f;
 #pragma unroll
@@ -125,12 +125,10 @@ __global__ void __launch_bounds__(256) lmhead_repack_q6k_split33_kernel(
         const uint8_t ql_b = blk[ql_off + lane], qh_b = blk[128 + 32 * n + lane];
         const int q = ((qid < 2) ? (ql_b & 0xF) : (ql_b >> 4)) | (((qh_b >> (2 * qid)) & 3) << 4);
         const uint32_t hi3 = (uint32_t) (q >> 3), lo3 = (uint32_t) (q & 7);
-        uint32_t h0, h1, h2, l0, l1, l2;
+        uint32_t h0, h1, h2;
         pack32_3bit_warp(hi3, lane, h0, h1, h2);
-        pack32_3bit_warp(lo3, lane, l0, l1, l2);
         if (lane == 0) {
             dstA->hi3[g][lr][0] = h0; dstA->hi3[g][lr][1] = h1; dstA->hi3[g][lr][2] = h2;
-            dstB->lo3[g][0] = l0; dstB->lo3[g][1] = l1; dstB->lo3[g][2] = l2;
         }
         const float rf = d * (float) sc_p[g * 2 + (lane >> 4)] * (float) ((int) lo3 - 4);
         err_sq += rf * rf;
@@ -142,6 +140,8 @@ __global__ void __launch_bounds__(256) lmhead_repack_q6k_split33_kernel(
     }
 }
 
+// Stage 0: Bit-identical Q8_1 quantization (matches native_quantize_q8_1_kernel via q8_1_finite.hpp)
+// + L1-friendly PackedActSB + exact per-superblock L2 norm on quantized x_q8 + workspace reset.
 __global__ void __launch_bounds__(256) lmhead_stage0_quant_pack_sm75_kernel(
     const float* __restrict__ x, Q81Block* __restrict__ xq, PackedActSB* __restrict__ pact,
     PruneWorkspace* __restrict__ ws, int T, int n_sb) {
@@ -170,21 +170,20 @@ __global__ void __launch_bounds__(256) lmhead_stage0_quant_pack_sm75_kernel(
 #pragma unroll
     for (int b = 0; b < 8; ++b) {
         const int blk_idx = sb * 8 + b;
-        const float rv = x[(size_t) tk * (n_sb * 256) + blk_idx * 32 + lane];
-        const float v = isfinite(rv) ? rv : 0.0f;
-        float amax = fabsf(v), sum = v;
+        const float xi = x[(size_t) tk * (n_sb * 256) + blk_idx * 32 + lane];
+        float amax = fabsf(xi), sum = xi;
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
             sum += __shfl_xor_sync(0xffffffffu, sum, o);
         }
-        const float d = amax / 127.0f;
-        const int q = (d > 0.0f) ? max(-127, min(127, __float2int_rn(v / d))) : 0;
+        const float d = q8_1_finite(amax / 127.0f);
+        const int8_t q = q8_1_quant(xi, d, amax);
+        const half2 ds = q8_1_ds(d, sum);
         Q81Block* dst = xq + (size_t) tk * (n_sb * 8) + blk_idx;
-        dst->qs[lane] = (int8_t) q;
-        const half2 ds = __floats2half2_rn(d, isfinite(sum) ? sum : 0.0f);
+        dst->qs[lane] = q;
         if (lane == 0) dst->ds = ds;
-        reinterpret_cast<int8_t*>(pact[sb].xq4[b][tk])[lane] = (int8_t) q;
+        reinterpret_cast<int8_t*>(pact[sb].xq4[b][tk])[lane] = q;
         const float dx_exact = __low2float(ds);
         if (lane == 0) pact[sb].dx[b][tk] = dx_exact;
         const float xv = dx_exact * (float) q;
@@ -195,11 +194,12 @@ __global__ void __launch_bounds__(256) lmhead_stage0_quant_pack_sm75_kernel(
     if (lane == 0) ws->h_blk_norm[tk][sb] = sqrtf(sb_sq) * 1.0005f + 1e-5f;
 }
 
+// Stage 1: Software-pipelined 128-th (8 blk/SM) m8n8k16 INT8 TC coarse scan over PlaneA (219.77 MiB).
+// Writes ONLY half ub_tile_out (3.80 MiB, ZERO approx_tile_out write!).
 __global__ void __launch_bounds__(128, 8) lmhead_stage1_coarse_scan_sm75_kernel(
     const PlaneATileSB* __restrict__ planeA,
     const PackedActSB* __restrict__ pact,
     PruneWorkspace* __restrict__ ws,
-    float* __restrict__ approx_tile_out,
     half* __restrict__ ub_tile_out,
     int n_out, int n_sb, int T) {
     const int tile = blockIdx.x, r_base = tile * 16;
@@ -291,9 +291,7 @@ __global__ void __launch_bounds__(128, 8) lmhead_stage1_coarse_scan_sm75_kernel(
             ap = s_red[0][tk][lr] + s_red[1][tk][lr] + s_red[2][tk][lr] + s_red[3][tk][lr];
             ub_h = __float2half_ru(ap + s_err[tk * 16 + lr] + 1e-3f);
         }
-        const size_t oidx = ((size_t) tile * T + tk) * 16u + lr;
-        approx_tile_out[oidx] = ap;
-        ub_tile_out[oidx] = ub_h;
+        ub_tile_out[((size_t) tile * T + tk) * 16u + lr] = ub_h;
 
         uint64_t my_pk = (r < n_out) ? pack_pick_max(ap, r) : 0ull;
 #pragma unroll
@@ -307,53 +305,73 @@ __global__ void __launch_bounds__(128, 8) lmhead_stage1_coarse_scan_sm75_kernel(
     }
 }
 
-__device__ __forceinline__ float fine_residual_dot_warp(
-    const PlaneATileSB* __restrict__ planeA, const PlaneBSB* __restrict__ planeB,
-    const Q81Block* __restrict__ xq, int r, int tk, int n_sb, int lane) {
-    const int sb = lane >> 2, lg = lane & 3;
-    const int tile = r >> 4, lr = r & 15;
-    const PlaneATileSB* pA = planeA + (size_t) tile * n_sb + sb;
-    const PlaneBSB* pB = planeB + (size_t) r * n_sb + sb;
-    const float d_all = __low2float(__ldg(&pA->d_err[lr]));
-    const Q81Block* xb = xq + ((size_t) tk * n_sb + sb) * 8;
-    float sum = 0.0f;
+// 0-ULP EXACT Q6_K row evaluator matching dense_i8_tc_decode_sm75_kernel<Q6_K> reduction order BIT-FOR-BIT!
+// Reads untouched row-major original Q6_K output.weight (1680 B/row, zero tile-scatter amplification!).
+// 32 lanes = 4 groups (w = lane>>3 in 0..3) x 2 halves (half16 = (lane>>2)&1) x 4 lanes (tig = lane&3).
+__device__ __forceinline__ float exact_q6k_row_dot_0ulp_warp(
+    const uint8_t* __restrict__ q6k, const Q81Block* __restrict__ xq, int r, int tk, int n_sb, int lane) {
+    const int w = lane >> 3;           // 0..3 (matches warp 0..3 in dense_i8_tc_decode_sm75_kernel!)
+    const int half16 = (lane >> 2) & 1; // 0..1
+    const int tig = lane & 3;          // 0..3 (4 bytes per lane -> 16 weights across 4 lanes)
+    const int l0 = half16 * 16;
+
+    const uint8_t* row_p = q6k + (size_t) r * (size_t) n_sb * 210u;
+    const Q81Block* x_row = xq + (size_t) tk * (size_t) n_sb * 8u;
+    float acc_w = 0.0f;
+
+#pragma unroll 1
+    for (int sb = 0; sb < n_sb; ++sb) {
+        const uint8_t* blk = row_p + (size_t) sb * 210u;
+        const float d_all = ld_fp16_b2(blk + 208);
+        const int8_t* sc_p = reinterpret_cast<const int8_t*>(blk + 192);
+        const Q81Block* x_sb = x_row + sb * 8;
+
 #pragma unroll
-    for (int s = 0; s < 2; ++s) {
-        const int g = lg + s * 4;
-        const uint32_t l0 = __ldg(&pB->lo3[g][0]), l1 = __ldg(&pB->lo3[g][1]), l2 = __ldg(&pB->lo3[g][2]);
-        const Q81Block* x = xb + g;
-        const float dx = __low2float(x->ds);
-        const uint32_t* x32 = reinterpret_cast<const uint32_t*>(x->qs);
-#pragma unroll
-        for (int half16 = 0; half16 < 2; ++half16) {
-            int dot = 0;
-#pragma unroll
-            for (int tig = 0; tig < 4; ++tig) {
-                const uint32_t ls0 = (tig < 2) ? l0 : l1;
-                const uint32_t ls1 = (tig & 1) ? l1 : l0;
-                const int sh0 = (tig & 1) * 3;
-                const uint32_t lo4 = (half16 == 0) ? unpack4_3bit_half0(ls0, sh0) : unpack4_3bit_half1(ls1, l2, tig, sh0);
-                dot = __dp4a((int) __vsub4(lo4, 0x04040404u), (int) x32[half16 * 4 + tig], dot);
+        for (int pass = 0; pass < 2; ++pass) {
+            const int b = w + pass * 4;
+            const int n = pass;
+            const int qid = w;
+            const int ql_off = 64 * n + ((qid & 1) ? 32 : 0);
+
+            const uint32_t qh = ld32_b2(blk + 128 + 32 * n + l0 + tig * 4);
+            const uint32_t src = ld32_b2(blk + ql_off + l0 + tig * 4);
+            const uint32_t lo = (qid < 2) ? (src & 0x0F0F0F0Fu) : ((src >> 4) & 0x0F0F0F0Fu);
+            const uint32_t a = __vsub4(lo | (((qh >> (2 * qid)) & 0x03030303u) << 4), 0x20202020u);
+
+            const Q81Block* xb = x_sb + b;
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(xb->qs + l0 + tig * 4);
+            int dot = __dp4a((int) a, (int) b0, 0);
+            // Exact integer sum over 4 lanes (tig = 0..3) -> 16-element exact int32 dot product!
+            dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+            dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+
+            // Exchange half16=1 dot into half16=0 lane (tig==0) so ONE lane executes the exact sequential FMA!
+            const int dot_h1 = __shfl_xor_sync(0xffffffffu, dot, 4);
+            if (half16 == 0 && tig == 0) {
+                const float dx = __low2float(xb->ds);
+                const float dw0 = d_all * (float) sc_p[2 * b + 0];
+                const float dw1 = d_all * (float) sc_p[2 * b + 1];
+                acc_w = fmaf(dw0 * dx, (float) dot, acc_w);
+                acc_w = fmaf(dw1 * dx, (float) dot_h1, acc_w);
             }
-            sum = fmaf(d_all * (float) __ldg(&pA->sc[lr][g * 2 + half16]) * dx, (float) dot, sum);
         }
     }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-    return sum;
+    // Exact final reduction order: s_red[0] + s_red[1] + s_red[2] + s_red[3]
+    const float s0 = __shfl_sync(0xffffffffu, acc_w, 0);
+    const float s1 = __shfl_sync(0xffffffffu, acc_w, 8);
+    const float s2 = __shfl_sync(0xffffffffu, acc_w, 16);
+    const float s3 = __shfl_sync(0xffffffffu, acc_w, 24);
+    return s0 + s1 + s2 + s3;
 }
 
 __global__ void __launch_bounds__(256) lmhead_stage1b_exact_seed_sm75_kernel(
-    const PlaneATileSB* __restrict__ planeA, const PlaneBSB* __restrict__ planeB,
-    const Q81Block* __restrict__ xq, const float* __restrict__ approx_tile_out,
+    const uint8_t* __restrict__ q6k_orig, const Q81Block* __restrict__ xq,
     PruneWorkspace* __restrict__ ws, int n_sb, int T) {
     const int tk = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (tk >= T) return;
     const int r_seed = (int) (0xFFFFFFFFu - (uint32_t) (ws->seed_packed[tk] & 0xFFFFFFFFull));
-    const float fine_v = fine_residual_dot_warp(planeA, planeB, xq, r_seed, tk, n_sb, lane);
+    const float exact_v = exact_q6k_row_dot_0ulp_warp(q6k_orig, xq, r_seed, tk, n_sb, lane);
     if (lane == 0) {
-        const float ap = approx_tile_out[((size_t) (r_seed >> 4) * T + tk) * 16u + (r_seed & 15)];
-        const float exact_v = ap + fine_v;
         ws->tau[tk] = exact_v;
         ws->pick_packed[tk] = pack_pick_max(exact_v, r_seed);
     }
@@ -398,8 +416,7 @@ __global__ void __launch_bounds__(256) lmhead_stage1c_filter_sm75_kernel(
 }
 
 __global__ void __launch_bounds__(256) lmhead_stage2_exact_survivors_sm75_kernel(
-    const PlaneATileSB* __restrict__ planeA, const PlaneBSB* __restrict__ planeB,
-    const Q81Block* __restrict__ xq, const float* __restrict__ approx_tile_out,
+    const uint8_t* __restrict__ q6k_orig, const Q81Block* __restrict__ xq,
     PruneWorkspace* __restrict__ ws, const int32_t* __restrict__ surv_ids,
     int n_out, int n_sb, int T) {
     const int gwarp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -412,10 +429,9 @@ __global__ void __launch_bounds__(256) lmhead_stage2_exact_survivors_sm75_kernel
         uint64_t best = 0ull;
         for (int i = gwarp; i < count; i += nwarps) {
             const int r = ovf ? i : ids[i];
-            const float fine_v = fine_residual_dot_warp(planeA, planeB, xq, r, tk, n_sb, lane);
+            const float val = exact_q6k_row_dot_0ulp_warp(q6k_orig, xq, r, tk, n_sb, lane);
             if (lane == 0) {
-                const float ap = approx_tile_out[((size_t) (r >> 4) * T + tk) * 16u + (r & 15)];
-                uint64_t pk = pack_pick_max(ap + fine_v, r);
+                uint64_t pk = pack_pick_max(val, r);
                 if (pk > best) best = pk;
             }
         }
@@ -435,68 +451,20 @@ __global__ void lmhead_stage2b_finalize_picks_sm75_kernel(
     }
 }
 
-// Exact full-vocab logits from Split-3/3 PlaneA + PlaneB (for non-greedy temperature > 0 or T > 8).
-__global__ void __launch_bounds__(256) lmhead_split33_full_logits_sm75_kernel(
-    const PlaneATileSB* __restrict__ planeA, const PlaneBSB* __restrict__ planeB,
-    const Q81Block* __restrict__ xq, float* __restrict__ out_logits,
-    int n_out, int n_sb, int T, float scale) {
-    const int r = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    const int lane = threadIdx.x & 31;
-    if (r >= n_out) return;
-    const int sb = lane >> 2, lg = lane & 3;
-    const int tile = r >> 4, lr = r & 15;
-    const PlaneATileSB* pA = planeA + (size_t) tile * n_sb + sb;
-    const PlaneBSB* pB = planeB + (size_t) r * n_sb + sb;
-    const float d_all = __low2float(__ldg(&pA->d_err[lr])) * scale;
-
-    for (int tk = 0; tk < T; ++tk) {
-        const Q81Block* xb = xq + ((size_t) tk * n_sb + sb) * 8;
-        float sum = 0.0f;
-#pragma unroll
-        for (int s = 0; s < 2; ++s) {
-            const int g = lg + s * 4;
-            const uint32_t h0 = __ldg(&pA->hi3[g][lr][0]), h1 = __ldg(&pA->hi3[g][lr][1]), h2 = __ldg(&pA->hi3[g][lr][2]);
-            const uint32_t l0 = __ldg(&pB->lo3[g][0]), l1 = __ldg(&pB->lo3[g][1]), l2 = __ldg(&pB->lo3[g][2]);
-            const Q81Block* x = xb + g;
-            const float dx = __low2float(x->ds);
-            const uint32_t* x32 = reinterpret_cast<const uint32_t*>(x->qs);
-#pragma unroll
-            for (int half16 = 0; half16 < 2; ++half16) {
-                int dot = 0;
-#pragma unroll
-                for (int tig = 0; tig < 4; ++tig) {
-                    const uint32_t hs0 = (tig < 2) ? h0 : h1, ls0 = (tig < 2) ? l0 : l1;
-                    const uint32_t hs1 = (tig & 1) ? h1 : h0, ls1 = (tig & 1) ? l1 : l0;
-                    const int sh0 = (tig & 1) * 3;
-                    const uint32_t hi4 = (half16 == 0) ? unpack4_3bit_half0(hs0, sh0) : unpack4_3bit_half1(hs1, h2, tig, sh0);
-                    const uint32_t lo4 = (half16 == 0) ? unpack4_3bit_half0(ls0, sh0) : unpack4_3bit_half1(ls1, l2, tig, sh0);
-                    const uint32_t q6 = __vsub4((hi4 << 3) | lo4, 0x20202020u);
-                    dot = __dp4a((int) q6, (int) x32[half16 * 4 + tig], dot);
-                }
-                sum = fmaf(d_all * (float) __ldg(&pA->sc[lr][g * 2 + half16]) * dx, (float) dot, sum);
-            }
-        }
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-        if (lane == 0) out_logits[(size_t) tk * n_out + r] = sum;
-    }
-}
-
-static void launch_pruned_picks_raw(LmHeadPruneSm75State* st, const float* h, float* approx_scratch,
+static void launch_pruned_picks_raw(LmHeadPruneSm75State* st, const float* h,
                                     strata::poly::Likeliest* d_picks, int T, cudaStream_t cs) {
     lmhead_stage0_quant_pack_sm75_kernel<<<kMaxTok, 256, 0, cs>>>(
         h, (Q81Block*) st->d_xq, (PackedActSB*) st->d_pact, (PruneWorkspace*) st->d_ws, T, st->n_sb);
     lmhead_stage1_coarse_scan_sm75_kernel<<<st->n_tiles, 128, 0, cs>>>(
         (const PlaneATileSB*) st->planeA, (const PackedActSB*) st->d_pact, (PruneWorkspace*) st->d_ws,
-        approx_scratch, (half*) st->d_ub, st->n_out, st->n_sb, T);
+        (half*) st->d_ub, st->n_out, st->n_sb, T);
     lmhead_stage1b_exact_seed_sm75_kernel<<<1, 256, 0, cs>>>(
-        (const PlaneATileSB*) st->planeA, (const PlaneBSB*) st->planeB, (const Q81Block*) st->d_xq,
-        approx_scratch, (PruneWorkspace*) st->d_ws, st->n_sb, T);
+        (const uint8_t*) st->q6k_orig, (const Q81Block*) st->d_xq, (PruneWorkspace*) st->d_ws, st->n_sb, T);
     lmhead_stage1c_filter_sm75_kernel<<<dim3(64, T), 256, 0, cs>>>(
         (const half*) st->d_ub, (PruneWorkspace*) st->d_ws, (int32_t*) st->d_surv, st->n_out, T);
     lmhead_stage2_exact_survivors_sm75_kernel<<<256, 256, 0, cs>>>(
-        (const PlaneATileSB*) st->planeA, (const PlaneBSB*) st->planeB, (const Q81Block*) st->d_xq,
-        approx_scratch, (PruneWorkspace*) st->d_ws, (const int32_t*) st->d_surv, st->n_out, st->n_sb, T);
+        (const uint8_t*) st->q6k_orig, (const Q81Block*) st->d_xq, (PruneWorkspace*) st->d_ws,
+        (const int32_t*) st->d_surv, st->n_out, st->n_sb, T);
     lmhead_stage2b_finalize_picks_sm75_kernel<<<1, 32, 0, cs>>>(
         (const PruneWorkspace*) st->d_ws, d_picks, T);
 }
@@ -515,54 +483,25 @@ bool lmhead_prune_sm75_enabled() {
     return on != 0;
 }
 
-size_t lmhead_prune_sm75_extra_inplace_bytes(int n_out, int n_in) {
-    if (n_in != 2048 || n_out <= 0 || (n_out & 15) != 0) return 0;
+bool lmhead_prune_sm75_init(LmHeadPruneSm75State* st, const void* output_q6k, int n_out, int n_in, void* stream) {
+    if (!st || !output_q6k || n_in != 2048 || n_out <= 0 || (n_out & 15) != 0) return false;
     const int n_sb = n_in / 256;
     const int n_tiles = (n_out + 15) / 16;
-    const size_t q6k_b = (size_t) n_out * (size_t) n_sb * 210u;
-    const size_t pA_b = ((size_t) n_tiles * (size_t) n_sb * sizeof(PlaneATileSB) + 255u) & ~size_t(255u);
-    const size_t pB_b = ((size_t) n_out * (size_t) n_sb * sizeof(PlaneBSB) + 255u) & ~size_t(255u);
-    return (pA_b + pB_b > q6k_b) ? (pA_b + pB_b - q6k_b + 256u) : 256u;
-}
-
-bool lmhead_prune_sm75_init(LmHeadPruneSm75State* st, void* output_q6k_inplace, int n_out, int n_in, void* stream) {
-    if (!st || !output_q6k_inplace || n_in != 2048 || n_out <= 0 || (n_out & 15) != 0) return false;
-    const int n_sb = n_in / 256;
-    const int n_tiles = (n_out + 15) / 16;
-    const size_t q6k_b = (size_t) n_out * (size_t) n_sb * 210u;
-    const size_t pA_b = ((size_t) n_tiles * (size_t) n_sb * sizeof(PlaneATileSB) + 255u) & ~size_t(255u);
-    const size_t pB_b = ((size_t) n_out * (size_t) n_sb * sizeof(PlaneBSB) + 255u) & ~size_t(255u);
-
-    cudaStream_t cs = (cudaStream_t) stream;
-    void* tmp_q6k = nullptr;
-    if (cudaMalloc(&tmp_q6k, q6k_b) != cudaSuccess) return false;
-    if (cudaMemcpyAsync(tmp_q6k, output_q6k_inplace, q6k_b, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
-        cudaFree(tmp_q6k);
-        return false;
-    }
-
-    uint8_t* base = reinterpret_cast<uint8_t*>(output_q6k_inplace);
-    st->planeA = base;
-    st->planeB = base + pA_b;
-    st->n_out = n_out;
-    st->n_in = n_in;
-    st->n_sb = n_sb;
-    st->n_tiles = n_tiles;
-
-    lmhead_repack_q6k_split33_kernel<<<n_out, 256, 0, cs>>>(
-        (const uint8_t*) tmp_q6k, (PlaneATileSB*) st->planeA, (PlaneBSB*) st->planeB, n_out, n_sb);
-    if (cudaStreamSynchronize(cs) != cudaSuccess) {
-        cudaFree(tmp_q6k);
-        return false;
-    }
-    cudaFree(tmp_q6k);
-
+    const size_t pA_b = (size_t) n_tiles * (size_t) n_sb * sizeof(PlaneATileSB);
     const size_t xq_b = (size_t) kMaxTok * (size_t) n_sb * 8u * sizeof(Q81Block);
     const size_t pact_b = (size_t) n_sb * sizeof(PackedActSB);
     const size_t ws_b = sizeof(PruneWorkspace);
     const size_t ub_b = (size_t) n_tiles * (size_t) kMaxTok * 16u * sizeof(half);
     const size_t surv_b = (size_t) kMaxTok * (size_t) kMaxSurv * sizeof(int32_t);
-    if (cudaMalloc(&st->d_xq, xq_b) != cudaSuccess ||
+
+    st->q6k_orig = output_q6k;
+    st->n_out = n_out;
+    st->n_in = n_in;
+    st->n_sb = n_sb;
+    st->n_tiles = n_tiles;
+
+    if (cudaMalloc(&st->planeA, pA_b) != cudaSuccess ||
+        cudaMalloc(&st->d_xq, xq_b) != cudaSuccess ||
         cudaMalloc(&st->d_pact, pact_b) != cudaSuccess ||
         cudaMalloc(&st->d_ws, ws_b) != cudaSuccess ||
         cudaMalloc(&st->d_ub, ub_b) != cudaSuccess ||
@@ -570,12 +509,21 @@ bool lmhead_prune_sm75_init(LmHeadPruneSm75State* st, void* output_q6k_inplace, 
         lmhead_prune_sm75_destroy(st);
         return false;
     }
+
+    cudaStream_t cs = (cudaStream_t) stream;
+    lmhead_build_planeA_q6k_kernel<<<n_out, 256, 0, cs>>>(
+        (const uint8_t*) st->q6k_orig, (PlaneATileSB*) st->planeA, n_out, n_sb);
+    if (cudaStreamSynchronize(cs) != cudaSuccess) {
+        lmhead_prune_sm75_destroy(st);
+        return false;
+    }
+
     st->ready = true;
-    const double net_mib = ((double) (pA_b + pB_b - q6k_b) + (double) (xq_b + pact_b + ws_b + ub_b + surv_b)) / 1048576.0;
+    const double tot_mib = (double) (pA_b + xq_b + pact_b + ws_b + ub_b + surv_b) / 1048576.0;
     std::fprintf(stderr,
-                 "strata-poly: sm_75 exact Split-3/3 pruned LM Head ON (n_out=%d, PlaneA=%.1f MiB, PlaneB=%.1f MiB, "
-                 "net_extra_VRAM=+%.2f MiB)\n",
-                 n_out, (double) pA_b / 1048576.0, (double) pB_b / 1048576.0, net_mib);
+                 "strata-poly: sm_75 exact Split-3/3 pruned LM Head ON (0-ULP Stage2 Q6_K, temp==0 only; "
+                 "n_out=%d, PlaneA=%.1f MiB, total_index=%.1f MiB; output.weight untouched for temp>0)\n",
+                 n_out, (double) pA_b / 1048576.0, tot_mib);
     return true;
 }
 
@@ -586,6 +534,7 @@ void lmhead_prune_sm75_destroy(LmHeadPruneSm75State* st) {
         st->graphs[i] = {};
     }
     st->n_graphs = 0;
+    if (st->planeA) cudaFree(st->planeA);
     if (st->d_xq) cudaFree(st->d_xq);
     if (st->d_pact) cudaFree(st->d_pact);
     if (st->d_ws) cudaFree(st->d_ws);
@@ -594,18 +543,17 @@ void lmhead_prune_sm75_destroy(LmHeadPruneSm75State* st) {
     *st = {};
 }
 
-void lmhead_prune_sm75_picks(LmHeadPruneSm75State* st, const float* h, float* approx_scratch,
+void lmhead_prune_sm75_picks(LmHeadPruneSm75State* st, const float* h,
                              strata::poly::Likeliest* d_picks, int T, void* stream) {
     cudaStream_t cs = (cudaStream_t) stream;
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(cs, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
-        launch_pruned_picks_raw(st, h, approx_scratch, d_picks, T, cs);
+        launch_pruned_picks_raw(st, h, d_picks, T, cs);
         return;
     }
-    // Outside an outer graph capture (e.g. window()): use cached per-(T, h, approx, picks) CUDA Graph!
     for (int i = 0; i < st->n_graphs; ++i) {
         auto& e = st->graphs[i];
-        if (e.T == T && e.h_ptr == h && e.approx_ptr == approx_scratch && e.picks_ptr == (void*) d_picks) {
+        if (e.T == T && e.h_ptr == h && e.picks_ptr == (void*) d_picks) {
             cudaGraphLaunch((cudaGraphExec_t) e.graph_exec, cs);
             return;
         }
@@ -614,11 +562,11 @@ void lmhead_prune_sm75_picks(LmHeadPruneSm75State* st, const float* h, float* ap
         cudaGraph_t gr = nullptr;
         cudaGraphExec_t ge = nullptr;
         if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
-            launch_pruned_picks_raw(st, h, approx_scratch, d_picks, T, cs);
+            launch_pruned_picks_raw(st, h, d_picks, T, cs);
             if (cudaStreamEndCapture(cs, &gr) == cudaSuccess && gr != nullptr) {
                 if (cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0) == cudaSuccess && ge != nullptr) {
                     cudaGraphDestroy(gr);
-                    st->graphs[st->n_graphs++] = {T, h, approx_scratch, (void*) d_picks, (void*) ge};
+                    st->graphs[st->n_graphs++] = {T, h, (void*) d_picks, (void*) ge};
                     cudaGraphLaunch(ge, cs);
                     return;
                 }
@@ -626,22 +574,7 @@ void lmhead_prune_sm75_picks(LmHeadPruneSm75State* st, const float* h, float* ap
             }
         }
     }
-    launch_pruned_picks_raw(st, h, approx_scratch, d_picks, T, cs);
-}
-
-void lmhead_split33_full_logits(const LmHeadPruneSm75State* st, const float* h, float* out_logits, int T,
-                                float scale, void* stream) {
-    cudaStream_t cs = (cudaStream_t) stream;
-    for (int off = 0; off < T; off += kMaxTok) {
-        const int m = std::min(kMaxTok, T - off);
-        lmhead_stage0_quant_pack_sm75_kernel<<<kMaxTok, 256, 0, cs>>>(
-            h + (size_t) off * (size_t) st->n_in, (Q81Block*) st->d_xq, (PackedActSB*) st->d_pact,
-            (PruneWorkspace*) st->d_ws, m, st->n_sb);
-        const int blocks = (st->n_out + 7) / 8; // 8 warps/block -> 8 rows/block
-        lmhead_split33_full_logits_sm75_kernel<<<blocks, 256, 0, cs>>>(
-            (const PlaneATileSB*) st->planeA, (const PlaneBSB*) st->planeB, (const Q81Block*) st->d_xq,
-            out_logits + (size_t) off * (size_t) st->n_out, st->n_out, st->n_sb, m, scale);
-    }
+    launch_pruned_picks_raw(st, h, d_picks, T, cs);
 }
 
 }   // namespace strata::kernels
