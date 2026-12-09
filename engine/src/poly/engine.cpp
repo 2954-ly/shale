@@ -7323,14 +7323,26 @@ bool Engine::card_moe(int n) {
 bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, int prev_pass, bool defer_cur) {
     if (L.card == 0) return false;
     if (!kernels::native_mmvq_ids_supported((int) L.gu_type) || !kernels::native_mmvq_ids_supported((int) L.u_type) ||
-        !kernels::native_mmvq_ids_supported((int) L.d_type) || !route_card(il, n, d_ids_, d_wts_)) {
+        !kernels::native_mmvq_ids_supported((int) L.d_type)) {
+        L.card = 0;
+        return false;
+    }
+    const int rr = n * n_used_;
+    const void* const* table = d_slots_ + (size_t) il * n_expert_;
+    [[maybe_unused]] const bool rings = bell_ && n >= 1;
+#if defined(STRATA_GPU_METAL)
+    void* const grp = (n > 2 && rr <= 64 && d_grp_) ? d_grp_ : nullptr;
+#else
+    void* const grp = (n > 1 && rr <= 64 && d_grp_) ? d_grp_ : nullptr;
+#endif
+    bool grp_done = false;
+    if (grp && !rings && all_cached() && route_card_group(il, n, d_ids_, d_wts_, grp)) {
+        grp_done = true;
+    } else if (!route_card(il, n, d_ids_, d_wts_)) {
         L.card = 0;
         return false;
     }
     L.card = 1;
-    const int rr = n * n_used_;
-    const void* const* table = d_slots_ + (size_t) il * n_expert_;
-    [[maybe_unused]] const bool rings = bell_ && n >= 1;
 #if !defined(STRATA_GPU_METAL)
     if (rings) {   // the doorbell: the misses to the host / second card, a token's place under --tail-skip's
         if (!block_pass_) count_picks(d_ids_, rr, n_expert_, d_use_ + (size_t) il * n_expert_, st_);
@@ -7352,13 +7364,7 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     }
 #endif
     const size_t xq_row = kernels::native_q8_1_bytes(n_embd_), ff = (size_t) n_ff_exp_;
-#if defined(STRATA_GPU_METAL)
-    // On Metal with 256-expert MoE, n<=2 has <3% duplicate experts (not worth the extra group pass + barrier).
-    void* const grp = (n > 2 && rr <= 64 && d_grp_) ? d_grp_ : nullptr;
-#else
-    void* const grp = (n > 1 && rr <= 64 && d_grp_) ? d_grp_ : nullptr;
-#endif
-    if (grp) kernels::native_mmvq_ids_group(d_ids_, rr, grp, st_);
+    if (grp && !grp_done) kernels::native_mmvq_ids_group(d_ids_, rr, grp, st_);
     // a mixed layer's gate and up are each a matrix of n_ff rows of its own type, up's into the second half
     const kernels::MmvqIds gate_up{table, d_ids_, 0, xq_, xq_row, n_used_, g_, 2 * ff, lane_slots_, grp, grp != nullptr};
     kernels::native_mmvq_ids((int) L.gu_type, gate_up, rr, n_embd_, L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_, st_);

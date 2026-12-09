@@ -296,6 +296,19 @@ static void launch_gemv_rows_bf16_sm75_w(const uint16_t* w1, const uint16_t* w2,
     }
 }
 
+static bool poly_decode_v02_sm75_on() {
+#if !defined(__HIPCC__)
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_DECODE_V02_SM75");
+        if (v != nullptr && v[0] != '\0' && std::atoi(v) == 0) return false;
+        return poly_decode_kernels_sm75_on();
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
 static bool try_gemv_rows_bf16_sm75(const uint16_t* w1, const uint16_t* w2, const float* x,
                                     float* y1, float* y2, int n_in, int n_out1, int n_out2,
                                     int rows, cudaStream_t s) {
@@ -4352,6 +4365,144 @@ void geglu(const float* gate, const float* up, float* out, int n, void* stream) 
 void geglu_rows(const float* gate_up, float* out, int n, int rows, void* stream, const ExpertScales* scales) {
     geglu_rows_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(gate_up, out, n,
                                                                         scales ? *scales : ExpertScales{});
+}
+
+// Exact layout matching iq_kernels.cu IdsGroups
+struct RouteIdsGroups {
+    int32_t count;
+    int32_t expert[64];
+    uint8_t n[64];
+    uint8_t slot[64][8];
+};
+
+// Shale v0.2 fused single-block route (softmax gate=0, n_expert<=256, rows<=8) + ids_group deduplication.
+// 0-ULP bit-identical to route_kernel<8> followed by ids_group_kernel; eliminates 40 launches/round + HBM round-trip!
+__global__ void __launch_bounds__(256)
+route_and_group_sm75_kernel(const float* __restrict__ logits, int n_expert, int n_used, int rows,
+                            int32_t* __restrict__ ids, float* __restrict__ w, RouteIdsGroups* __restrict__ out) {
+    __shared__ int32_t se[64];
+    __shared__ uint32_t s_mask[2];
+    __shared__ uint8_t s_grp[64];
+
+    const int tid = int(threadIdx.x);
+    const int row = tid >> 5;
+    const int lane = tid & 31;
+    const int count = rows * n_used;
+    if (tid < 64) se[tid] = -1;
+
+    if (row < rows) {
+        const float* lg = logits + size_t(row) * n_expert;
+        float p[8];
+        float mx = -INFINITY;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int e = lane + k * WARP;
+            p[k] = e < n_expert ? lg[e] : -INFINITY;
+            mx = fmaxf(mx, p[k]);
+        }
+#pragma unroll
+        for (int o = WARP / 2; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o, WARP));
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            p[k] = lane + k * WARP < n_expert ? expf(p[k] - mx) : 0.0f;
+            sum += p[k];
+        }
+        const float inv = 1.0f / warp_sum(sum);
+        float pick[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            p[k] *= inv;
+            pick[k] = lane + k * WARP < n_expert ? p[k] : -INFINITY;
+        }
+        float wsum = 0.0f, mine = 0.0f;
+        int my_id = 0;
+        for (int j = 0; j < n_used; ++j) {
+            float best = -INFINITY;
+            int at = n_expert;
+#pragma unroll
+            for (int k = 0; k < 8; ++k)
+                if (pick[k] > best) best = pick[k], at = lane + k * WARP;
+#pragma unroll
+            for (int o = WARP / 2; o > 0; o >>= 1) {
+                const float b = __shfl_xor_sync(0xffffffff, best, o, WARP);
+                const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
+                if (b > best || (b == best && a < at)) best = b, at = a;
+            }
+            float pw = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k)
+                if (lane + k * WARP == at) pw = p[k], pick[k] = -INFINITY;
+            pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+            wsum += pw;
+            if (lane == j) mine = pw, my_id = at;
+        }
+        if (lane < n_used) {
+            const float v = mine / fmaxf(wsum, 6.103515625e-5f);
+            const int idx = row * n_used + lane;
+            ids[idx] = my_id;
+            w[idx] = v;
+            se[idx] = my_id;
+        }
+    }
+    __syncthreads();
+
+    // Exact 64-thread parallel deduplication (identical to iq_kernels.cu::ids_group_kernel)
+    if (tid < 64) {
+        const int warp = tid >> 5;
+        int prev = 0, lead = tid, is_lead = 0;
+        const int32_t e = se[tid];
+        if (tid < count) {
+            for (int k = 0; k < tid; ++k) {
+                if (se[k] == e) {
+                    if ((prev & 7) == 0) lead = k;
+                    ++prev;
+                }
+            }
+            if ((prev & 7) == 0) {
+                is_lead = 1;
+                lead = tid;
+            }
+        }
+        const uint32_t wm = __ballot_sync(0xffffffffu, is_lead != 0);
+        if (lane == 0) s_mask[warp] = wm;
+        __syncthreads();
+        const uint64_t mask = (uint64_t) s_mask[0] | ((uint64_t) s_mask[1] << 32);
+        if (tid == 0) out->count = __popcll(mask);
+        if (is_lead) {
+            const uint64_t below = tid == 0 ? 0ULL : ((1ULL << tid) - 1ULL);
+            const int g = __popcll(mask & below);
+            s_grp[tid] = (uint8_t) g;
+            int n_g = 1;
+            for (int k = tid + 1; k < count && n_g < 8; ++k) {
+                if (se[k] == e) ++n_g;
+            }
+            out->expert[g] = e;
+            out->n[g] = (uint8_t) n_g;
+        }
+        __syncthreads();
+        if (tid < count) {
+            out->slot[s_grp[lead]][prev & 7] = (uint8_t) tid;
+        }
+    } else {
+        // Threads 64..255 must match the two __syncthreads() barriers!
+        __syncthreads();
+        __syncthreads();
+    }
+}
+
+bool route_rows_and_group_sm75(const float* logits, int n_expert, int n_used, int rows,
+                               int32_t* ids, float* w, void* group_buf, void* stream) {
+#if !defined(__HIPCC__)
+    if (!poly_decode_v02_sm75_on() || !group_buf || rows < 2 || rows > 8 ||
+        n_expert > 8 * WARP || n_used * rows > 64 || n_used > WARP) return false;
+    route_and_group_sm75_kernel<<<1, 256, 0, cs(stream)>>>(
+        logits, n_expert, n_used, rows, ids, w, reinterpret_cast<RouteIdsGroups*>(group_buf));
+    return true;
+#else
+    (void) logits; (void) n_expert; (void) n_used; (void) rows; (void) ids; (void) w; (void) group_buf; (void) stream;
+    return false;
+#endif
 }
 
 void route_rows(const float* logits, int n_expert, int n_used, int rows, int gate, float in_scale, const float* bias,

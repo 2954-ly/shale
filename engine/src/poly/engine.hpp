@@ -686,6 +686,11 @@ protected:
         (void) il, (void) n, (void) ids, (void) w;
         return false;
     }
+    /// Optional fused route + ids_group on card (returns true if both routing AND group_buf populated).
+    virtual bool route_card_group(int il, int n, int32_t* ids, float* w, void* group_buf) {
+        (void) il, (void) n, (void) ids, (void) w, (void) group_buf;
+        return false;
+    }
     /// The shared expert, into fo_.  It runs on the GPU while the host routes.
     virtual void moe_shared(const Layer& L, int il, int n) = 0;
     /// False: run() launches moe_shared() as it is where it replays a layer's other launches (Layer::shared stays

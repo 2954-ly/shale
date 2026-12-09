@@ -2796,6 +2796,10 @@ bool Qwen4::route_card(int, int n, int32_t* ids, float* w) {
     return true;
 }
 
+bool Qwen4::route_card_group(int, int n, int32_t* ids, float* w, void* group_buf) {
+    return route_rows_and_group_sm75(rl_, n_expert_, n_used_, n, ids, w, group_buf, st_);
+}
+
 bool Qwen4::fuse_sh_gate(const Layer& L, int il, int n) const {
 #if defined(STRATA_GPU_METAL)
     (void) L;

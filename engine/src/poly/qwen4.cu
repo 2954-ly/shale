@@ -2030,15 +2030,107 @@ q4_mul_sigmoid_q8_1_kernel(const float* att, const float* qg, QB* q8, int head_d
 
 // ---- Host Launch Wrappers ----
 
+template<bool WRITE_PREV>
+__global__ void __launch_bounds__(256)
+q4_gr_norm_v4_sm75_kernel(float* r, const float* block_out,
+                          const float* prev_inject, const float* __restrict__ w_norm,
+                          float* xn, QB* xq,
+                          int hc, float eps) {
+    // Specialized vectorized float4 path for n_embd == 2048 (256 threads * 2 float4 = 2048 floats).
+    // 8 consecutive lanes form one 32-element Q8_1 block (3-step sub-warp shuffle, 32-bit packed qs store).
+    __shared__ float part[8];
+    const int b = blockIdx.x;
+    const int t = b / hc;
+    const int c = b - t * hc;
+    const int tid = threadIdx.x;
+    const size_t row_off = ((size_t) t * hc + c) * 2048u;
+    float4* r4 = reinterpret_cast<float4*>(r + row_off);
+    float4* xn4 = reinterpret_cast<float4*>(xn + row_off);
+    const float4* wn4 = reinterpret_cast<const float4*>(w_norm + (size_t) c * 2048u);
+
+    float gw = 0.0f;
+    const float4* bo4 = nullptr;
+    if constexpr (WRITE_PREV) {
+        gw = 2.0f * q4_sigmoid(prev_inject[(size_t) t * hc + c] / float(hc));
+        bo4 = reinterpret_cast<const float4*>(block_out + (size_t) t * 2048u);
+    }
+
+    float4 v0 = r4[tid];
+    float4 v1 = r4[tid + 256];
+    if constexpr (WRITE_PREV) {
+        const float4 b0 = bo4[tid];
+        const float4 b1 = bo4[tid + 256];
+        v0.x = fmaf(b0.x, gw, v0.x); v0.y = fmaf(b0.y, gw, v0.y);
+        v0.z = fmaf(b0.z, gw, v0.z); v0.w = fmaf(b0.w, gw, v0.w);
+        v1.x = fmaf(b1.x, gw, v1.x); v1.y = fmaf(b1.y, gw, v1.y);
+        v1.z = fmaf(b1.z, gw, v1.z); v1.w = fmaf(b1.w, gw, v1.w);
+        r4[tid] = v0;
+        r4[tid + 256] = v1;
+    }
+    const float ss = fmaf(v0.x, v0.x, fmaf(v0.y, v0.y, fmaf(v0.z, v0.z, fmaf(v0.w, v0.w,
+                     fmaf(v1.x, v1.x, fmaf(v1.y, v1.y, fmaf(v1.z, v1.z, v1.w * v1.w)))))));
+    const float total_ss = block_sum_256(ss, part);
+    const float inv = rsqrtf(total_ss * (1.0f / 2048.0f) + eps);
+    QB* q_base = xq + ((size_t) t * hc + c) * 64u;
+    const int l8 = tid & 7;
+
+    auto emit4 = [&](int j4, float4 v) {
+        const float4 w = __ldg(wn4 + j4);
+        float4 o;
+        o.x = v.x * inv * w.x; o.y = v.y * inv * w.y;
+        o.z = v.z * inv * w.z; o.w = v.w * inv * w.w;
+        xn4[j4] = o;
+        float amx = fmaxf(fmaxf(fabsf(o.x), fabsf(o.y)), fmaxf(fabsf(o.z), fabsf(o.w)));
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) amx = fmaxf(amx, __shfl_xor_sync(0xffffffffu, amx, off, 8));
+        const float d = amx * (1.0f / 127.0f);
+        const float id = amx > 0.0f ? (127.0f / amx) : 0.0f;
+        const int q0 = max(-127, min(127, __float2int_rn(o.x * id)));
+        const int q1 = max(-127, min(127, __float2int_rn(o.y * id)));
+        const int q2 = max(-127, min(127, __float2int_rn(o.z * id)));
+        const int q3 = max(-127, min(127, __float2int_rn(o.w * id)));
+        int s = q0 + q1 + q2 + q3;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off, 8);
+        QB& blk = q_base[j4 >> 3];
+        const uint32_t packed = (uint32_t)(uint8_t)(int8_t)q0
+                              | ((uint32_t)(uint8_t)(int8_t)q1 << 8)
+                              | ((uint32_t)(uint8_t)(int8_t)q2 << 16)
+                              | ((uint32_t)(uint8_t)(int8_t)q3 << 24);
+        memcpy(blk.qs + l8 * 4, &packed, 4);
+        if (l8 == 0) blk.ds = __halves2half2(__float2half(d), __float2half(d * (float) s));
+    };
+    emit4(tid, v0);
+    emit4(tid + 256, v1);
+}
+
+static bool q4_decode_v02_sm75_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_DECODE_V02_SM75");
+        if (v != nullptr && v[0] != '\0' && std::atoi(v) == 0) return false;
+        int dev = 0, major = 0, minor = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        return major == 7 && minor == 5;
+    }();
+    return on;
+}
+
 void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
                       int n_embd, int hc, int rows, float eps, void* stream) {
     if (rows <= 0) return;
     if (xq && (n_embd % 32 != 0))
         throw std::invalid_argument("q4_gr_norm_quant: quantized path requires n_embd % 32 == 0");
     if (xq) {
-        launch_pdl(q4_gr_norm_kernel<false, true>, dim3(rows * hc), dim3(256), 0, cs(stream),
-                   const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, (QB*) xq,
-                   n_embd, hc, eps);
+        if (rows >= 2 && n_embd == 2048 && q4_decode_v02_sm75_on()) {
+            q4_gr_norm_v4_sm75_kernel<false><<<dim3(rows * hc), dim3(256), 0, cs(stream)>>>(
+                const_cast<float*>(r), nullptr, nullptr, w_norm, xn, (QB*) xq, hc, eps);
+        } else {
+            launch_pdl(q4_gr_norm_kernel<false, true>, dim3(rows * hc), dim3(256), 0, cs(stream),
+                       const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, (QB*) xq,
+                       n_embd, hc, eps);
+        }
     } else {
         launch_pdl(q4_gr_norm_kernel<false, false>, dim3(rows * hc), dim3(256), 0, cs(stream),
                    const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, (QB*) nullptr,
@@ -2061,8 +2153,13 @@ void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_
     if (xq && (n_embd % 32 != 0))
         throw std::invalid_argument("q4_gr_write_norm_quant: quantized path requires n_embd % 32 == 0");
     if (xq) {
-        launch_pdl(q4_gr_norm_kernel<true, true>, dim3(rows * hc), dim3(256), 0, cs(stream),
-                   r, block_out, prev_inject, w_norm, xn, (QB*) xq, n_embd, hc, eps);
+        if (rows >= 2 && n_embd == 2048 && q4_decode_v02_sm75_on()) {
+            q4_gr_norm_v4_sm75_kernel<true><<<dim3(rows * hc), dim3(256), 0, cs(stream)>>>(
+                r, block_out, prev_inject, w_norm, xn, (QB*) xq, hc, eps);
+        } else {
+            launch_pdl(q4_gr_norm_kernel<true, true>, dim3(rows * hc), dim3(256), 0, cs(stream),
+                       r, block_out, prev_inject, w_norm, xn, (QB*) xq, n_embd, hc, eps);
+        }
     } else {
         launch_pdl(q4_gr_norm_kernel<true, false>, dim3(rows * hc), dim3(256), 0, cs(stream),
                    r, block_out, prev_inject, w_norm, xn, (QB*) nullptr, n_embd, hc, eps);
@@ -2705,7 +2802,8 @@ bool q4_gr_down_silu_quant(int w_type, const void* w, const void* xn_xq, const f
         if (!xn_xq || (hc_dim % 32) != 0) return false;
 #if !defined(__HIPCC__)
         constexpr int kSplits = 16;
-        if (rows >= 5 && rows <= 8 && hc == 4 && hc_lr == 256 && (hc_dim % (kSplits * 256)) == 0 &&
+        const int min_rows_tc = q4_decode_v02_sm75_on() ? 3 : 5;
+        if (rows >= min_rows_tc && rows <= 8 && hc == 4 && hc_lr == 256 && (hc_dim % (kSplits * 256)) == 0 &&
             part_scratch != nullptr && hc_dim >= kSplits * n_out && q4_decode_kernels_sm75_on()) {
             const dim3 grid_sk((unsigned) ((n_out + 15) / 16), (unsigned) kSplits);
             q4_gr_down_q8_tc_splitk_sm75_kernel<<<grid_sk, 128, 0, cs(stream)>>>(
@@ -2794,11 +2892,85 @@ bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, c
     return false;
 }
 
+template <bool HAS_TAP>
+__global__ void __launch_bounds__(64)
+q4_moe_combine_gr_write_v4_sm75_kernel(float* __restrict__ r,
+                                       const float* __restrict__ fo,
+                                       const float* __restrict__ sg,
+                                       const float* __restrict__ d,
+                                       const float* __restrict__ w,
+                                       const float* __restrict__ down_scale,
+                                       const int32_t* __restrict__ ids,
+                                       const float* __restrict__ inject,
+                                       float* __restrict__ tap_out,
+                                       int64_t tap_stride,
+                                       int n_embd, int n_used, int hc) {
+    // Shale v0.2: float4 vectorized MoE combine + GR tail write (0-ULP bit-exact to scalar kernel).
+    // Grid: (n_embd / 256, rows), Block: 64 threads -> 64 blocks at M=8, full 128-bit LDG/STG.
+    const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n4 = n_embd >> 2;
+    if (i4 >= n4) return;
+    const int t = blockIdx.y;
+    const size_t first = (size_t) t * (size_t) n_used;
+
+    const float sg_w = q4_sigmoid(sg[t]);
+    const float4 fo_v = reinterpret_cast<const float4*>(fo + (size_t) t * (size_t) n_embd)[i4];
+    float sx = 0.0f, sy = 0.0f, sz = 0.0f, sw = 0.0f;
+    for (int k = 0; k < n_used; ++k) {
+        float wk = w[first + k];
+        if (down_scale) wk *= down_scale[ids[first + k]];
+        const float4 dv = reinterpret_cast<const float4*>(d + (first + k) * (size_t) n_embd)[i4];
+        sx += wk * dv.x;
+        sy += wk * dv.y;
+        sz += wk * dv.z;
+        sw += wk * dv.w;
+    }
+    const float fx = fo_v.x * sg_w + sx;
+    const float fy = fo_v.y * sg_w + sy;
+    const float fz = fo_v.z * sg_w + sz;
+    const float fw = fo_v.w * sg_w + sw;
+
+    float tx = 0.0f, ty = 0.0f, tz = 0.0f, tw = 0.0f;
+    const float inv_hc = 1.0f / float(hc);
+    for (int c = 0; c < hc; ++c) {
+        const float gw = 2.0f * q4_sigmoid(inject[(size_t) t * (size_t) hc + (size_t) c] / float(hc));
+        float4* rp = reinterpret_cast<float4*>(r + ((size_t) t * (size_t) hc + (size_t) c) * (size_t) n_embd) + i4;
+        const float4 rv_in = *rp;
+        float4 rv;
+        rv.x = fmaf(fx, gw, rv_in.x);
+        rv.y = fmaf(fy, gw, rv_in.y);
+        rv.z = fmaf(fz, gw, rv_in.z);
+        rv.w = fmaf(fw, gw, rv_in.w);
+        *rp = rv;
+        if constexpr (HAS_TAP) { tx += rv.x; ty += rv.y; tz += rv.z; tw += rv.w; }
+    }
+    if constexpr (HAS_TAP) {
+        float4 tv = {tx * inv_hc, ty * inv_hc, tz * inv_hc, tw * inv_hc};
+        reinterpret_cast<float4*>(tap_out + (size_t) t * (size_t) tap_stride)[i4] = tv;
+    }
+}
+
 void q4_moe_combine_gr_write(float* r, const float* fo, const float* sg, const float* d,
                              const float* w, const float* down_scale, const int32_t* ids,
                              const float* inject, float* tap_out, int64_t tap_stride,
                              int n_embd, int n_used, int hc, int rows, void* stream) {
     if (rows <= 0) return;
+#if !defined(__HIPCC__)
+    if (q4_decode_v02_sm75_on() && (n_embd & 3) == 0 &&
+        (((uintptr_t) r | (uintptr_t) fo | (uintptr_t) d | (uintptr_t) tap_out) & 15u) == 0u &&
+        (tap_out == nullptr || (tap_stride & 3) == 0)) {
+        const dim3 blocks(grid_div(n_embd >> 2, 64), rows);
+        if (tap_out != nullptr) {
+            q4_moe_combine_gr_write_v4_sm75_kernel<true><<<blocks, 64, 0, cs(stream)>>>(
+                r, fo, sg, d, w, down_scale, ids, inject, tap_out, tap_stride, n_embd, n_used, hc);
+        } else {
+            q4_moe_combine_gr_write_v4_sm75_kernel<false><<<blocks, 64, 0, cs(stream)>>>(
+                r, fo, sg, d, w, down_scale, ids, inject, (float*) nullptr, int64_t(0), n_embd, n_used, hc);
+        }
+        launched("q4_moe_combine_gr_write");
+        return;
+    }
+#endif
     const dim3 blocks(grid_div(n_embd, 128), rows);
     if (tap_out != nullptr) {
         launch_pdl(q4_moe_combine_gr_write_kernel<true>, blocks, dim3(128), 0, cs(stream),
