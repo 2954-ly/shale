@@ -162,7 +162,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     # for), and ggml's MMQ sources take its native HIP path (vendors/hip.h) instead of the hip_compat headers.
     set_source_files_properties(${_strata_ggml_cuda}/quantize.cu ${_strata_poly_mmq_instances} PROPERTIES LANGUAGE HIP)
   endif()
-  add_library(strata_poly_mmq STATIC src/poly/mmq.cu src/poly/fattn.cu src/poly/ggml_cuda_host.cu ${_strata_ggml_cuda}/quantize.cu
+  add_library(strata_poly_mmq STATIC src/poly/mmq.cu src/poly/fattn.cu src/poly/fdec_int8tc_sm75.cu src/poly/ggml_cuda_host.cu ${_strata_ggml_cuda}/quantize.cu
               ${_strata_poly_mmq_instances})
   target_include_directories(strata_poly_mmq PRIVATE ${_strata_gg}/include ${_strata_gg}/src ${_strata_ggml_cuda}
                                                     ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -181,7 +181,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   else()
     # Strata's own kernels (mmq_own.cu); fattn.cu takes llama.cpp's prompt kernel from fattn_mma_d256.cuh, a copy cut
     # down to its shapes, and needs no llama.cpp headers
-    add_library(strata_poly_mmq STATIC src/poly/mmq_own.cu src/poly/fattn.cu)
+    add_library(strata_poly_mmq STATIC src/poly/mmq_own.cu src/poly/fattn.cu src/poly/fdec_int8tc_sm75.cu)
     target_include_directories(strata_poly_mmq PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
     target_compile_definitions(strata_poly_mmq PRIVATE STRATA_POLY_OWN=1)
     target_link_libraries(strata_poly_mmq PUBLIC strata_kernels ${_strata_gpu_runtime_target})

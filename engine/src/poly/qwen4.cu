@@ -4,6 +4,7 @@
 // Pure CUDA/HIP C++ (no CUDA-only inline PTX) so CUDA and wave32 HIP build identically.
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "qwen4_kernels.hpp"
+#include "fdec_int8tc_sm75.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -2329,6 +2330,12 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
     if (dim <= 0 || dim > 256 || (dim % 32) != 0 || G < 1 || G > 16 || n_head % n_kv != 0)
         throw std::invalid_argument("q4_qsa_attend: unsupported head geometry");
     const bool is_q8 = (kq8.codes != nullptr && vq8.codes != nullptr);
+    if (is_q8 && rows <= 16 && part_buf != nullptr &&
+        fdec_qsa_q8_int8tc_sm75(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, part_buf, part_floats,
+                                dim, n_head, n_kv, rows, scale, ring, stream)) {
+        launched("q4_qsa_attend_int8tc");
+        return;
+    }
     const int n_chunks = (sel_cap + kQsaChunk - 1) / kQsaChunk;
     const size_t acc_floats = (size_t) rows * n_head * n_chunks * dim;
     const size_t ml_floats = (size_t) rows * n_head * n_chunks;

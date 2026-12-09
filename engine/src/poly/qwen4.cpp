@@ -3,6 +3,7 @@
 #include "qwen4.hpp"
 
 #include "fattn.hpp"
+#include "fdec_int8tc_sm75.hpp"
 #include "gguf_types.hpp"
 #include "mmq.hpp"
 #include "q35_scratch_arena.hpp"
@@ -1824,7 +1825,9 @@ void Qwen4::attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, K
                      attn_scale_, st_, 0, 0, whole, kq8, vq8, kw, vw, q8 ? work_halves_ : 0, nullptr, ml_out);
         return;
     }
-    if (!(fd && (q8 ? fdec_q8(q, kq8, vq8, pos, n, nullptr, 0, out, head_dim_, n_head_, n_kv_, attn_scale_, score_,
+    if (!(q8 && fdec_q8_int8tc_sm75(q, kq8, vq8, pos, n, nullptr, 0, out, head_dim_, n_head_, n_kv_, attn_scale_,
+                                    score_, score_floats_, st_, whole, ml_out, 0)) &&
+        !(fd && (q8 ? fdec_q8(q, kq8, vq8, pos, n, nullptr, 0, out, head_dim_, n_head_, n_kv_, attn_scale_, score_,
                               score_floats_, st_, whole, ml_out)
                     : fdec_f16(q, kc, vc, pos, n, nullptr, 0, out, head_dim_, n_head_, n_kv_, attn_scale_, score_,
                                score_floats_, st_, whole, ml_out))))
@@ -1848,7 +1851,9 @@ void Qwen4::attn_stream_dense(Block& B, int il, int64_t pos, int n, const float*
                 attend_batch(blas_, q, q8 ? nullptr : B.keys, q8 ? nullptr : B.vals, pos, n, score_, score_floats_,
                              awork_, out, head_dim_, n_head_, n_kv_, attn_scale_, st_, 0, 0, false,
                              q8 ? kq8 : Kvq8{}, q8 ? vq8 : Kvq8{}, kw, vw, q8 ? work_halves_ : 0);
-        } else if (!(fd && (q8 ? fdec_q8(q, kq8, vq8, pos, n, nullptr, 0, out, head_dim_, n_head_, n_kv_, attn_scale_,
+        } else if (!(q8 && fdec_q8_int8tc_sm75(q, kq8, vq8, pos, n, nullptr, 0, out, head_dim_, n_head_, n_kv_,
+                                               attn_scale_, score_, score_floats_, st_, false, nullptr, 0)) &&
+                   !(fd && (q8 ? fdec_q8(q, kq8, vq8, pos, n, nullptr, 0, out, head_dim_, n_head_, n_kv_, attn_scale_,
                                          score_, score_floats_, st_)
                                : fdec_f16(q, B.keys, B.vals, pos, n, nullptr, 0, out, head_dim_, n_head_, n_kv_,
                                           attn_scale_, score_, score_floats_, st_)))) {
@@ -2016,11 +2021,16 @@ void Qwen4::attn_stream_qsa(Block& B, int, int64_t pos, int n, const float* q, f
                 ck(cudaMemcpyAsync(S.keys, h_qsa_k_, (size_t) cnt * f16_row, cudaMemcpyHostToDevice, cs(st_)), "qsa k16");
                 ck(cudaMemcpyAsync(S.vals, h_qsa_v_, (size_t) cnt * f16_row, cudaMemcpyHostToDevice, cs(st_)), "qsa v16");
             }
-            // Attend over contiguous rows [0..cnt) using dense attend() for this 1 token!
-            attend(q + (size_t) (off + t) * hq, q8 ? nullptr : S.keys, q8 ? nullptr : S.vals, cnt - 1, 1,
-                   score_, 1, out + (size_t) (off + t) * hq, head_dim_, n_head_, n_kv_, attn_scale_, st_,
-                   0, 0, false, nullptr, 0, score_floats_,
-                   q8 ? Kvq8{S.k_codes, S.k_scales} : Kvq8{}, q8 ? Kvq8{S.v_codes, S.v_scales} : Kvq8{});
+            // Attend over contiguous rows [0..cnt) using dense INT8-TC Flash-Decode or attend() for this 1 token!
+            if (!(q8 && fdec_q8_int8tc_sm75(q + (size_t) (off + t) * hq, Kvq8{S.k_codes, S.k_scales},
+                                            Kvq8{S.v_codes, S.v_scales}, cnt - 1, 1, nullptr, 0,
+                                            out + (size_t) (off + t) * hq, head_dim_, n_head_, n_kv_, attn_scale_,
+                                            score_, score_floats_, st_, false, nullptr, 0))) {
+                attend(q + (size_t) (off + t) * hq, q8 ? nullptr : S.keys, q8 ? nullptr : S.vals, cnt - 1, 1,
+                       score_, 1, out + (size_t) (off + t) * hq, head_dim_, n_head_, n_kv_, attn_scale_, st_,
+                       0, 0, false, nullptr, 0, score_floats_,
+                       q8 ? Kvq8{S.k_codes, S.k_scales} : Kvq8{}, q8 ? Kvq8{S.v_codes, S.v_scales} : Kvq8{});
+            }
             ck(cudaStreamSynchronize(cs(st_)), "qsa token sync");
         }
     }
@@ -2367,7 +2377,9 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
                                         score_, score_floats_, st_))))
             attend_batch(blas_, q_, kc, vc, pos, n, score_, score_floats_, awork_, att_, head_dim_, n_head_, n_kv_,
                          attn_scale_, st_, 0, 0, false, kq8, vq8, kw, vw, q8 ? work_halves_ : 0);
-    } else if (!(fdec_ && pos >= fdec_from_ &&
+    } else if (!(q8 && fdec_q8_int8tc_sm75(q_, kq8, vq8, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_, n_kv_,
+                                           attn_scale_, score_, score_floats_, st_, false, nullptr, 0)) &&
+               !(fdec_ && pos >= fdec_from_ &&
                  (q8 ? fdec_q8(q_, kq8, vq8, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_, n_kv_,
                                attn_scale_, score_, score_floats_, st_)
                      : fdec_f16(q_, B.keys, B.vals, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_, n_kv_,
@@ -2517,7 +2529,10 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
             q4_qsa_attend(q_ + (size_t) i * hq, kc, vc, kq, vq, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                           att_ + (size_t) i * hq, score_, score_floats_, head_dim_, n_head_, n_kv_, m,
                           attn_scale_, 0, st_);
-        } else if (!(fdec_ && r.pos >= fdec_from_ &&
+        } else if (!(codes && fdec_q8_int8tc_sm75(q_ + (size_t) i * hq, kq, vq, r.pos, m, ai, sized,
+                                                  att_ + (size_t) i * hq, head_dim_, n_head_, n_kv_, attn_scale_,
+                                                  score_, score_floats_, st_, false, nullptr, 0)) &&
+                   !(fdec_ && r.pos >= fdec_from_ &&
                      (codes ? fdec_q8(q_ + (size_t) i * hq, kq, vq, r.pos, m, ai, sized, att_ + (size_t) i * hq,
                                       head_dim_, n_head_, n_kv_, attn_scale_, score_, score_floats_, st_)
                             : fdec_f16(q_ + (size_t) i * hq, kc, vc, r.pos, m, ai, sized, att_ + (size_t) i * hq,
