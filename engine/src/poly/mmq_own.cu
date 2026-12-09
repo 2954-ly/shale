@@ -40,6 +40,7 @@
 #endif
 
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/iq3_soa_moe.hpp"
 #if defined(GGML_USE_HIP) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
 #include "strata/kernels/gfx_arch.hpp"
 #endif
@@ -366,11 +367,11 @@ Mmq::~Mmq() {
 
 void Mmq::mul_at(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols, int n, const void* xq,
                  const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
-                 int64_t ld_dst, void* stream, const int32_t* from) {
+                 int64_t ld_dst, void* stream, const int32_t* from, int soa_mode) {
     if (n <= 0 || total_rows <= 0) return;
     if (!int8_rows(ggml_type, w_cols) ||
         !kernels::gemm_iq_i8_grouped(ggml_type, w, 0, (int) w_rows, (int) w_cols, xq, total_rows, bounds, n, (int) max_rows,
-                                     ids, dst, ld_dst, stream, from, at))
+                                     ids, dst, ld_dst, stream, from, at, soa_mode))
         throw std::runtime_error("strata-poly prompt product: the int8 kernel did not start for tensor type " +
                                  std::to_string(ggml_type) + " with [" + std::to_string(w_rows) + ", " +
                                  std::to_string(w_cols) + "] at offsets");
@@ -435,7 +436,7 @@ void Mmq::quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, 
 
 void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
               const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
-              int64_t ld_dst, void* stream, const int32_t* from) {
+              int64_t ld_dst, void* stream, const int32_t* from, int soa_mode) {
     if (n <= 0 || total_rows <= 0) return;
 #if STRATA_POLY_X2
     if (x2_rows(ggml_type, w_cols))
@@ -461,7 +462,7 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
     }
     if (int8_rows(ggml_type, w_cols)) {   // straight to dst's rows
         if (!kernels::gemm_iq_i8_grouped(ggml_type, w, stride, (int) w_rows, (int) w_cols, xq, total_rows, bounds, n,
-                                         (int) max_rows, ids, dst, ld_dst, stream, from))
+                                         (int) max_rows, ids, dst, ld_dst, stream, from, nullptr, soa_mode))
             throw std::runtime_error("strata-poly prompt product: the int8 kernel did not start for tensor type " +
                                      std::to_string(ggml_type) + " with [" + std::to_string(w_rows) + ", " +
                                      std::to_string(w_cols) + "]");
@@ -476,7 +477,7 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
         grow(c.y, c.y_floats, c.own_y, (size_t) total_rows * (size_t) ldy, s, "memory for a launch's products");
         y = c.y;
     }
-    if (grouped(ggml_type, w_rows, w_cols)) {
+    if (soa_mode == 0 && grouped(ggml_type, w_rows, w_cols)) {
         if (!kernels::gemm_iq_f16_grouped(ggml_type, w, stride, (int) w_rows, (int) w_cols, xq, (int) w_cols, bounds, n,
                                           (int) max_rows, y, (int) ldy, stream))
             throw std::runtime_error("strata-poly prompt product: no kernel for tensor type " + std::to_string(ggml_type) +
@@ -503,7 +504,10 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
         for (int e = 0; e < n; ++e) {
             const int64_t r0 = host_bounds[e], r = host_bounds[e + 1] - r0;
             if (r <= 0) continue;
-            kernels::iq_dequant_f16(ggml_type, (const char*) w + (size_t) e * stride, values, (uint16_t*) c.dq, stream);
+            if (soa_mode != 0)
+                kernels::iq3_soa_dequant_f16(ggml_type, (const char*) w + (size_t) e * stride, soa_mode, values, (uint16_t*) c.dq, stream);
+            else
+                kernels::iq_dequant_f16(ggml_type, (const char*) w + (size_t) e * stride, values, (uint16_t*) c.dq, stream);
             if (cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, (int) w_rows, (int) r, (int) w_cols, &one, c.dq, CUDA_R_16F,
                              (int) w_cols, x + r0 * w_cols, CUDA_R_16F, (int) w_cols, &zero, y + r0 * ldy, CUDA_R_32F,
                              (int) ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)

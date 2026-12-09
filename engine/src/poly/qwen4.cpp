@@ -2589,8 +2589,13 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
                 tap_done = true;
             }
         }
-        q4_moe_combine_gr_write(r_, fo_, sg_, d_, d_wts_, moe_left_scale_, d_ids_, gr_inj_ffn_,
-                                tap_dst, tap_stride, n_embd_, n_used_, hc_, n, st_);
+        if (std::exchange(moe_left_persistent_, false)) {
+            q4_moe_persistent_gr_write(r_, fo_, sg_, d_, gr_inj_ffn_, tap_dst, tap_stride,
+                                       n_embd_, hc_, n, moe_left_det_, st_);
+        } else {
+            q4_moe_combine_gr_write(r_, fo_, sg_, d_, d_wts_, moe_left_scale_, d_ids_, gr_inj_ffn_,
+                                    tap_dst, tap_stride, n_embd_, n_used_, hc_, n, st_);
+        }
     } else {
         // CUDA parity with the Metal path: when nothing between this layer's tail and the next layer's
         // head reads r_, defer the residual write into that head's gr_read_after_write so its norm kernel
@@ -2798,6 +2803,10 @@ bool Qwen4::route_card(int, int n, int32_t* ids, float* w) {
 
 bool Qwen4::route_card_group(int, int n, int32_t* ids, float* w, void* group_buf) {
     return route_rows_and_group_sm75(rl_, n_expert_, n_used_, n, ids, w, group_buf, st_);
+}
+
+bool Qwen4::route_card_group_lpt(int, int n, int32_t* ids, float* w, void* group_buf, void* zero_out, int n_embd) {
+    return route_rows_and_group_lpt_sm75(rl_, n_expert_, n_used_, n, ids, w, group_buf, zero_out, n_embd, st_);
 }
 
 bool Qwen4::fuse_sh_gate(const Layer& L, int il, int n) const {

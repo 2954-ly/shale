@@ -31,6 +31,7 @@
 #include "strata/gpu/metal.hpp"
 #endif
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/iq3_soa_moe.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/quant/types.hpp"
@@ -2851,10 +2852,14 @@ void Engine::fill_expert_cache() {
         // A slot is a whole number of blocks of each of the experts' types, so the slots of a layer that lie one
         // behind the other are the matrices of one launch (moe_rows()), and of 8 bytes, which keeps every block
         // where its type may be read.
+        const size_t align_min = (kernels::iq3_soa_enabled() && kernels::iq3_soa_dims_supported(n_embd_, n_ff_exp_) &&
+                                  (kernels::iq3_soa_type_supported((int) L.gu_type) || kernels::iq3_soa_type_supported((int) L.d_type)))
+                                     ? size_t(16)
+                                     : size_t(8);
         const size_t unit = std::lcm(std::lcm(std::lcm(type_block_bytes(L.gu_type),
                                                        type_block_bytes(L.u_type)),
                                               type_block_bytes(L.d_type)),
-                                     size_t(8));
+                                     align_min);
         const size_t bytes = (L.gu2() + L.d_bytes + kTail + unit - 1) / unit * unit;
         L.slot_bytes = bytes;
         if (std::find(sizes.begin(), sizes.end(), bytes) == sizes.end()) sizes.push_back(bytes);
@@ -3017,37 +3022,145 @@ void Engine::fill_expert_cache() {
         expert_runs(L, n_expert_, [&](int e) { return L.slot[(size_t) e] != nullptr; }, drop_pages);
     };
 #endif
-    for (const Cand& c : taken) {
-        Layer& L = layers_[(size_t) c.il];
+    // Shale v0.3: GPU streaming Tile-Local SoA repack for IQ3_S (21) & IQ3_XXS (18) MoE tensors
+    // when all experts are VRAM-resident (0 B permanent overhead, <= 16 MiB transient scratch freed immediately!).
+    for (Layer& L : layers_) { L.gu_soa = false; L.d_soa = false; }
+    const bool do_iq3_soa =
 #if !defined(STRATA_GPU_METAL)
-        if (c.il != at_il) {
+        kernels::iq3_soa_enabled() && !split_ && taken.size() == cands.size() &&
+        kernels::iq3_soa_dims_supported(n_embd_, n_ff_exp_);
+#else
+        false;
+#endif
+    uint8_t* d_soa_tmp = nullptr;
+    constexpr int kSoaBatch = 16;
+    size_t soa_tmp_bytes = 0;
+    size_t soa_peak_used = 0;
+    int soa_gu_layers = 0, soa_d_layers = 0;
+    const Clock::time_point soa_t0 = Clock::now();
+    if (do_iq3_soa) {
+        size_t max_gu2 = 0, max_dn = 0;
+        for (const Layer& L : layers_) {
+            if (!L.moe) continue;
+            if (!L.mixed() && kernels::iq3_soa_type_supported((int) L.gu_type)) max_gu2 = std::max(max_gu2, L.gu2());
+            if (kernels::iq3_soa_type_supported((int) L.d_type)) max_dn = std::max(max_dn, L.d_bytes);
+        }
+        soa_tmp_bytes = (size_t) kSoaBatch * std::max(max_gu2, max_dn);
+        if (soa_tmp_bytes > 0) {
+            ck(cudaMalloc(&d_soa_tmp, soa_tmp_bytes), "iq3_soa temp buffer");
+            size_t f_now = 0, t_now = 0;
+            if (cudaMemGetInfo(&f_now, &t_now) == cudaSuccess) soa_peak_used = t_now - f_now;
+        }
+    }
+    for (size_t ti = 0; ti < taken.size(); ) {
+        const int il = taken[ti].il;
+        Layer& L = layers_[(size_t) il];
+#if !defined(STRATA_GPU_METAL)
+        if (il != at_il) {
             uploaded(at_il);
-            at_il = c.il;
+            at_il = il;
         }
 #endif
-        uint8_t* s = exp_ + exp_at_;
-        exp_at_ += c.bytes;
-        const size_t e = (size_t) c.e;
-        const uint8_t* g_src = L.exp_gate + e * L.gu_stride;
-        const uint8_t* u_src = L.exp_up + e * L.u_stride;
-        const uint8_t* d_src = L.exp_down + e * L.d_bytes;
-        h2d(s, g_src, L.gu_bytes);
-        h2d(s + L.gu_bytes, u_src, L.u_bytes);
-        h2d(s + L.gu2(), d_src, L.d_bytes);
-#if defined(STRATA_GPU_METAL)
-        if (opt_.metal_balanced) {
-            const size_t used = L.gu2() + L.d_bytes;
-            if (c.bytes > used) {
-                if (void* hv = gpu::host_view(s + used)) std::memset(hv, 0, c.bytes - used);
-                else zero_vram(s + used, c.bytes - used);
+        size_t tj = ti;
+        while (tj < taken.size() && taken[tj].il == il) ++tj;
+        const size_t n_in_layer = tj - ti;
+        const bool layer_full = (n_in_layer == (size_t) n_expert_);
+        const bool want_gu_soa = d_soa_tmp && layer_full && !L.mixed() && kernels::iq3_soa_type_supported((int) L.gu_type);
+        const bool want_d_soa  = d_soa_tmp && layer_full && kernels::iq3_soa_type_supported((int) L.d_type);
+
+        // Assign contiguous slots for this layer
+        uint8_t* const layer_base = exp_ + exp_at_;
+        for (size_t k = ti; k < tj; ++k) {
+            const Cand& c = taken[k];
+            uint8_t* s = exp_ + exp_at_;
+            exp_at_ += c.bytes;
+            L.slot[(size_t) c.e] = s;
+            ++cached_;
+        }
+
+        if (want_gu_soa || want_d_soa) {
+            // Stream-upload in batches of kSoaBatch (<= 16 MiB temp scratch!) and GPU-repack directly into L.slot[e]
+            for (int e0 = 0; e0 < n_expert_; e0 += kSoaBatch) {
+                const int b = std::min(kSoaBatch, n_expert_ - e0);
+                uint8_t* const dst0 = layer_base + (size_t) e0 * L.slot_bytes;
+                if (want_gu_soa) {
+                    if (L.gu_stride == L.gu_bytes && L.u_stride == L.u_bytes) {
+                        h2d(d_soa_tmp, L.exp_gate + (size_t) e0 * L.gu_bytes, (size_t) b * L.gu_bytes);
+                        h2d(d_soa_tmp + (size_t) b * L.gu_bytes, L.exp_up + (size_t) e0 * L.u_bytes, (size_t) b * L.u_bytes);
+                    } else {
+                        for (int j = 0; j < b; ++j) {
+                            h2d(d_soa_tmp + (size_t) j * L.gu_bytes, L.exp_gate + (size_t) (e0 + j) * L.gu_stride, L.gu_bytes);
+                            h2d(d_soa_tmp + (size_t) b * L.gu_bytes + (size_t) j * L.u_bytes,
+                                L.exp_up + (size_t) (e0 + j) * L.u_stride, L.u_bytes);
+                        }
+                    }
+                    kernels::repack_iq3_gate_up_soa_gpu((int) L.gu_type, d_soa_tmp, d_soa_tmp + (size_t) b * L.gu_bytes,
+                                                        dst0, L.slot_bytes, b, st_);
+                    ck(cudaStreamSynchronize(cs(st_)), "iq3_soa repack gate_up");
+                } else {
+                    for (int j = 0; j < b; ++j) {
+                        const size_t e = (size_t) (e0 + j);
+                        uint8_t* s = L.slot[e];
+                        h2d(s, L.exp_gate + e * L.gu_stride, L.gu_bytes);
+                        h2d(s + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
+                    }
+                }
+                if (want_d_soa) {
+                    h2d(d_soa_tmp, L.exp_down + (size_t) e0 * L.d_bytes, (size_t) b * L.d_bytes);
+                    kernels::repack_iq3_down_soa_gpu((int) L.d_type, d_soa_tmp, dst0 + L.gu2(), L.slot_bytes, b, st_);
+                    ck(cudaStreamSynchronize(cs(st_)), "iq3_soa repack down");
+                } else {
+                    for (int j = 0; j < b; ++j) {
+                        const size_t e = (size_t) (e0 + j);
+                        h2d(L.slot[e] + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
+                    }
+                }
             }
-            drop_file_pages(g_src, L.gu_bytes);
-            drop_file_pages(u_src, L.u_bytes);
-            drop_file_pages(d_src, L.d_bytes);
-        }
+            if (want_gu_soa) { L.gu_soa = true; ++soa_gu_layers; }
+            if (want_d_soa)  { L.d_soa  = true; ++soa_d_layers;  }
+        } else {
+            for (size_t k = ti; k < tj; ++k) {
+                const Cand& c = taken[k];
+                const size_t e = (size_t) c.e;
+                uint8_t* s = L.slot[e];
+                const uint8_t* g_src = L.exp_gate + e * L.gu_stride;
+                const uint8_t* u_src = L.exp_up + e * L.u_stride;
+                const uint8_t* d_src = L.exp_down + e * L.d_bytes;
+                h2d(s, g_src, L.gu_bytes);
+                h2d(s + L.gu_bytes, u_src, L.u_bytes);
+                h2d(s + L.gu2(), d_src, L.d_bytes);
+#if defined(STRATA_GPU_METAL)
+                if (opt_.metal_balanced) {
+                    const size_t used = L.gu2() + L.d_bytes;
+                    if (c.bytes > used) {
+                        if (void* hv = gpu::host_view(s + used)) std::memset(hv, 0, c.bytes - used);
+                        else zero_vram(s + used, c.bytes - used);
+                    }
+                    drop_file_pages(g_src, L.gu_bytes);
+                    drop_file_pages(u_src, L.u_bytes);
+                    drop_file_pages(d_src, L.d_bytes);
+                }
 #endif
-        L.slot[e] = s;
-        ++cached_;
+            }
+        }
+        ti = tj;
+    }
+    if (d_soa_tmp) {
+        size_t f_peak = 0, t_peak = 0;
+        if (cudaMemGetInfo(&f_peak, &t_peak) == cudaSuccess)
+            soa_peak_used = std::max(soa_peak_used, t_peak - f_peak);
+        ck(cudaFree(d_soa_tmp), "free iq3_soa temp buffer");
+        d_soa_tmp = nullptr;
+        size_t f_steady = 0, t_steady = 0;
+        double steady_gib = 0.0;
+        if (cudaMemGetInfo(&f_steady, &t_steady) == cudaSuccess)
+            steady_gib = (double) (t_steady - f_steady) / (1024.0 * 1024.0 * 1024.0);
+        std::fprintf(stderr,
+                     "strata-poly: iq3_soa repack: %d gu_layers, %d d_layers (%.1f ms, scratch=%.1f MiB, "
+                     "load_peak_vram=%.2f GiB, post_load_vram=%.2f GiB, persistent=%d, det=%d)\n",
+                     soa_gu_layers, soa_d_layers, ms_since(soa_t0), (double) soa_tmp_bytes / (1024.0 * 1024.0),
+                     (double) soa_peak_used / (1024.0 * 1024.0 * 1024.0), steady_gib,
+                     kernels::moe_persistent_enabled() ? 1 : 0, kernels::moe_det_enabled() ? 1 : 0);
     }
 #if !defined(STRATA_GPU_METAL)
     uploaded(at_il);
@@ -6646,7 +6759,9 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 }
                 // a mixed layer's gate and up are each a matrix of n_ff rows of its own type, up's into the second half
                 const int gu_rows = L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_;
-                const bool one = m > 1 && kernels::native_mmvq_slots((int) L.gu_type, gate_up, m, n_embd_, gu_rows, st_);
+                const bool one = L.gu_soa
+                                     ? kernels::moe_soa_mmvq_slots((int) L.gu_type, gate_up, m, n_embd_, gu_rows, false, st_)
+                                     : (m > 1 && kernels::native_mmvq_slots((int) L.gu_type, gate_up, m, n_embd_, gu_rows, st_));
                 for (int j = 0; j < m && !one; ++j)
                     kernels::native_mmvq((int) L.gu_type, gate_up.w[j], gate_up.x[j], gate_up.y[j], n_embd_, gu_rows, 1,
                                          st_);
@@ -6661,7 +6776,10 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 else if (gelu_) geglu_rows(g_, h_, n_ff_exp_, m, st_, &es);
                 else swiglu_clamp_rows(g_, h_, n_ff_exp_, m, limit, st_, &es);
                 kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_, m, st_);
-                if (!(m > 1 && kernels::native_mmvq_slots((int) L.d_type, down, m, n_ff_exp_, n_embd_, st_)))
+                const bool one_d = L.d_soa
+                                       ? kernels::moe_soa_mmvq_slots((int) L.d_type, down, m, n_ff_exp_, n_embd_, true, st_)
+                                       : (m > 1 && kernels::native_mmvq_slots((int) L.d_type, down, m, n_ff_exp_, n_embd_, st_));
+                if (!one_d)
                     for (int j = 0; j < m; ++j)
                         kernels::native_mmvq((int) L.d_type, down.w[j], down.x[j], down.y[j], n_ff_exp_, n_embd_, 1,
                                              st_);
@@ -7069,7 +7187,9 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
                 down.y[j] = d_ + (size_t) ((i0 + j) % kSumRows) * e_row;
             }
             const int gu_rows = L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_;
-            const bool one = m > 1 && kernels::native_mmvq_slots((int) L.gu_type, gate_up, m, n_embd_, gu_rows, st_);
+            const bool one = L.gu_soa
+                                 ? kernels::moe_soa_mmvq_slots((int) L.gu_type, gate_up, m, n_embd_, gu_rows, false, st_)
+                                 : (m > 1 && kernels::native_mmvq_slots((int) L.gu_type, gate_up, m, n_embd_, gu_rows, st_));
             for (int j = 0; j < m && !one; ++j)
                 kernels::native_mmvq((int) L.gu_type, gate_up.w[j], gate_up.x[j], gate_up.y[j], n_embd_, gu_rows, 1,
                                      st_);
@@ -7084,7 +7204,10 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
             else if (gelu_) geglu_rows(g_, h_, n_ff_exp_, m, st_, &es);
             else swiglu_clamp_rows(g_, h_, n_ff_exp_, m, limit, st_, &es);
             kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_, m, st_);
-            if (!(m > 1 && kernels::native_mmvq_slots((int) L.d_type, down, m, n_ff_exp_, n_embd_, st_)))
+            const bool one_d = L.d_soa
+                                   ? kernels::moe_soa_mmvq_slots((int) L.d_type, down, m, n_ff_exp_, n_embd_, true, st_)
+                                   : (m > 1 && kernels::native_mmvq_slots((int) L.d_type, down, m, n_ff_exp_, n_embd_, st_));
+            if (!one_d)
                 for (int j = 0; j < m; ++j)
                     kernels::native_mmvq((int) L.d_type, down.w[j], down.x[j], down.y[j], n_ff_exp_, n_embd_, 1, st_);
             for (int j = 0; j < m; ++j) {
@@ -7330,6 +7453,27 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     const int rr = n * n_used_;
     const void* const* table = d_slots_ + (size_t) il * n_expert_;
     [[maybe_unused]] const bool rings = bell_ && n >= 1;
+#if !defined(STRATA_GPU_METAL)
+    // Shale v0.3 Arch 1+2: S=8 LPT Slice-Fused Persistent MoE megakernel (covers 34/40 IQ3_S & IQ3_XXS layers!)
+    // Zero host sync, Whole-Trunk CUDA Graph compatible, fuses DET_INT32 finalize directly into layer_tail!
+    const bool try_persistent = L.gu_soa && L.d_soa && kernels::moe_persistent_enabled() && !rings && all_cached() &&
+                                !L.mixed() && L.h_s_gate.empty() && L.h_s_up.empty() && L.h_s_down.empty() &&
+                                situ_beta_ <= 0 && !gelu_ && n >= 1 && n <= 8 && rr <= 64 && d_grp_ &&
+                                moe_sum_later(n);
+    if (try_persistent && route_card_group_lpt(il, n, d_ids_, d_wts_, d_grp_, d_, n_embd_)) {
+        L.card = 1;
+        const bool det = kernels::moe_det_enabled();
+        if (kernels::moe_persistent_iq3_soa((int) L.gu_type, (int) L.d_type, table, L.gu2(), d_grp_, d_wts_, xq_,
+                                            clamp_exp_[(size_t) il], n, n_used_, n_embd_, n_ff_exp_, d_, det, st_)) {
+            moe_left_ = true;
+            moe_left_persistent_ = true;
+            moe_left_det_ = det;
+            moe_left_scale_ = nullptr;
+            return true;
+        }
+    }
+    moe_left_persistent_ = false;
+#endif
 #if defined(STRATA_GPU_METAL)
     void* const grp = (n > 2 && rr <= 64 && d_grp_) ? d_grp_ : nullptr;
 #else
@@ -7367,7 +7511,11 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     if (grp && !grp_done) kernels::native_mmvq_ids_group(d_ids_, rr, grp, st_);
     // a mixed layer's gate and up are each a matrix of n_ff rows of its own type, up's into the second half
     const kernels::MmvqIds gate_up{table, d_ids_, 0, xq_, xq_row, n_used_, g_, 2 * ff, lane_slots_, grp, grp != nullptr};
-    kernels::native_mmvq_ids((int) L.gu_type, gate_up, rr, n_embd_, L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_, st_);
+    if (L.gu_soa) {
+        kernels::moe_soa_mmvq_ids_gate_up((int) L.gu_type, gate_up, rr, n_embd_, 2 * n_ff_exp_, st_);
+    } else {
+        kernels::native_mmvq_ids((int) L.gu_type, gate_up, rr, n_embd_, L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_, st_);
+    }
     if (L.mixed()) {
         const kernels::MmvqIds up{table, d_ids_, L.gu_bytes, xq_, xq_row, n_used_, g_ + ff, 2 * ff, lane_slots_, grp,
                                   grp != nullptr};
@@ -7405,7 +7553,11 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     if (!fused_q8) kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_ * rr, 1, st_);   // the rows back to back, as one vector
     const kernels::MmvqIds down{table, d_ids_, L.gu2(), q8_, kernels::native_q8_1_bytes(n_ff_exp_), 1, d_,
                                 (size_t) n_embd_, lane_slots_, grp, grp != nullptr};
-    kernels::native_mmvq_ids((int) L.d_type, down, rr, n_ff_exp_, n_embd_, st_);
+    if (L.d_soa) {
+        kernels::moe_soa_mmvq_ids_down((int) L.d_type, down, rr, n_ff_exp_, n_embd_, st_);
+    } else {
+        kernels::native_mmvq_ids((int) L.d_type, down, rr, n_ff_exp_, n_embd_, st_);
+    }
     if (moe_sum_later(n)) moe_left_ = true;
     else moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
 #if !defined(STRATA_GPU_METAL)
@@ -8781,12 +8933,14 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // the cached experts lie class after class in group_: a launch for each class with rows, over all of its experts
     // (Metal's Mmq has no mul_at(): by_at is never set there)
     const auto mul_at = [&](const uint8_t* w, int g0, int t, int64_t w_rows, int64_t w_cols, int m, const void* xq,
-                            const int32_t* ids, int64_t total, int most, float* dst, int64_t ld, const int32_t* from) {
+                            const int32_t* ids, int64_t total, int most, float* dst, int64_t ld, const int32_t* from,
+                            int soa_mode = 0) {
 #if !defined(STRATA_GPU_METAL)
-        mmq_->mul_at(w, d_slot_at_ + g0, t, w_rows, w_cols, m, xq, d_bounds + g0, ids, total, most, dst, ld, st_, from);
+        mmq_->mul_at(w, d_slot_at_ + g0, t, w_rows, w_cols, m, xq, d_bounds + g0, ids, total, most, dst, ld, st_, from,
+                     soa_mode);
 #else
         (void) w, (void) g0, (void) t, (void) w_rows, (void) w_cols, (void) m, (void) xq, (void) ids, (void) total,
-            (void) most, (void) dst, (void) ld, (void) from;
+            (void) most, (void) dst, (void) ld, (void) from, (void) soa_mode;
 #endif
     };
     const auto each_class_at = [&](auto&& launch) {
@@ -8836,14 +8990,16 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             }
             j += m;
         }
+        const int gu_soa_mode = L.gu_soa ? 1 : 0;
+        const int d_soa_mode  = L.d_soa  ? 2 : 0;
         if (by_at) {
             each_class_at([&](int g0, int m, int most) {
-                mul_at(slot0, g0, gt, gu_rows, n_embd_, m, mq_, iota_, q_rows, most, gu_, ff2, tok_of);
+                mul_at(slot0, g0, gt, gu_rows, n_embd_, m, mq_, iota_, q_rows, most, gu_, ff2, tok_of, gu_soa_mode);
             });
         } else {
             for (const Run& r : runs_) {
                 mmq_->mul(slot_of(r.j), gt, gu_rows, n_embd_, L.slot_bytes, r.m, mq_, d_cb + (size_t) r.c * cb_row + r.j,
-                          iota_, q_rows, r.most, gu_, ff2, st_, tok_of);
+                          iota_, q_rows, r.most, gu_, ff2, st_, tok_of, gu_soa_mode);
                 up_mul(slot_of(r.j), L.slot_bytes, r.m, d_cb + (size_t) r.c * cb_row + r.j, r.most);
             }
         }
@@ -8868,12 +9024,12 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         }
         if (by_at) {
             each_class_at([&](int g0, int m, int most) {
-                mul_at(slot0 + gu2, g0, dt, n_embd_, ff, m, mq2_, d_place, rc, most, dx_, n_embd_, nullptr);
+                mul_at(slot0 + gu2, g0, dt, n_embd_, ff, m, mq2_, d_place, rc, most, dx_, n_embd_, nullptr, d_soa_mode);
             });
         } else {
             for (const Run& r : runs_)
                 mmq_->mul(slot_of(r.j) + gu2, dt, n_embd_, ff, L.slot_bytes, r.m, mq2_,
-                          d_cb + (size_t) r.c * cb_row + r.j, d_place, rc, r.most, dx_, n_embd_, st_);
+                          d_cb + (size_t) r.c * cb_row + r.j, d_place, rc, r.most, dx_, n_embd_, st_, nullptr, d_soa_mode);
         }
         if (guard && rc > 0) scale_rows(dx_, n_embd_, n_embd_, rc, d_place, hf_, false, st_);
 

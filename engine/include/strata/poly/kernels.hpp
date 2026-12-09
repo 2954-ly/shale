@@ -290,6 +290,11 @@ void route_rows(const float* logits, int n_expert, int n_used, int rows, int gat
 /// n_expert<=256, n_used*rows<=64, rows<=8). Returns true if launched.
 bool route_rows_and_group_sm75(const float* logits, int n_expert, int n_used, int rows,
                                int32_t* ids, float* w, void* group_buf, void* stream);
+/// Shale v0.3: fused single-block route + O(1) 4-bucket LPT group (m=4->3->2->1, max 4/group)
+/// + work_ctr reset + vectorized zeroing of persistent MoE reduction buffer (zero extra launches!).
+bool route_rows_and_group_lpt_sm75(const float* logits, int n_expert, int n_used, int rows,
+                                   int32_t* ids, float* w, void* group_buf, void* zero_out, int n_embd,
+                                   void* stream);
 /// acc[t] += sum over k < n_used of w[t * n_used + k] * x[t * n_used + k], for rows of n values: a token's
 /// weighted experts added to its row.
 void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream);

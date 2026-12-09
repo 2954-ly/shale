@@ -531,7 +531,59 @@ __global__ void __launch_bounds__(I8M_NT) i8m_quantize4_kernel(const float* __re
     }
 }
 
-template <int T, int NJ, int WR, bool RAW, bool SM75_COMPACT = false>
+// Tile-Local Slice-First True SoA loader for Prefill int8 TC path (T=21 IQ3_S, T=18 IQ3_XXS; SOA_MODE=1 GateUp, 2 Down).
+// Produces bit-identical wraw[] to i8_load<T>() on AoS, with 4B/8B aligned global loads!
+template <int T, int SOA_MODE>
+__device__ __forceinline__ void i8_load_soa(const uint8_t* mat, int row, int S_, int ib, uint32_t (&r)[I8NR<T>]) {
+    static_assert((T == 21 || T == 18) && (SOA_MODE == 1 || SOA_MODE == 2));
+    const int half = ib & 1;
+    if constexpr (SOA_MODE == 1) {
+        using TileT = typename std::conditional<T == 21, strata::kernels::GateUpSoaTile16_IQ3S,
+                                                         strata::kernels::GateUpSoaTile16_IQ3XXS>::type;
+        const int is_up = (row >= 512) ? 1 : 0;
+        const int r_ff  = row & 511;
+        const int tile_idx = (r_ff >> 6) * 8 + is_up * 4 + ((r_ff >> 4) & 3);
+        const int lr    = r_ff & 15;
+        const int lane  = S_ * 4 + (ib >> 1);
+        const int ti    = lr * 32 + lane;
+        const TileT* Tile = reinterpret_cast<const TileT*>(mat) + tile_idx;
+        const uint2 qv2 = reinterpret_cast<const uint2*>(Tile->qs)[ti * 2 + half];
+        r[0] = qv2.x;
+        r[1] = qv2.y;
+        if constexpr (T == 21) {
+            r[2] = Tile->signs[ti * 2 + half];
+            r[3] = Tile->d[lr * 8 + S_];
+            r[4] = (Tile->qh[ti] >> (8 * half)) & 0xFFu;
+            r[5] = Tile->scales[ti];
+        } else {
+            r[2] = Tile->ss[ti * 2 + half];
+            r[3] = Tile->d[lr * 8 + S_];
+        }
+    } else {
+        using TileT = typename std::conditional<T == 21, strata::kernels::DownSlice8Tile64_IQ3S,
+                                                         strata::kernels::DownSlice8Tile64_IQ3XXS>::type;
+        const int s8   = S_ * 4 + (ib >> 1);
+        const int t64  = row >> 6;
+        const int lr64 = row & 63;
+        const TileT* dn_slices = reinterpret_cast<const TileT*>(mat);
+        const uint16_t* dn_d   = reinterpret_cast<const uint16_t*>(dn_slices + 8 * 32);
+        const TileT* Tile = dn_slices + s8 * 32 + t64;
+        const uint2 qv2 = reinterpret_cast<const uint2*>(Tile->qs)[lr64 * 2 + half];
+        r[0] = qv2.x;
+        r[1] = qv2.y;
+        if constexpr (T == 21) {
+            r[2] = Tile->signs[lr64 * 2 + half];
+            r[3] = dn_d[S_ * 2048 + row];
+            r[4] = (Tile->qh[lr64] >> (8 * half)) & 0xFFu;
+            r[5] = Tile->scales[lr64];
+        } else {
+            r[2] = Tile->ss[lr64 * 2 + half];
+            r[3] = dn_d[S_ * 2048 + row];
+        }
+    }
+}
+
+template <int T, int NJ, int WR, bool RAW, bool SM75_COMPACT = false, int SOA_MODE = 0>
 __global__ void __launch_bounds__(i8m_threads(T, NJ, WR, SM75_COMPACT)) i8m_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_bytes,
                                                                   int n_out, int K,
                                                     const uint8_t* __restrict__ X, const float* __restrict__ XD,
@@ -685,7 +737,8 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR, SM75_COMPACT)) i8m_kern
                 const int S_ = S;
                 const uint32_t row_off_ = row_off;
 #endif
-                if constexpr (T == 11) i8m_q3k_load(blob + row_off_, S_, ib, wraw[part]);
+                if constexpr (SOA_MODE != 0 && (T == 21 || T == 18)) i8_load_soa<T, SOA_MODE>(mat, n0 + wr, S_, ib, wraw[part]);
+                else if constexpr (T == 11) i8m_q3k_load(blob + row_off_, S_, ib, wraw[part]);
                 else if constexpr (T == 10) i8m_q2k_load(blob + row_off_, S_, ib, wraw[part]);
                 else if constexpr (T == 8) i8m_q8_load(blob + row_off_, S_, ib, wraw[part]);
                 else if constexpr (T == 14) i8m_q6k_load(blob + row_off_, S_, ib, wraw[part]);
@@ -1336,17 +1389,17 @@ I8mCard i8m_card() {
 #endif
 }
 
-template <int T, int NJ, int WR, bool RAW, bool SM75_COMPACT = false>
+template <int T, int NJ, int WR, bool RAW, bool SM75_COMPACT = false, int SOA_MODE = 0>
 bool i8m_launch(int dev, dim3 grid, cudaStream_t s, const uint8_t* W, size_t mat_bytes, size_t row_bytes, int n_out, int K,
                 const uint8_t* X, const float* XD, const float* XS, const int32_t* bounds, int ch, const int32_t* ids,
                 const int32_t* from, const long long* at, float* Y, long long ldy) {
     constexpr size_t bytes = I8mSmem<T, NJ, WR, RAW, SM75_COMPACT>::bytes;
     static bool attr[64];   // the attribute belongs to a card (see gemm_iq_f16_grouped)
     if (!attr[dev]) {
-        (void) cudaFuncSetAttribute(i8m_kernel<T, NJ, WR, RAW, SM75_COMPACT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
+        (void) cudaFuncSetAttribute(i8m_kernel<T, NJ, WR, RAW, SM75_COMPACT, SOA_MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
         attr[dev] = true;
     }
-    i8m_kernel<T, NJ, WR, RAW, SM75_COMPACT><<<grid, i8m_threads(T, NJ, WR, SM75_COMPACT), bytes, s>>>(W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, ch,
+    i8m_kernel<T, NJ, WR, RAW, SM75_COMPACT, SOA_MODE><<<grid, i8m_threads(T, NJ, WR, SM75_COMPACT), bytes, s>>>(W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, ch,
                                                                        ids, from, at, Y, ldy);
     return cudaGetLastError() == cudaSuccess;
 }
@@ -1369,12 +1422,12 @@ size_t i8m_tile_bytes(int nj, int wr, bool raw) {
 }
 
 // the tile as wide in activation rows as the launch's rows need, of what the card has the shared memory for
-template <int T>
+template <int T, int SOA_MODE = 0>
 bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t* W, size_t mat_bytes, size_t row_bytes, int n_out, int K,
                      const uint8_t* X, const float* XD, const float* XS, const int32_t* bounds, int n_mats, int max_rows,
                      const int32_t* ids, const int32_t* from, const long long* at, float* Y, long long ldy) {
     int nj = max_rows <= 16 ? 1 : max_rows <= 32 ? 2 : max_rows <= 64 ? 4 : 8;
-    const int wr = i8m_rows(T, nj) == 128 && n_out >= 128 && i8m_tile_bytes<T>(8, 128, false) <= card.shared ? 128 : 64;
+    const int wr = (SOA_MODE == 0 && i8m_rows(T, nj) == 128 && n_out >= 128 && i8m_tile_bytes<T>(8, 128, false) <= card.shared) ? 128 : 64;
     // The raw stage: whole stages, no piece before the matrices' start, rows of whole pieces for a type read so; and as
     // many blocks a multiprocessor as without it (its shared memory took Qwen3.6's experts, 64 rows of activations, from
     // two blocks to one: 6% slower).  (The blocks a multiprocessor by shared memory, 1 KB of it the system's a block.)
@@ -1416,18 +1469,20 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
     if (gy > 65535) {
         const int per = (int) (65535 / ch);
         for (int m0 = 0; m0 < n_mats; m0 += per)
-            if (!i8m_launch_type<T>(card, dev, s, at ? W : W + (size_t) m0 * mat_bytes, mat_bytes, row_bytes, n_out, K, X, XD, XS,
+            if (!i8m_launch_type<T, SOA_MODE>(card, dev, s, at ? W : W + (size_t) m0 * mat_bytes, mat_bytes, row_bytes, n_out, K, X, XD, XS,
                                     bounds + m0, n_mats - m0 < per ? n_mats - m0 : per, max_rows, ids, from, at ? at + m0 : nullptr, Y, ldy))
                 return false;
         return true;
     }
     const dim3 grid((unsigned) ((n_out + wr - 1) / wr), (unsigned) gy);
 #define STRATA_I8M_GO(NJ_, WR_) \
-    if (nj == NJ_ && wr == WR_) \
-        return raw ? i8m_launch<T, NJ_, WR_, kRaw>(dev, grid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, \
-                                                                     bounds, (int) ch, ids, from, at, Y, ldy) \
-                   : i8m_launch<T, NJ_, WR_, false>(dev, grid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, (int) ch, \
-                                                    ids, from, at, Y, ldy);
+    if constexpr (SOA_MODE == 0 || WR_ == 64) { \
+        if (nj == NJ_ && wr == WR_) \
+            return raw ? i8m_launch<T, NJ_, WR_, kRaw, false, SOA_MODE>(dev, grid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, \
+                                                                         bounds, (int) ch, ids, from, at, Y, ldy) \
+                       : i8m_launch<T, NJ_, WR_, false, false, SOA_MODE>(dev, grid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, (int) ch, \
+                                                        ids, from, at, Y, ldy); \
+    }
     STRATA_I8M_TILES(STRATA_I8M_GO)
 #undef STRATA_I8M_GO
     return false;

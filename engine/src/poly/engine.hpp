@@ -220,6 +220,8 @@ struct Layer {
     int trade = -1;                    ///< layers with the same number can take each other's slots: same size
     int8_t card = -1;                  ///< a few tokens' experts routed and found on the card (moe_card()): 1 yes,
                                        ///< 0 no (the architecture routes this layer on the host), -1 not tried
+    bool gu_soa = false;               ///< Shale v0.3: cached gate|up slots are in Tile-Local SoA (0 B padding)
+    bool d_soa = false;                ///< Shale v0.3: cached down slots are in Tile-Local SoA (0 B padding)
     // What a call of a few tokens hands the card, recorded (Engine::run()): by the call's tokens, and the head
     // also by Engine::head_key()
     std::vector<void*> heads;          ///< up to the router
@@ -691,6 +693,11 @@ protected:
         (void) il, (void) n, (void) ids, (void) w, (void) group_buf;
         return false;
     }
+    virtual bool route_card_group_lpt(int il, int n, int32_t* ids, float* w, void* group_buf, void* zero_out,
+                                      int n_embd) {
+        (void) il, (void) n, (void) ids, (void) w, (void) group_buf, (void) zero_out, (void) n_embd;
+        return false;
+    }
     /// The shared expert, into fo_.  It runs on the GPU while the host routes.
     virtual void moe_shared(const Layer& L, int il, int n) = 0;
     /// False: run() launches moe_shared() as it is where it replays a layer's other launches (Layer::shared stays
@@ -704,6 +711,8 @@ protected:
         return false;
     }
     bool moe_left_ = false;
+    bool moe_left_persistent_ = false;
+    bool moe_left_det_ = false;
     const float* moe_left_scale_ = nullptr;
     /// False: nothing on the host reads this call's router scores and experts' input (h_rl_, h_x_), so moe_router()
     /// leaves them on the card.

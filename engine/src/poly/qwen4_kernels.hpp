@@ -187,6 +187,12 @@ void q4_moe_combine_gr_write(float* r, const float* fo, const float* sg, const f
                              const float* inject, float* tap_out, int64_t tap_stride,
                              int n_embd, int n_used, int hc, int rows, void* stream);
 
+/// Shale v0.3: fused persistent MoE reduction finalize (DET_INT32 * 2^-20 or FP32) + shared expert gate + GR tail write.
+/// Eliminates the standalone DET_INT32 finalize launch and cuts MoE read traffic by 8x vs q4_moe_combine_gr_write!
+void q4_moe_persistent_gr_write(float* r, const float* fo, const float* sg, const void* moe_acc,
+                                const float* inject, float* tap_out, int64_t tap_stride,
+                                int n_embd, int hc, int rows, bool det_int32, void* stream);
+
 /// Fused attention output gate (att * sigmoid(qg + head_dim)) + Q8_1 quantization directly into q8 for B.wo.
 /// Bitwise identical to mul_sigmoid(att, qg + head_dim, head_dim, rows * n_head, 2 * head_dim, false) followed by
 /// native_quantize_q8_1(att, q8, n_head * head_dim, rows).

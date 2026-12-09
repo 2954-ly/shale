@@ -2982,6 +2982,85 @@ void q4_moe_combine_gr_write(float* r, const float* fo, const float* sg, const f
     launched("q4_moe_combine_gr_write");
 }
 
+template <bool DET_INT32, bool HAS_TAP>
+__global__ void __launch_bounds__(64)
+q4_moe_persistent_gr_write_v4_sm75_kernel(float* __restrict__ r,
+                                          const float* __restrict__ fo,
+                                          const float* __restrict__ sg,
+                                          const void* __restrict__ moe_acc,
+                                          const float* __restrict__ inject,
+                                          float* __restrict__ tap_out,
+                                          int64_t tap_stride,
+                                          int n_embd, int hc) {
+    // Shale v0.3: float4/int4 vectorized DET_INT32 finalize (or FP32 read) + shared expert + GR residual write.
+    // Grid: (n_embd / 256, rows), Block: 64 threads; STACK == 0 && LOCAL == 0.
+    const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n4 = n_embd >> 2;
+    if (i4 >= n4) return;
+    const int t = blockIdx.y;
+
+    const float sg_w = q4_sigmoid(sg[t]);
+    const float4 fo_v = reinterpret_cast<const float4*>(fo + (size_t) t * (size_t) n_embd)[i4];
+    float sx, sy, sz, sw;
+    if constexpr (DET_INT32) {
+        constexpr float kInvFix = 1.0f / 1048576.0f;
+        const int4 iv = reinterpret_cast<const int4*>(reinterpret_cast<const int32_t*>(moe_acc) + (size_t) t * (size_t) n_embd)[i4];
+        sx = (float) iv.x * kInvFix;
+        sy = (float) iv.y * kInvFix;
+        sz = (float) iv.z * kInvFix;
+        sw = (float) iv.w * kInvFix;
+    } else {
+        const float4 mv = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(moe_acc) + (size_t) t * (size_t) n_embd)[i4];
+        sx = mv.x; sy = mv.y; sz = mv.z; sw = mv.w;
+    }
+    const float fx = fo_v.x * sg_w + sx;
+    const float fy = fo_v.y * sg_w + sy;
+    const float fz = fo_v.z * sg_w + sz;
+    const float fw = fo_v.w * sg_w + sw;
+
+    float tx = 0.0f, ty = 0.0f, tz = 0.0f, tw = 0.0f;
+    const float inv_hc = 1.0f / float(hc);
+    for (int c = 0; c < hc; ++c) {
+        const float gw = 2.0f * q4_sigmoid(inject[(size_t) t * (size_t) hc + (size_t) c] / float(hc));
+        float4* rp = reinterpret_cast<float4*>(r + ((size_t) t * (size_t) hc + (size_t) c) * (size_t) n_embd) + i4;
+        const float4 rv_in = *rp;
+        float4 rv;
+        rv.x = fmaf(fx, gw, rv_in.x);
+        rv.y = fmaf(fy, gw, rv_in.y);
+        rv.z = fmaf(fz, gw, rv_in.z);
+        rv.w = fmaf(fw, gw, rv_in.w);
+        *rp = rv;
+        if constexpr (HAS_TAP) { tx += rv.x; ty += rv.y; tz += rv.z; tw += rv.w; }
+    }
+    if constexpr (HAS_TAP) {
+        float4 tv = {tx * inv_hc, ty * inv_hc, tz * inv_hc, tw * inv_hc};
+        reinterpret_cast<float4*>(tap_out + (size_t) t * (size_t) tap_stride)[i4] = tv;
+    }
+}
+
+void q4_moe_persistent_gr_write(float* r, const float* fo, const float* sg, const void* moe_acc,
+                                const float* inject, float* tap_out, int64_t tap_stride,
+                                int n_embd, int hc, int rows, bool det_int32, void* stream) {
+    if (rows <= 0) return;
+    const dim3 blocks(grid_div(n_embd >> 2, 64), rows);
+    if (det_int32) {
+        if (tap_out != nullptr)
+            q4_moe_persistent_gr_write_v4_sm75_kernel<true, true><<<blocks, 64, 0, cs(stream)>>>(
+                r, fo, sg, moe_acc, inject, tap_out, tap_stride, n_embd, hc);
+        else
+            q4_moe_persistent_gr_write_v4_sm75_kernel<true, false><<<blocks, 64, 0, cs(stream)>>>(
+                r, fo, sg, moe_acc, inject, (float*) nullptr, int64_t(0), n_embd, hc);
+    } else {
+        if (tap_out != nullptr)
+            q4_moe_persistent_gr_write_v4_sm75_kernel<false, true><<<blocks, 64, 0, cs(stream)>>>(
+                r, fo, sg, moe_acc, inject, tap_out, tap_stride, n_embd, hc);
+        else
+            q4_moe_persistent_gr_write_v4_sm75_kernel<false, false><<<blocks, 64, 0, cs(stream)>>>(
+                r, fo, sg, moe_acc, inject, (float*) nullptr, int64_t(0), n_embd, hc);
+    }
+    launched("q4_moe_persistent_gr_write");
+}
+
 void q4_mul_sigmoid_q8_1(const float* att, const float* qg, void* q8, int head_dim, int n_head, int rows, void* stream) {
     if (rows <= 0) return;
     const int d_inner = n_head * head_dim;

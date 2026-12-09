@@ -89,6 +89,8 @@ protected:
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
     bool route_card_group(int il, int n, int32_t* ids, float* w, void* group_buf) override;
+    bool route_card_group_lpt(int il, int n, int32_t* ids, float* w, void* group_buf, void* zero_out,
+                              int n_embd) override;
     bool moe_sum_later(int n) const override {
 #if defined(STRATA_GPU_METAL)
         (void) n;

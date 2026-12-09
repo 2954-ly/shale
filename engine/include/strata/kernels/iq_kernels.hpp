@@ -225,7 +225,7 @@ void gemm_iq_i8_allow(int ty, bool on);
 void gemm_iq_i8_quantize(const float* x, const int32_t* ids, int64_t ld, int64_t rows, int K, void* xq, void* stream);
 bool gemm_iq_i8_grouped(int ty, const void* W, size_t mat_bytes, int n_out, int K, const void* xq, int64_t total_rows,
                         const int32_t* bounds, int n_mats, int max_rows, const int32_t* ids, float* Y, int64_t ldy, void* stream,
-                        const int32_t* from = nullptr, const int64_t* at = nullptr);
+                        const int32_t* from = nullptr, const int64_t* at = nullptr, int soa_mode = 0);
 void iq_set_old_kernels(bool old);
 bool iq_old_kernels();
 
