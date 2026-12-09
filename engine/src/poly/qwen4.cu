@@ -166,16 +166,20 @@ q4_gr_norm_kernel(float* r, const float* block_out,
     float ss = 0.0f;
     if (n_embd <= 2048) {
         // Cache each thread's up-to-8 elements in registers (eliminates the second DRAM read of r_row).
+        // Statically unrolled with constant k indexing so ptxas keeps cached[0..7] in registers (STACK == 0).
         float cached[8];
-        int k = 0;
-        for (int i = tid; i < n_embd; i += 256, ++k) {
-            float v = r_row[i];
-            if constexpr (WRITE_PREV) {
-                v = fmaf(bo[i], gw, v);
-                r_row[i] = v;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int i = tid + k * 256;
+            if (i < n_embd) {
+                float v = r_row[i];
+                if constexpr (WRITE_PREV) {
+                    v = fmaf(bo[i], gw, v);
+                    r_row[i] = v;
+                }
+                cached[k] = v;
+                ss = fmaf(v, v, ss);
             }
-            cached[k] = v;
-            ss = fmaf(v, v, ss);
         }
         const float total_ss = block_sum_256(ss, part);
         const float inv = rsqrtf(total_ss / float(n_embd) + eps);
@@ -183,11 +187,14 @@ q4_gr_norm_kernel(float* r, const float* block_out,
         if constexpr (QUANT) {
             q_base = xq + ((size_t) t * hc + c) * (n_embd >> 5);
         }
-        k = 0;
-        for (int i = tid; i < n_embd; i += 256, ++k) {
-            const float xi = cached[k] * inv * __ldg(wn + i);
-            xn_row[i] = xi;
-            if constexpr (QUANT) q8_put(q_base, i, xi);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int i = tid + k * 256;
+            if (i < n_embd) {
+                const float xi = cached[k] * inv * __ldg(wn + i);
+                xn_row[i] = xi;
+                if constexpr (QUANT) q8_put(q_base, i, xi);
+            }
         }
         return;
     }
@@ -2032,14 +2039,14 @@ q4_mul_sigmoid_q8_1_kernel(const float* att, const float* qg, QB* q8, int head_d
 
 // ---- Host Launch Wrappers ----
 
-template<bool WRITE_PREV>
+template<bool WRITE_PREV, bool QUANT = true>
 __global__ void __launch_bounds__(256)
 q4_gr_norm_v4_sm75_kernel(float* r, const float* block_out,
                           const float* prev_inject, const float* __restrict__ w_norm,
                           float* xn, QB* xq,
                           int hc, float eps) {
     // Specialized vectorized float4 path for n_embd == 2048 (256 threads * 2 float4 = 2048 floats).
-    // 8 consecutive lanes form one 32-element Q8_1 block (3-step sub-warp shuffle, 32-bit packed qs store).
+    // When QUANT == true, 8 consecutive lanes form one 32-element Q8_1 block (3-step sub-warp shuffle, 32-bit packed qs store).
     __shared__ float part[8];
     const int b = blockIdx.x;
     const int t = b / hc;
@@ -2073,7 +2080,10 @@ q4_gr_norm_v4_sm75_kernel(float* r, const float* block_out,
                      fmaf(v1.x, v1.x, fmaf(v1.y, v1.y, fmaf(v1.z, v1.z, v1.w * v1.w)))))));
     const float total_ss = block_sum_256(ss, part);
     const float inv = rsqrtf(total_ss * (1.0f / 2048.0f) + eps);
-    QB* q_base = xq + ((size_t) t * hc + c) * 64u;
+    QB* q_base = nullptr;
+    if constexpr (QUANT) {
+        q_base = xq + ((size_t) t * hc + c) * 64u;
+    }
     const int l8 = tid & 7;
 
     auto emit4 = [&](int j4, float4 v) {
@@ -2082,25 +2092,27 @@ q4_gr_norm_v4_sm75_kernel(float* r, const float* block_out,
         o.x = v.x * inv * w.x; o.y = v.y * inv * w.y;
         o.z = v.z * inv * w.z; o.w = v.w * inv * w.w;
         xn4[j4] = o;
-        float amx = fmaxf(fmaxf(fabsf(o.x), fabsf(o.y)), fmaxf(fabsf(o.z), fabsf(o.w)));
+        if constexpr (QUANT) {
+            float amx = fmaxf(fmaxf(fabsf(o.x), fabsf(o.y)), fmaxf(fabsf(o.z), fabsf(o.w)));
 #pragma unroll
-        for (int off = 4; off > 0; off >>= 1) amx = fmaxf(amx, __shfl_xor_sync(0xffffffffu, amx, off, 8));
-        const float d = amx * (1.0f / 127.0f);
-        const float id = amx > 0.0f ? (127.0f / amx) : 0.0f;
-        const int q0 = max(-127, min(127, __float2int_rn(o.x * id)));
-        const int q1 = max(-127, min(127, __float2int_rn(o.y * id)));
-        const int q2 = max(-127, min(127, __float2int_rn(o.z * id)));
-        const int q3 = max(-127, min(127, __float2int_rn(o.w * id)));
-        int s = q0 + q1 + q2 + q3;
+            for (int off = 4; off > 0; off >>= 1) amx = fmaxf(amx, __shfl_xor_sync(0xffffffffu, amx, off, 8));
+            const float d = amx * (1.0f / 127.0f);
+            const float id = amx > 0.0f ? (127.0f / amx) : 0.0f;
+            const int q0 = max(-127, min(127, __float2int_rn(o.x * id)));
+            const int q1 = max(-127, min(127, __float2int_rn(o.y * id)));
+            const int q2 = max(-127, min(127, __float2int_rn(o.z * id)));
+            const int q3 = max(-127, min(127, __float2int_rn(o.w * id)));
+            int s = q0 + q1 + q2 + q3;
 #pragma unroll
-        for (int off = 4; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off, 8);
-        QB& blk = q_base[j4 >> 3];
-        const uint32_t packed = (uint32_t)(uint8_t)(int8_t)q0
-                              | ((uint32_t)(uint8_t)(int8_t)q1 << 8)
-                              | ((uint32_t)(uint8_t)(int8_t)q2 << 16)
-                              | ((uint32_t)(uint8_t)(int8_t)q3 << 24);
-        memcpy(blk.qs + l8 * 4, &packed, 4);
-        if (l8 == 0) blk.ds = __halves2half2(__float2half(d), __float2half(d * (float) s));
+            for (int off = 4; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off, 8);
+            QB& blk = q_base[j4 >> 3];
+            const uint32_t packed = (uint32_t)(uint8_t)(int8_t)q0
+                                  | ((uint32_t)(uint8_t)(int8_t)q1 << 8)
+                                  | ((uint32_t)(uint8_t)(int8_t)q2 << 16)
+                                  | ((uint32_t)(uint8_t)(int8_t)q3 << 24);
+            memcpy(blk.qs + l8 * 4, &packed, 4);
+            if (l8 == 0) blk.ds = __halves2half2(__float2half(d), __float2half(d * (float) s));
+        }
     };
     emit4(tid, v0);
     emit4(tid + 256, v1);
@@ -2126,7 +2138,7 @@ void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
         throw std::invalid_argument("q4_gr_norm_quant: quantized path requires n_embd % 32 == 0");
     if (xq) {
         if (rows >= 2 && n_embd == 2048 && q4_decode_v02_sm75_on()) {
-            q4_gr_norm_v4_sm75_kernel<false><<<dim3(rows * hc), dim3(256), 0, cs(stream)>>>(
+            q4_gr_norm_v4_sm75_kernel<false, true><<<dim3(rows * hc), dim3(256), 0, cs(stream)>>>(
                 const_cast<float*>(r), nullptr, nullptr, w_norm, xn, (QB*) xq, hc, eps);
         } else {
             launch_pdl(q4_gr_norm_kernel<false, true>, dim3(rows * hc), dim3(256), 0, cs(stream),
@@ -2134,9 +2146,14 @@ void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
                        n_embd, hc, eps);
         }
     } else {
-        launch_pdl(q4_gr_norm_kernel<false, false>, dim3(rows * hc), dim3(256), 0, cs(stream),
-                   const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, (QB*) nullptr,
-                   n_embd, hc, eps);
+        if (rows >= 2 && n_embd == 2048 && q4_decode_v02_sm75_on() && fattn_q8_sm75_enabled()) {
+            q4_gr_norm_v4_sm75_kernel<false, false><<<dim3(rows * hc), dim3(256), 0, cs(stream)>>>(
+                const_cast<float*>(r), nullptr, nullptr, w_norm, xn, nullptr, hc, eps);
+        } else {
+            launch_pdl(q4_gr_norm_kernel<false, false>, dim3(rows * hc), dim3(256), 0, cs(stream),
+                       const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, (QB*) nullptr,
+                       n_embd, hc, eps);
+        }
     }
     launched("q4_gr_norm_quant");
 }
@@ -2156,15 +2173,20 @@ void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_
         throw std::invalid_argument("q4_gr_write_norm_quant: quantized path requires n_embd % 32 == 0");
     if (xq) {
         if (rows >= 2 && n_embd == 2048 && q4_decode_v02_sm75_on()) {
-            q4_gr_norm_v4_sm75_kernel<true><<<dim3(rows * hc), dim3(256), 0, cs(stream)>>>(
+            q4_gr_norm_v4_sm75_kernel<true, true><<<dim3(rows * hc), dim3(256), 0, cs(stream)>>>(
                 r, block_out, prev_inject, w_norm, xn, (QB*) xq, hc, eps);
         } else {
             launch_pdl(q4_gr_norm_kernel<true, true>, dim3(rows * hc), dim3(256), 0, cs(stream),
                        r, block_out, prev_inject, w_norm, xn, (QB*) xq, n_embd, hc, eps);
         }
     } else {
-        launch_pdl(q4_gr_norm_kernel<true, false>, dim3(rows * hc), dim3(256), 0, cs(stream),
-                   r, block_out, prev_inject, w_norm, xn, (QB*) nullptr, n_embd, hc, eps);
+        if (rows >= 2 && n_embd == 2048 && q4_decode_v02_sm75_on() && fattn_q8_sm75_enabled()) {
+            q4_gr_norm_v4_sm75_kernel<true, false><<<dim3(rows * hc), dim3(256), 0, cs(stream)>>>(
+                r, block_out, prev_inject, w_norm, xn, nullptr, hc, eps);
+        } else {
+            launch_pdl(q4_gr_norm_kernel<true, false>, dim3(rows * hc), dim3(256), 0, cs(stream),
+                       r, block_out, prev_inject, w_norm, xn, (QB*) nullptr, n_embd, hc, eps);
+        }
     }
     launched("q4_gr_write_norm_quant");
 }

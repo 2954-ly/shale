@@ -1020,6 +1020,8 @@ bool fdec_q8_int8tc_sm75(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
     const int G = n_head / kv_heads;
     if (G != 1 && G != 2 && G != 4 && G != 8) return false;
     if (!at && pos + n <= 0) return false;
+    const int64_t eff_len = at ? (int64_t) room : (pos + n);
+    if (n == 1 && eff_len <= 2048) return false;
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     switch (dim) {
         case 64:  return launch_dense_dim<64> (q, kq8, vq8, pos, n, at, room, out, n_head, kv_heads, G, scale, scratch, scratch_floats, s, whole, ml_out, ring);
@@ -1037,6 +1039,7 @@ bool fdec_qsa_q8_int8tc_sm75(const float* q, Kvq8 kq8, Kvq8 vq8,
     if (!fdec_int8tc_available()) return false;
     if (!q || !kq8.codes || !kq8.scales || !vq8.codes || !vq8.scales || !sel_ids || !sel_count || !out || !scratch) return false;
     if (rows <= 0 || rows > 16 || sel_cap <= 0 || kv_heads <= 0 || n_head <= 0 || (n_head % kv_heads) != 0) return false;
+    if (rows == 1) return false;
     if (kq8.rs != vq8.rs || kq8.ss != vq8.ss) return false;
     const int G = n_head / kv_heads;
     if (G != 1 && G != 2 && G != 4 && G != 8) return false;
