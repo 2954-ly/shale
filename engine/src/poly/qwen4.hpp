@@ -98,7 +98,12 @@ protected:
         (void) n;
         return false;
 #else
-        return whole_rec_ && !bell_ && !rows_of_ && !opt_.dump && n >= 1 && n <= 8;
+        if (!bell_ && !rows_of_ && !opt_.dump && n >= 1 && n <= 8) {
+            if (whole_rec_) return true;
+            return uva_qsa_enabled() && decode_graph_sm75() && all_cached() && all_moe_ids_supported_ &&
+                   n * n_used_ <= card_rows();
+        }
+        return false;
 #endif
     }
     void moe_shared(const Layer& L, int il, int n) override;
@@ -162,13 +167,17 @@ private:
         block_q4_0* k_q4 = nullptr;
         block_q4_0* v_q4 = nullptr;
 
-        // --kv-resident pinned host copies
+        // --kv-resident pinned host copies (+ UVA device pointers for Shale v0.3.1 hybrid hot/cold ring QSA)
         uint16_t*   h_keys = nullptr;
         uint16_t*   h_vals = nullptr;
         int8_t*     h_k_codes = nullptr;
         uint16_t*   h_k_scales = nullptr;
         int8_t*     h_v_codes = nullptr;
         uint16_t*   h_v_scales = nullptr;
+        int8_t*     d_h_k_codes = nullptr;
+        uint16_t*   d_h_k_scales = nullptr;
+        int8_t*     d_h_v_codes = nullptr;
+        uint16_t*   d_h_v_scales = nullptr;
         block_q4_0* h_k_q4 = nullptr;
         block_q4_0* h_v_q4 = nullptr;
         int next_attn = -1;
@@ -226,6 +235,8 @@ private:
                     bool whole, float* out, float* ml_out, bool fd);
     void start_kv_stage_dma(const Block& B, int buf, int64_t row0, int m, bool wait_store = false);
     bool hot_ring_direct(const Block& B, int64_t pos, int n) const;
+    static bool uva_qsa_enabled();
+    bool uva_qsa_direct(const Block& B) const;
     void flush_block_to_host(Block& B, int64_t upto);
     void sync_hot_ring(int64_t pos);
     void turn_of(int64_t row, int32_t* thw) const;

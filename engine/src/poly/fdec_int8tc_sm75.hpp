@@ -31,11 +31,14 @@ bool fdec_q8_int8tc_sm75(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
 /// QSA Sparse Q8_0 Flash-Decode for rows in {1..16}, dim in {64, 128, 256}, gqa_ratio in {1, 2, 4, 8}.
 /// Reads per-token selected cell list `sel_ids[qi * sel_cap + 0..sel_count[qi]-1]` directly on-device
 /// (Whole-Trunk CUDA Graph compatible, zero host sync).
+/// When kq8.h_codes/vq8.h_codes are set with a power-of-2 `ring`, reads hot rows (>= hot_lo) from VRAM ring
+/// and cold rows (< hot_lo) directly via coalesced 128-bit UVA loads from pinned host RAM.
 /// Returns false (without launching any kernel) if geometry/scratch/env does not qualify.
 bool fdec_qsa_q8_int8tc_sm75(const float* q, Kvq8 kq8, Kvq8 vq8,
                              const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                              float* out, float* scratch, size_t scratch_floats,
                              int dim, int n_head, int kv_heads, int rows, float scale,
-                             int ring, void* stream);
+                             int ring, void* stream,
+                             int64_t pos = 0, const long long* at = nullptr, int hot_margin = 16);
 
 }  // namespace strata::poly

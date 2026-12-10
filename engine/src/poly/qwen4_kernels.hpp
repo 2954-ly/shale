@@ -105,11 +105,13 @@ void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel
 /// Sparse GQA attention over sel_ids [rows, sel_cap] (sel_count [rows] valid cells per token).
 /// Supports FP16 caches (keys/vals) or Q8_0 caches (kq8/vq8 with codes != nullptr; also used by Q4_0 via Q8 unpack).
 /// Uses split-K chunked decode + merge when rows <= 16 and part_buf fits, else single-pass batched online softmax.
-/// `ring` > 0 indexes cache rows modulo `ring` (for resident ring caches when all selected cells lie in VRAM).
+/// `ring` > 0 indexes cache rows modulo `ring`; when kq8.h_codes/vq8.h_codes are set with power-of-2 `ring`,
+/// performs hybrid hot-ring (VRAM) + cold-host (UVA) reads using `pos`/`at`/`hot_margin` without host sync.
 void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                    float* out, float* part_buf, size_t part_floats,
-                   int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+                   int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                   int64_t pos = 0, const long long* at = nullptr, int hot_margin = 16);
 /// P3 QSA-PA: q8_0 -> per-kvh contiguous FP16 pool dequant (cells [0,ncells)) and steps scatter.
 void q4_qsa_pa_dequant(const int8_t* codes, const uint16_t* scales, uint16_t* pool, int n_kv, int dim, int ncells, void* stream);
 void q4_qsa_pa_steps(const int32_t* counts, int32_t* steps, int n, void* stream);

@@ -904,15 +904,36 @@ q4_qsa_topk_coal_kernel(const float* __restrict__ score, int score_stride,
     if (tid == 0) sel_count[qi] = top_blocks * idx_block + n_tail;
 }
 
-// Sparse GQA KV loaders (FP16 or Q8_0).
-template <bool IS_Q8>
+// Sparse GQA KV loaders (FP16 or Q8_0, with optional hybrid VRAM-ring + UVA-host selection).
+template <bool IS_Q8, bool HYBRID_UVA = false>
 __device__ __forceinline__ void load_k8(const uint16_t* keys, Kvq8 kq8, size_t row, int kvh, int n_kv,
-                                        int dim, int d0, float* out8) {
+                                        int dim, int d0, float* out8, int hot_lo = 0, int ring_mask = 0) {
     if constexpr (IS_Q8) {
-        const size_t cs = kq8.rs ? kq8.rs : (size_t) n_kv * dim;
-        const size_t ss = cs >> 5;
-        const int8_t* cp = kq8.codes + row * cs + (size_t) kvh * dim + d0;
-        const float sc = __half2float(__ushort_as_half(kq8.scales[row * ss + (size_t) kvh * (dim >> 5) + (d0 >> 5)]));
+        size_t eff_row = row;
+        size_t cs, ss;
+        const int8_t* codes;
+        const uint16_t* scales;
+        if constexpr (HYBRID_UVA) {
+            if ((int) row >= hot_lo) {
+                eff_row = (size_t) ((int) row & ring_mask);
+                cs = kq8.rs ? kq8.rs : (size_t) n_kv * dim;
+                ss = kq8.ss ? kq8.ss : (cs >> 5);
+                codes = kq8.codes;
+                scales = kq8.scales;
+            } else {
+                cs = kq8.h_rs ? kq8.h_rs : (size_t) n_kv * dim;
+                ss = kq8.h_ss ? kq8.h_ss : (cs >> 5);
+                codes = kq8.h_codes;
+                scales = kq8.h_scales;
+            }
+        } else {
+            cs = kq8.rs ? kq8.rs : (size_t) n_kv * dim;
+            ss = kq8.ss ? kq8.ss : (cs >> 5);
+            codes = kq8.codes;
+            scales = kq8.scales;
+        }
+        const int8_t* cp = codes + eff_row * cs + (size_t) kvh * dim + d0;
+        const float sc = __half2float(__ushort_as_half(scales[eff_row * ss + (size_t) kvh * (dim >> 5) + (d0 >> 5)]));
         const uint2 raw = *reinterpret_cast<const uint2*>(cp);
         const int8_t* b = reinterpret_cast<const int8_t*>(&raw);
 #pragma unroll
@@ -930,14 +951,35 @@ __device__ __forceinline__ void load_k8(const uint16_t* keys, Kvq8 kq8, size_t r
     }
 }
 
-template <bool IS_Q8>
+template <bool IS_Q8, bool HYBRID_UVA = false>
 __device__ __forceinline__ float load_v1(const uint16_t* vals, Kvq8 vq8, size_t row, int kvh, int n_kv,
-                                         int dim, int d) {
+                                         int dim, int d, int hot_lo = 0, int ring_mask = 0) {
     if constexpr (IS_Q8) {
-        const size_t cs = vq8.rs ? vq8.rs : (size_t) n_kv * dim;
-        const size_t ss = cs >> 5;
-        const int8_t code = vq8.codes[row * cs + (size_t) kvh * dim + d];
-        const float sc = __half2float(__ushort_as_half(vq8.scales[row * ss + (size_t) kvh * (dim >> 5) + (d >> 5)]));
+        size_t eff_row = row;
+        size_t cs, ss;
+        const int8_t* codes;
+        const uint16_t* scales;
+        if constexpr (HYBRID_UVA) {
+            if ((int) row >= hot_lo) {
+                eff_row = (size_t) ((int) row & ring_mask);
+                cs = vq8.rs ? vq8.rs : (size_t) n_kv * dim;
+                ss = vq8.ss ? vq8.ss : (cs >> 5);
+                codes = vq8.codes;
+                scales = vq8.scales;
+            } else {
+                cs = vq8.h_rs ? vq8.h_rs : (size_t) n_kv * dim;
+                ss = vq8.h_ss ? vq8.h_ss : (cs >> 5);
+                codes = vq8.h_codes;
+                scales = vq8.h_scales;
+            }
+        } else {
+            cs = vq8.rs ? vq8.rs : (size_t) n_kv * dim;
+            ss = vq8.ss ? vq8.ss : (cs >> 5);
+            codes = vq8.codes;
+            scales = vq8.scales;
+        }
+        const int8_t code = codes[eff_row * cs + (size_t) kvh * dim + d];
+        const float sc = __half2float(__ushort_as_half(scales[eff_row * ss + (size_t) kvh * (dim >> 5) + (d >> 5)]));
         return float(code) * sc;
     } else {
         return __half2float(__ushort_as_half(vals[row * (size_t) (n_kv * dim) + (size_t) kvh * dim + d]));
@@ -945,13 +987,14 @@ __device__ __forceinline__ float load_v1(const uint16_t* vals, Kvq8 vq8, size_t 
 }
 
 // Split-K chunked sparse GQA decode kernel: grid = (n_chunks, n_kv, rows), block = 256.
-template <bool IS_Q8, int G_MAX>
+template <bool IS_Q8, int G_MAX, bool HYBRID_UVA = false>
 __global__ void __launch_bounds__(256)
 q4_qsa_attend_split_kernel(const float* __restrict__ q, const uint16_t* __restrict__ keys,
                            const uint16_t* __restrict__ vals, Kvq8 kq8, Kvq8 vq8,
                            const int32_t* __restrict__ sel_ids, int sel_cap, const int32_t* __restrict__ sel_count,
                            float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l,
-                           int n_chunks, int dim, int n_head, int n_kv, float scale, int ring) {
+                           int n_chunks, int dim, int n_head, int n_kv, float scale, int ring,
+                           long long pos = 0, const long long* __restrict__ at = nullptr, int hot_margin = 16) {
     __shared__ __align__(16) float sq[G_MAX][256];
     __shared__ float sp[G_MAX][kQsaChunk];
     __shared__ __align__(16) float spt[kQsaChunk][G_MAX];
@@ -977,13 +1020,23 @@ q4_qsa_attend_split_kernel(const float* __restrict__ q, const uint16_t* __restri
         return;
     }
 
+    int hot_lo = 0;
+    const int ring_mask = ring > 0 ? (ring - 1) : 0;
+    if constexpr (HYBRID_UVA) {
+        const long long cur_pos = at ? *at : pos;
+        const long long lo = cur_pos + (long long) hot_margin - (long long) ring;
+        hot_lo = (lo > 0) ? (int) lo : 0;
+    }
+
     const float* q_base = q + ((size_t) qi * n_head + (size_t) kvh * G) * dim;
     for (int i = tid; i < G * dim; i += 256) {
         sq[i / dim][i % dim] = q_base[i];
     }
     if (tid < kQsaChunk) {
         int cell = (tid < n_here) ? sel_ids[(size_t) qi * sel_cap + c0 + tid] : -1;
-        if (cell >= 0 && ring > 0) cell %= ring;
+        if constexpr (!HYBRID_UVA) {
+            if (cell >= 0 && ring > 0) cell %= ring;
+        }
         scell[tid] = cell;
     }
     __syncthreads();
@@ -996,17 +1049,23 @@ q4_qsa_attend_split_kernel(const float* __restrict__ q, const uint16_t* __restri
         for (int h = 0; h < G_MAX; ++h) dot[h] = 0.0f;
         for (int d0 = lane * 8; d0 < dim; d0 += 256) {
             float k8[8];
-            load_k8<IS_Q8>(keys, kq8, row, kvh, n_kv, dim, d0, k8);
-            for (int h = 0; h < G; ++h) {
-                const float4 qa = *reinterpret_cast<const float4*>(&sq[h][d0]);
-                const float4 qb = *reinterpret_cast<const float4*>(&sq[h][d0 + 4]);
-                dot[h] += k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
-                          k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
+            load_k8<IS_Q8, HYBRID_UVA>(keys, kq8, row, kvh, n_kv, dim, d0, k8, hot_lo, ring_mask);
+#pragma unroll
+            for (int h = 0; h < G_MAX; ++h) {
+                if (h < G) {
+                    const float4 qa = *reinterpret_cast<const float4*>(&sq[h][d0]);
+                    const float4 qb = *reinterpret_cast<const float4*>(&sq[h][d0 + 4]);
+                    dot[h] += k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
+                              k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
+                }
             }
         }
-        for (int h = 0; h < G; ++h) {
-            const float s = warp_sum(dot[h]);
-            if (lane == 0) sp[h][c] = s * scale;
+#pragma unroll
+        for (int h = 0; h < G_MAX; ++h) {
+            if (h < G) {
+                const float s = warp_sum(dot[h]);
+                if (lane == 0) sp[h][c] = s * scale;
+            }
         }
     }
     __syncthreads();
@@ -1034,7 +1093,7 @@ q4_qsa_attend_split_kernel(const float* __restrict__ q, const uint16_t* __restri
 #pragma unroll
         for (int h = 0; h < G_MAX; ++h) acc[h] = 0.0f;
         for (int c = 0; c < n_here; ++c) {
-            const float v = load_v1<IS_Q8>(vals, vq8, (size_t) scell[c], kvh, n_kv, dim, tid);
+            const float v = load_v1<IS_Q8, HYBRID_UVA>(vals, vq8, (size_t) scell[c], kvh, n_kv, dim, tid, hot_lo, ring_mask);
             if ((G & 3) == 0) {
                 const float4* p4 = reinterpret_cast<const float4*>(&spt[c][0]);
 #pragma unroll
@@ -1048,12 +1107,16 @@ q4_qsa_attend_split_kernel(const float* __restrict__ q, const uint16_t* __restri
                     }
                 }
             } else {
-                for (int h = 0; h < G; ++h) acc[h] = fmaf(spt[c][h], v, acc[h]);
+#pragma unroll
+                for (int h = 0; h < G_MAX; ++h) if (h < G) acc[h] = fmaf(spt[c][h], v, acc[h]);
             }
         }
-        for (int h = 0; h < G; ++h) {
-            const size_t slot = ((size_t) qi * n_head + (size_t) kvh * G + h) * n_chunks + chunk;
-            part_acc[slot * dim + tid] = acc[h];
+#pragma unroll
+        for (int h = 0; h < G_MAX; ++h) {
+            if (h < G) {
+                const size_t slot = ((size_t) qi * n_head + (size_t) kvh * G + h) * n_chunks + chunk;
+                part_acc[slot * dim + tid] = acc[h];
+            }
         }
     }
 }
@@ -1089,12 +1152,13 @@ q4_qsa_merge_kernel(const float* __restrict__ part_acc, const float* __restrict_
 
 // Single-pass batched sparse GQA kernel for prefill (rows > 16): grid = (n_kv, rows), block = 256.
 // G8: exactly eight query heads a KV head (Qwen4), the instance with the register path below.
-template <bool IS_Q8, int G_MAX, bool G8 = false>
+template <bool IS_Q8, int G_MAX, bool G8 = false, bool HYBRID_UVA = false>
 __global__ void __launch_bounds__(256)
 q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restrict__ keys,
                            const uint16_t* __restrict__ vals, Kvq8 kq8, Kvq8 vq8,
                            const int32_t* __restrict__ sel_ids, int sel_cap, const int32_t* __restrict__ sel_count,
-                           float* __restrict__ out, int dim, int n_head, int n_kv, float scale, int ring) {
+                           float* __restrict__ out, int dim, int n_head, int n_kv, float scale, int ring,
+                           long long pos = 0, const long long* __restrict__ at = nullptr, int hot_margin = 16) {
     __shared__ __align__(16) float sq[G_MAX][256];
     __shared__ float sp[G_MAX][kQsaChunk];
     __shared__ __align__(16) float spt[kQsaChunk][G_MAX];  // the chunk's weights by key, for float4 reads in the V sum
@@ -1110,6 +1174,13 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int n_ids = sel_count[qi];
+    int hot_lo = 0;
+    const int ring_mask = ring > 0 ? (ring - 1) : 0;
+    if constexpr (HYBRID_UVA) {
+        const long long cur_pos = at ? *at : pos;
+        const long long lo = cur_pos + (long long) hot_margin - (long long) ring;
+        hot_lo = (lo > 0) ? (int) lo : 0;
+    }
 
     const float* q_base = q + ((size_t) qi * n_head + (size_t) kvh * G) * dim;
     for (int i = tid; i < G * dim; i += 256) {
@@ -1145,7 +1216,9 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
         const int n_here = min(kQsaChunk, n_ids - c0);
         if (tid < kQsaChunk) {
             int cell = (tid < n_here) ? sel_ids[(size_t) qi * sel_cap + c0 + tid] : -1;
-            if (cell >= 0 && ring > 0) cell %= ring;
+            if constexpr (!HYBRID_UVA) {
+                if (cell >= 0 && ring > 0) cell %= ring;
+            }
             scell[tid] = cell;
         }
         __syncthreads();
@@ -1159,7 +1232,7 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
                 const int d0 = lane * 8;
                 if (d0 < dim) {
                     float k8[8];
-                    load_k8<IS_Q8>(keys, kq8, row, kvh, n_kv, dim, d0, k8);
+                    load_k8<IS_Q8, HYBRID_UVA>(keys, kq8, row, kvh, n_kv, dim, d0, k8, hot_lo, ring_mask);
 #pragma unroll
                     for (int h = 0; h < 8; ++h) {
                         dot[h] += k8[0] * qr[h][0] + k8[1] * qr[h][1] + k8[2] * qr[h][2] + k8[3] * qr[h][3] +
@@ -1196,7 +1269,7 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
             for (int h = 0; h < G_MAX; ++h) dot[h] = 0.0f;
             for (int d0 = lane * 8; d0 < dim; d0 += 256) {
                 float k8[8];
-                load_k8<IS_Q8>(keys, kq8, row, kvh, n_kv, dim, d0, k8);
+                load_k8<IS_Q8, HYBRID_UVA>(keys, kq8, row, kvh, n_kv, dim, d0, k8, hot_lo, ring_mask);
                 for (int h = 0; h < G; ++h) {
                     const float4 qa = *reinterpret_cast<const float4*>(&sq[h][d0]);
                     const float4 qb = *reinterpret_cast<const float4*>(&sq[h][d0 + 4]);
@@ -1232,10 +1305,11 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
         __syncthreads();
 
         if (tid < dim) {
-            for (int h = 0; h < G; ++h) acc[h] *= s_alpha[h];
+#pragma unroll
+            for (int h = 0; h < G_MAX; ++h) if (h < G) acc[h] *= s_alpha[h];
             if constexpr (g8) {
                 for (int c = 0; c < n_here; ++c) {
-                    const float v = load_v1<IS_Q8>(vals, vq8, (size_t) scell[c], kvh, n_kv, dim, tid);
+                    const float v = load_v1<IS_Q8, HYBRID_UVA>(vals, vq8, (size_t) scell[c], kvh, n_kv, dim, tid, hot_lo, ring_mask);
                     const float4 wa = *reinterpret_cast<const float4*>(&spt[c][0]);
                     const float4 wb = *reinterpret_cast<const float4*>(&spt[c][4]);
                     acc[0] = fmaf(wa.x, v, acc[0]);
@@ -1249,8 +1323,9 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
                 }
             } else {
                 for (int c = 0; c < n_here; ++c) {
-                    const float v = load_v1<IS_Q8>(vals, vq8, (size_t) scell[c], kvh, n_kv, dim, tid);
-                    for (int h = 0; h < G; ++h) acc[h] = fmaf(sp[h][c], v, acc[h]);
+                    const float v = load_v1<IS_Q8, HYBRID_UVA>(vals, vq8, (size_t) scell[c], kvh, n_kv, dim, tid, hot_lo, ring_mask);
+#pragma unroll
+                    for (int h = 0; h < G_MAX; ++h) if (h < G) acc[h] = fmaf(sp[h][c], v, acc[h]);
                 }
             }
         }
@@ -1259,9 +1334,12 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
 
     if (tid < dim) {
         float* o_base = out + ((size_t) qi * n_head + (size_t) kvh * G) * dim;
-        for (int h = 0; h < G; ++h) {
-            const float l = s_l[h];
-            o_base[(size_t) h * dim + tid] = (l > 0.0f) ? (acc[h] / l) : 0.0f;
+#pragma unroll
+        for (int h = 0; h < G_MAX; ++h) {
+            if (h < G) {
+                const float l = s_l[h];
+                o_base[(size_t) h * dim + tid] = (l > 0.0f) ? (acc[h] / l) : 0.0f;
+            }
         }
     }
 }
@@ -2352,21 +2430,24 @@ void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel
 void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                    float* out, float* part_buf, size_t part_floats,
-                   int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream) {
+                   int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                   int64_t pos, const long long* at, int hot_margin) {
     if (rows <= 0) return;
     const int G = n_head / n_kv;
     if (dim <= 0 || dim > 256 || (dim % 32) != 0 || G < 1 || G > 16 || n_head % n_kv != 0)
         throw std::invalid_argument("q4_qsa_attend: unsupported head geometry");
     const bool is_q8 = (kq8.codes != nullptr && vq8.codes != nullptr);
+    const bool hybrid_uva = is_q8 && kq8.h_codes && kq8.h_scales && vq8.h_codes && vq8.h_scales &&
+                            ring > 0 && (ring & (ring - 1)) == 0;
     if (is_q8 && rows <= 16 && part_buf != nullptr &&
         fdec_qsa_q8_int8tc_sm75(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, part_buf, part_floats,
-                                dim, n_head, n_kv, rows, scale, ring, stream)) {
+                                dim, n_head, n_kv, rows, scale, ring, stream, pos, at, hot_margin)) {
         launched("q4_qsa_attend_int8tc");
         return;
     }
     if (is_q8 && rows > 16 &&
         fattn_q8_qsa_sm75(q, kq8, vq8, sel_ids, sel_cap, sel_count, out,
-                          dim, n_head, n_kv, rows, scale, ring, stream)) {
+                          dim, n_head, n_kv, rows, scale, ring, stream, pos, at, hot_margin)) {
         launched("q4_qsa_attend_fattn_sm75");
         return;
     }
@@ -2380,7 +2461,16 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
         float* part_m = part_buf + acc_floats;
         float* part_l = part_m + ml_floats;
         const dim3 blocks(n_chunks, n_kv, rows);
-        if (is_q8) {
+        if (hybrid_uva) {
+            if (G <= 8)
+                q4_qsa_attend_split_kernel<true, 8, true><<<blocks, 256, 0, cs(stream)>>>(
+                    q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
+                    part_acc, part_m, part_l, n_chunks, dim, n_head, n_kv, scale, ring, (long long) pos, at, hot_margin);
+            else
+                q4_qsa_attend_split_kernel<true, 16, true><<<blocks, 256, 0, cs(stream)>>>(
+                    q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
+                    part_acc, part_m, part_l, n_chunks, dim, n_head, n_kv, scale, ring, (long long) pos, at, hot_margin);
+        } else if (is_q8) {
             if (G <= 8)
                 q4_qsa_attend_split_kernel<true, 8><<<blocks, 256, 0, cs(stream)>>>(
                     q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
@@ -2403,7 +2493,20 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
             part_acc, part_m, part_l, out, n_chunks, dim, n_head);
     } else {
         const dim3 blocks(n_kv, rows);
-        if (G == 8) {
+        if (hybrid_uva) {
+            if (G == 8)
+                q4_qsa_attend_batch_kernel<true, 8, true, true><<<blocks, 256, 0, cs(stream)>>>(
+                    q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
+                    out, dim, n_head, n_kv, scale, ring, (long long) pos, at, hot_margin);
+            else if (G <= 8)
+                q4_qsa_attend_batch_kernel<true, 8, false, true><<<blocks, 256, 0, cs(stream)>>>(
+                    q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
+                    out, dim, n_head, n_kv, scale, ring, (long long) pos, at, hot_margin);
+            else
+                q4_qsa_attend_batch_kernel<true, 16, false, true><<<blocks, 256, 0, cs(stream)>>>(
+                    q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
+                    out, dim, n_head, n_kv, scale, ring, (long long) pos, at, hot_margin);
+        } else if (G == 8) {
             if (is_q8)
                 q4_qsa_attend_batch_kernel<true, 8, true><<<blocks, 256, 0, cs(stream)>>>(
                     q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,

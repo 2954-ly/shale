@@ -956,6 +956,55 @@ __global__ void store_q8_kernel(const float* __restrict__ x, int8_t* __restrict_
     }
 }
 
+// Shale v0.3.1: Quantize once and write-through to BOTH VRAM hot ring (raw_row & ring_mask)
+// and UVA mapped host RAM (raw_row) using coalesced 128-bit stores. 100% CUDA Graph safe.
+__global__ void __launch_bounds__(256)
+store_q8_uva_ring_kernel(const float* __restrict__ x,
+                         int8_t* __restrict__ codes, half* __restrict__ scales,
+                         int8_t* __restrict__ h_codes, half* __restrict__ h_scales,
+                         int n, int rows, int nb, long long pos, const long long* __restrict__ at,
+                         int ring_mask, size_t rs, size_t h_rs) {
+    const int gb = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gb >= nb * rows) return;
+    const int trow = gb / nb, blk = gb % nb;
+    const long long raw_row = (at ? *at : pos) + trow;
+    const long long ring_row = raw_row & (long long) ring_mask;
+    const float* xr = x + (size_t) trow * n + blk * 32;
+    float amax = 0.f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(xr[j]));
+    const float d = amax / 127.0f;
+    const float id = d > 0.f ? 1.0f / d : 0.0f;
+    const half hd = __float2half(d);
+
+    uint32_t w[8];
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        uint32_t p = 0u;
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            float q = rintf(xr[g * 4 + b] * id);
+            q = fminf(fmaxf(q, -127.0f), 127.0f);
+            p |= ((uint32_t) (uint8_t) (int8_t) q) << (b * 8);
+        }
+        w[g] = p;
+    }
+    const uint4 v0 = make_uint4(w[0], w[1], w[2], w[3]);
+    const uint4 v1 = make_uint4(w[4], w[5], w[6], w[7]);
+
+    scales[(size_t) ring_row * (rs >> 5) + blk] = hd;
+    int8_t* cr = codes + (size_t) ring_row * rs + blk * 32;
+    *reinterpret_cast<uint4*>(cr)      = v0;
+    *reinterpret_cast<uint4*>(cr + 16) = v1;
+
+    if (h_codes && h_scales) {
+        h_scales[(size_t) raw_row * (h_rs >> 5) + blk] = hd;
+        int8_t* hcr = h_codes + (size_t) raw_row * h_rs + blk * 32;
+        *reinterpret_cast<uint4*>(hcr)      = v0;
+        *reinterpret_cast<uint4*>(hcr + 16) = v1;
+    }
+}
+
 // Q4_0: d = (max value of |x|) / -8; q = clamp(trunc(x/d + 8.5), 0, 15).
 __global__ void store_q4_kernel(const float* __restrict__ x, block_q4_0* __restrict__ out,
                                 int n, int rows, int nb) {
@@ -3942,6 +3991,21 @@ void store_q8_at(const float* x, int8_t* codes, uint16_t* scales, int n, const l
     if (!all) return;
     store_q8_at_kernel<<<grid(all, 256), 256, 0, cs(stream)>>>(x, codes, (half*) scales, n, rows, nb, at, ring,
                                                                rs ? rs : (size_t) n);
+}
+
+void store_q8_uva_ring(const float* x, int8_t* codes, uint16_t* scales, int8_t* h_codes, uint16_t* h_scales,
+                       int n, int64_t pos, const long long* at, int rows, int ring, void* stream,
+                       size_t rs, size_t h_rs) {
+    if ((n & 31) != 0 || (rs & 31) != 0 || (h_rs & 31) != 0)
+        throw std::invalid_argument("store_q8_uva_ring: n/rs/h_rs must be multiples of 32");
+    if (ring <= 0 || (ring & (ring - 1)) != 0)
+        throw std::invalid_argument("store_q8_uva_ring: ring must be a positive power of 2");
+    const int nb = n >> 5;
+    const size_t all = (size_t) nb * rows;
+    if (!all) return;
+    store_q8_uva_ring_kernel<<<grid(all, 256), 256, 0, cs(stream)>>>(
+        x, codes, (half*) scales, h_codes, (half*) h_scales,
+        n, rows, nb, (long long) pos, at, ring - 1, rs ? rs : (size_t) n, h_rs ? h_rs : (size_t) n);
 }
 
 void store_q4(const float* x, block_q4_0* out, int n, int64_t pos, int rows, void* stream) {

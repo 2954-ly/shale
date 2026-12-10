@@ -148,6 +148,11 @@ void store_q8(const float* x, int8_t* codes, uint16_t* scales, int n, int64_t po
 /// The same from the row the card holds at `at` when the launch runs; with `ring`, a row is its number % ring.
 void store_q8_at(const float* x, int8_t* codes, uint16_t* scales, int n, const long long* at, int rows, int ring,
                  void* stream, size_t rs = 0);
+/// Shale v0.3.1: In-graph Q8_0 write-through into both VRAM hot ring (`raw_row & (ring - 1)`) and UVA mapped host RAM
+/// (`raw_row`), computing quantization once with coalesced uint4 writes. `ring` must be a power of 2.
+void store_q8_uva_ring(const float* x, int8_t* codes, uint16_t* scales, int8_t* h_codes, uint16_t* h_scales,
+                       int n, int64_t pos, const long long* at, int rows, int ring, void* stream,
+                       size_t rs = 0, size_t h_rs = 0);
 /// store_q8_at() for rows of different sequences: row r into codes[r] and scales[r] at the row at[2 * r] (step()'s
 /// pairs of position and turn).  Each row gets the bits a call of its own gives.  CUDA only.
 struct RowCaches {
@@ -462,6 +467,11 @@ struct Kvq8 {
     const uint16_t* scales = nullptr;
     size_t rs = 0;
     size_t ss = 0;
+    // Shale v0.3.1: optional UVA mapped host RAM shadow for hybrid hot-ring + cold-host QSA (0 B extra VRAM)
+    const int8_t* h_codes = nullptr;
+    const uint16_t* h_scales = nullptr;
+    size_t h_rs = 0;
+    size_t h_ss = 0;
 };
 
 /// Causal attention for the tokens from position `pos`: token t attends the rows 0 to pos + t, or with `window`

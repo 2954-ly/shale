@@ -100,13 +100,25 @@ __device__ __forceinline__ float h16_to_f32(uint16_t bits) {
     return __half2float(__ushort_as_half(bits));
 }
 
+struct UvaQsaDecParams {
+    const int8_t* hKc;
+    const uint16_t* hKs;
+    const int8_t* hVc;
+    const uint16_t* hVs;
+    size_t h_kv_stride;
+    size_t h_sc_stride;
+    int ring_mask;
+    int hot_margin;
+};
+
 // Vectorized uint4 (LDG.E.128) cooperative load + 4x4 byte transpose of V into s_KV as [BK/16][DT][8 dims][16 keys]
-template <int D, int BK, int NT, bool SPARSE>
+template <int D, int BK, int NT, bool SPARSE, bool HYBRID_UVA = false>
 __device__ __forceinline__ void load_v_transposed_u4(
     const int8_t* __restrict__ Vc, const uint16_t* __restrict__ Vs,
     size_t kv_stride, size_t sc_stride, int kv_h, int ring,
     const int* __restrict__ s_cell, int k0, int r_end,
-    int8_t* __restrict__ s_KV, float (*s_KVd)[D / 32], int tid) {
+    int8_t* __restrict__ s_KV, float (*s_KVd)[D / 32], int tid,
+    UvaQsaDecParams uva = {}, int hot_lo = 0) {
     constexpr int SB = D / 32;
     constexpr int DT = D / 8;
     constexpr int N_U4 = D / 16;
@@ -127,9 +139,20 @@ __device__ __forceinline__ void load_v_transposed_u4(
                 const int gk = k0 + lk0 + j;
                 row_idx = (gk < r_end) ? (ring > 0 ? (gk % ring) : gk) : -1;
             }
-            v[j] = (row_idx >= 0)
-                ? *reinterpret_cast<const uint4*>(Vc + (size_t) row_idx * kv_stride + (size_t) kv_h * D + d16 * 16)
-                : make_uint4(0, 0, 0, 0);
+            if (row_idx >= 0) {
+                if constexpr (HYBRID_UVA) {
+                    if (row_idx >= hot_lo) {
+                        const int rr = row_idx & uva.ring_mask;
+                        v[j] = *reinterpret_cast<const uint4*>(Vc + (size_t) rr * kv_stride + (size_t) kv_h * D + d16 * 16);
+                    } else {
+                        v[j] = *reinterpret_cast<const uint4*>(uva.hVc + (size_t) row_idx * uva.h_kv_stride + (size_t) kv_h * D + d16 * 16);
+                    }
+                } else {
+                    v[j] = *reinterpret_cast<const uint4*>(Vc + (size_t) row_idx * kv_stride + (size_t) kv_h * D + d16 * 16);
+                }
+            } else {
+                v[j] = make_uint4(0, 0, 0, 0);
+            }
         }
         const int dt0 = d16 * 2;
         int8_t* dst0 = s_KV + ((kg * DT + dt0) * 8) * 16 + k4;
@@ -169,7 +192,20 @@ __device__ __forceinline__ void load_v_transposed_u4(
             const int gk = k0 + kl;
             row_idx = (gk < r_end) ? (ring > 0 ? (gk % ring) : gk) : -1;
         }
-        s_KVd[kl][sb] = (row_idx >= 0) ? h16_to_f32(Vs[(size_t) row_idx * sc_stride + (size_t) kv_h * SB + sb]) : 0.0f;
+        float sc_val = 0.0f;
+        if (row_idx >= 0) {
+            if constexpr (HYBRID_UVA) {
+                if (row_idx >= hot_lo) {
+                    const int rr = row_idx & uva.ring_mask;
+                    sc_val = h16_to_f32(Vs[(size_t) rr * sc_stride + (size_t) kv_h * SB + sb]);
+                } else {
+                    sc_val = h16_to_f32(uva.hVs[(size_t) row_idx * uva.h_sc_stride + (size_t) kv_h * SB + sb]);
+                }
+            } else {
+                sc_val = h16_to_f32(Vs[(size_t) row_idx * sc_stride + (size_t) kv_h * SB + sb]);
+            }
+        }
+        s_KVd[kl][sb] = sc_val;
     }
 }
 
@@ -180,7 +216,7 @@ __device__ __forceinline__ void load_v_transposed_u4(
 //   - Supports D in {64, 128, 256}, any gqa_ratio in {1, 2, 4, 8}, exact per-row causal mask
 //   - Register count: ~90 (D=64) / ~128 (D=128) / ~168 (D=256), 0 B STACK, 0 B LOCAL, 0 LDL, 0 STL!
 // ============================================================================
-template <int D, bool SPARSE>
+template <int D, bool SPARSE, bool HYBRID_UVA = false>
 __global__ void __launch_bounds__(128, (D == 256) ? 3 : 4)
 fdec_int8tc_1tile_kernel(
     const float* __restrict__ Q,
@@ -190,7 +226,8 @@ fdec_int8tc_1tile_kernel(
     long long pos, const long long* __restrict__ at,
     const int32_t* __restrict__ sel_ids, int sel_cap, const int32_t* __restrict__ sel_count,
     float* __restrict__ O_part, float* __restrict__ ML_part,
-    int M, int n_head, int kv_heads, int G, int n_splits, float scale_log2e, bool whole, int ring) {
+    int M, int n_head, int kv_heads, int G, int n_splits, float scale_log2e, bool whole, int ring,
+    UvaQsaDecParams uva = {}) {
     static_assert(D == 64 || D == 128 || D == 256);
     constexpr int SB   = D / 32;
     constexpr int DT   = D / 8;
@@ -287,13 +324,21 @@ fdec_int8tc_1tile_kernel(
     const int q_end  = s_qend[g];
     const int src_lo = (lane & ~3) | ((t & 1) * 2);
     const int src_hi = src_lo + 1;
+    int hot_lo = 0;
+    if constexpr (HYBRID_UVA) {
+        const long long cur_pos = at ? *at : pos;
+        const long long lo = cur_pos + (long long) uva.hot_margin - (long long) (uva.ring_mask + 1);
+        hot_lo = (lo > 0) ? (int) lo : 0;
+    }
 
     for (int k0 = r_begin; k0 < r_end; k0 += BK) {
         if constexpr (SPARSE) {
             if (tid < BK) {
                 const int c = k0 + tid;
                 int cell = (c < r_end) ? sel_ids[(size_t) qi_sp * sel_cap + c] : -1;
-                if (cell >= 0 && ring > 0) cell %= ring;
+                if constexpr (!HYBRID_UVA) {
+                    if (cell >= 0 && ring > 0) cell %= ring;
+                }
                 s_cell[tid] = cell;
             }
             __syncthreads();
@@ -311,9 +356,21 @@ fdec_int8tc_1tile_kernel(
                 const int gk = k0 + kl;
                 row_idx = (gk < r_end) ? (ring > 0 ? (gk % ring) : gk) : -1;
             }
-            const uint4 v = (row_idx >= 0)
-                ? *reinterpret_cast<const uint4*>(Kc + (size_t) row_idx * kv_stride + (size_t) kv_h * D + d0)
-                : make_uint4(0, 0, 0, 0);
+            uint4 v;
+            if (row_idx >= 0) {
+                if constexpr (HYBRID_UVA) {
+                    if (row_idx >= hot_lo) {
+                        const int rr = row_idx & uva.ring_mask;
+                        v = *reinterpret_cast<const uint4*>(Kc + (size_t) rr * kv_stride + (size_t) kv_h * D + d0);
+                    } else {
+                        v = *reinterpret_cast<const uint4*>(uva.hKc + (size_t) row_idx * uva.h_kv_stride + (size_t) kv_h * D + d0);
+                    }
+                } else {
+                    v = *reinterpret_cast<const uint4*>(Kc + (size_t) row_idx * kv_stride + (size_t) kv_h * D + d0);
+                }
+            } else {
+                v = make_uint4(0, 0, 0, 0);
+            }
             reinterpret_cast<uint4*>(s_KV)[i] = v;
         }
         for (int i = tid; i < BK * SB; i += 128) {
@@ -326,7 +383,20 @@ fdec_int8tc_1tile_kernel(
                 const int gk = k0 + kl;
                 row_idx = (gk < r_end) ? (ring > 0 ? (gk % ring) : gk) : -1;
             }
-            s_KVd[kl][sb] = (row_idx >= 0) ? h16_to_f32(Ks[(size_t) row_idx * sc_stride + (size_t) kv_h * SB + sb]) : 0.0f;
+            float sc_val = 0.0f;
+            if (row_idx >= 0) {
+                if constexpr (HYBRID_UVA) {
+                    if (row_idx >= hot_lo) {
+                        const int rr = row_idx & uva.ring_mask;
+                        sc_val = h16_to_f32(Ks[(size_t) rr * sc_stride + (size_t) kv_h * SB + sb]);
+                    } else {
+                        sc_val = h16_to_f32(uva.hKs[(size_t) row_idx * uva.h_sc_stride + (size_t) kv_h * SB + sb]);
+                    }
+                } else {
+                    sc_val = h16_to_f32(Ks[(size_t) row_idx * sc_stride + (size_t) kv_h * SB + sb]);
+                }
+            }
+            s_KVd[kl][sb] = sc_val;
         }
         __syncthreads();
 
@@ -396,7 +466,7 @@ fdec_int8tc_1tile_kernel(
 
         // ---- Phase 4: Vectorized uint4 (LDG.E.128) Load & Transpose V ----
         __syncthreads();
-        load_v_transposed_u4<D, BK, 128, SPARSE>(Vc, Vs, kv_stride, sc_stride, kv_h, ring, s_cell, k0, r_end, s_KV, s_KVd, tid);
+        load_v_transposed_u4<D, BK, 128, SPARSE, HYBRID_UVA>(Vc, Vs, kv_stride, sc_stride, kv_h, ring, s_cell, k0, r_end, s_KV, s_KVd, tid, uva, hot_lo);
         __syncthreads();
 
         // ---- Phase 5: PV via ldmatrix.x4 + native u8*s8 mma.m8n8k16 ----
@@ -882,9 +952,10 @@ void configure_carveout_if_not_capturing(cudaStream_t s) {
     if (cudaStreamIsCapturing(s, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone) return;
     static std::once_flag flag;
     std::call_once(flag, []() {
-        cudaFuncSetAttribute(fdec_int8tc_1tile_kernel<D, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(fdec_int8tc_1tile_kernel<D, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(fdec_int8tc_multi_dense_kernel<D>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(fdec_int8tc_1tile_kernel<D, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(fdec_int8tc_1tile_kernel<D, true, false>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(fdec_int8tc_1tile_kernel<D, true, true>,   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(fdec_int8tc_multi_dense_kernel<D>,         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaGetLastError();
         configured = true;
     });
@@ -959,7 +1030,8 @@ bool launch_sparse_dim(const float* q, Kvq8 kq8, Kvq8 vq8,
                        const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                        float* out, float* scratch, size_t scratch_floats,
                        int n_head, int kv_heads, int G, int rows, float scale,
-                       int ring, cudaStream_t s) {
+                       int ring, cudaStream_t s,
+                       int64_t pos, const long long* at, int hot_margin) {
     configure_carveout_if_not_capturing<D>(s);
     const size_t kv_stride = kq8.rs ? kq8.rs : (size_t) kv_heads * D;
     const size_t sc_stride = kq8.ss ? kq8.ss : (kv_stride >> 5);
@@ -974,12 +1046,27 @@ bool launch_sparse_dim(const float* q, Kvq8 kq8, Kvq8 vq8,
     const int n_splits = std::max(1, std::min({max_splits_mem, std::max(4, target_ctas / denom), max_by_cap, 16}));
     const float scale_log2e = scale * kLog2E;
 
+    const bool hybrid_uva = (kq8.h_codes && kq8.h_scales && vq8.h_codes && vq8.h_scales &&
+                             ring > 0 && (ring & (ring - 1)) == 0);
     float* O_part  = scratch;
     float* ML_part = scratch + (size_t) n_splits * rows * n_head * D;
-    fdec_int8tc_1tile_kernel<D, true><<<dim3(n_splits, kv_heads, rows), 128, 0, s>>>(
-        q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, kv_stride, sc_stride,
-        0, nullptr, sel_ids, sel_cap, sel_count,
-        O_part, ML_part, rows, n_head, kv_heads, G, n_splits, scale_log2e, true, ring);
+    if (hybrid_uva) {
+        const size_t h_kv_stride = kq8.h_rs ? kq8.h_rs : (size_t) kv_heads * D;
+        const size_t h_sc_stride = kq8.h_ss ? kq8.h_ss : (h_kv_stride >> 5);
+        const UvaQsaDecParams uva{
+            kq8.h_codes, kq8.h_scales, vq8.h_codes, vq8.h_scales,
+            h_kv_stride, h_sc_stride, ring - 1, std::max(16, hot_margin)
+        };
+        fdec_int8tc_1tile_kernel<D, true, true><<<dim3(n_splits, kv_heads, rows), 128, 0, s>>>(
+            q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, kv_stride, sc_stride,
+            (long long) pos, at, sel_ids, sel_cap, sel_count,
+            O_part, ML_part, rows, n_head, kv_heads, G, n_splits, scale_log2e, true, ring, uva);
+    } else {
+        fdec_int8tc_1tile_kernel<D, true, false><<<dim3(n_splits, kv_heads, rows), 128, 0, s>>>(
+            q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, kv_stride, sc_stride,
+            0, nullptr, sel_ids, sel_cap, sel_count,
+            O_part, ML_part, rows, n_head, kv_heads, G, n_splits, scale_log2e, true, ring);
+    }
     fdec_int8tc_reduce_kernel<D><<<dim3(n_head, rows), D, 0, s>>>(O_part, ML_part, out, nullptr, rows, n_head, n_splits);
     ck_launch("sparse_qsa");
     return true;
@@ -1035,7 +1122,8 @@ bool fdec_qsa_q8_int8tc_sm75(const float* q, Kvq8 kq8, Kvq8 vq8,
                              const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                              float* out, float* scratch, size_t scratch_floats,
                              int dim, int n_head, int kv_heads, int rows, float scale,
-                             int ring, void* stream) {
+                             int ring, void* stream,
+                             int64_t pos, const long long* at, int hot_margin) {
     if (!fdec_int8tc_available()) return false;
     if (!q || !kq8.codes || !kq8.scales || !vq8.codes || !vq8.scales || !sel_ids || !sel_count || !out || !scratch) return false;
     if (rows <= 0 || rows > 16 || sel_cap <= 0 || kv_heads <= 0 || n_head <= 0 || (n_head % kv_heads) != 0) return false;
@@ -1045,9 +1133,9 @@ bool fdec_qsa_q8_int8tc_sm75(const float* q, Kvq8 kq8, Kvq8 vq8,
     if (G != 1 && G != 2 && G != 4 && G != 8) return false;
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     switch (dim) {
-        case 64:  return launch_sparse_dim<64> (q, kq8, vq8, sel_ids, sel_cap, sel_count, out, scratch, scratch_floats, n_head, kv_heads, G, rows, scale, ring, s);
-        case 128: return launch_sparse_dim<128>(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, scratch, scratch_floats, n_head, kv_heads, G, rows, scale, ring, s);
-        case 256: return launch_sparse_dim<256>(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, scratch, scratch_floats, n_head, kv_heads, G, rows, scale, ring, s);
+        case 64:  return launch_sparse_dim<64> (q, kq8, vq8, sel_ids, sel_cap, sel_count, out, scratch, scratch_floats, n_head, kv_heads, G, rows, scale, ring, s, pos, at, hot_margin);
+        case 128: return launch_sparse_dim<128>(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, scratch, scratch_floats, n_head, kv_heads, G, rows, scale, ring, s, pos, at, hot_margin);
+        case 256: return launch_sparse_dim<256>(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, scratch, scratch_floats, n_head, kv_heads, G, rows, scale, ring, s, pos, at, hot_margin);
         default:  return false;
     }
 }
@@ -1062,7 +1150,8 @@ bool fdec_int8tc_available() { return false; }
 bool fdec_q8_int8tc_sm75(const float*, Kvq8, Kvq8, int64_t, int, const long long*, int, float*,
                          int, int, int, float, float*, size_t, void*, bool, float*, int) { return false; }
 bool fdec_qsa_q8_int8tc_sm75(const float*, Kvq8, Kvq8, const int32_t*, int, const int32_t*,
-                             float*, float*, size_t, int, int, int, int, float, int, void*) { return false; }
+                             float*, float*, size_t, int, int, int, int, float, int, void*,
+                             int64_t, const long long*, int) { return false; }
 }  // namespace strata::poly
 
 #endif
