@@ -18,6 +18,7 @@ struct LmHeadPruneSm75GraphEntry {
 
 struct LmHeadPruneSm75State {
     bool ready = false;
+    bool is_soa = false;             // true when q6k_orig was repacked in-place to Q6KSoATile32 (Arch 5A)
     int n_out = 0;
     int n_in = 0;
     int n_sb = 0;
@@ -39,6 +40,7 @@ bool lmhead_prune_sm75_enabled();
 // Builds read-only PlaneA coarse index from untouched Q6_K output.weight and allocates ~5.85 MiB workspace.
 // Original output_.p is NEVER modified so temperature > 0 unconditionally falls back to standard lin(output_, ...).
 bool lmhead_prune_sm75_init(LmHeadPruneSm75State* st, const void* output_q6k, int n_out, int n_in, void* stream);
+void lmhead_prune_sm75_set_soa(LmHeadPruneSm75State* st, bool on);
 
 void lmhead_prune_sm75_destroy(LmHeadPruneSm75State* st);
 

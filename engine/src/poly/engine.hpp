@@ -184,6 +184,7 @@ struct Dev {
     uint32_t type = 0;
     int n_in = 0, n_out = 0;
     float scale = 1.0f;   ///< on the product: an NVFP4 matrix's global scale (Engine::global_scale())
+    uint8_t soa = 0;      ///< Shale v0.3 Arch 5: 0=AoS, 1=R_TILE=32 Dense SoA, 2=Q8_0 R_TILE=4 SoA
 };
 
 /// What a layer has in every architecture.  Its attention's weights, and a dense FFN's, are the architecture's.
@@ -1250,6 +1251,9 @@ protected:
     std::vector<Layer> layers_;   ///< the model's, and after them the draft block
     Dev out_norm_, output_;
     kernels::LmHeadPruneSm75State lmhead_prune_;   ///< opt-in sm_75 exact Split-3/3 pruned LM Head (STRATA_LMHEAD_PRUNE_SM75)
+    void* dense_soa_scratch_ = nullptr;            ///< transient <= 24 MiB GPU scratch for load-time in-place SoA repack
+    size_t dense_soa_scratch_bytes_ = 0;
+    int dense_soa_repacked_ = 0;
     Dev draft_head_;                 ///< --draft-vocab-file: output_'s selected rows, gathered once (empty: use output_)
     std::vector<int32_t> draft_ids_;  ///< compact draft-head row -> real token id
     int32_t* draft_ids_dev_ = nullptr;///< the same ids on the card, only for gather_rows() at load

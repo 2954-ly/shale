@@ -7,6 +7,7 @@
 #if !defined(STRATA_HIP_GFX906)
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/iq3_soa_moe.hpp"
+#include "strata/kernels/dense_soa_sm75.hpp"
 #include "strata/kernels/dp4a.hpp"
 #if defined(__HIPCC__)
 #include "strata/kernels/gfx_arch.hpp"
@@ -102,6 +103,13 @@ bool gemm_iq_i8_grouped(int ty, const void* W, size_t mat_bytes, int n_out, int 
         if (ty == 16) return i8m_launch_type<16, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy);
         if (ty == 17) return i8m_launch_type<17, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy);
         if (ty == 22) return i8m_launch_type<22, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy);
+        return false;
+    }
+    if (soa_mode == 3) {
+        if (ty == 14) return i8m_launch_type<14, 3>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy);
+        if (ty == 13) return i8m_launch_type<13, 3>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy);
+        if (ty == 12) return i8m_launch_type<12, 3>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy);
+        if (ty == 23) return i8m_launch_type<23, 3>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy);
         return false;
     }
     switch (ty) {

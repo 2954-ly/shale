@@ -630,6 +630,97 @@ __device__ __forceinline__ void i8_load_soa(const uint8_t* mat, int row, int S_,
     }
 }
 
+// Tile-Local R_TILE=32 True SoA loader & converter for Prefill int8 TC path (Arch 5A: T in {12, 13, 14, 23}, SOA_MODE=3).
+template <int T>
+__device__ __forceinline__ void i8_load_dense_soa32(const uint8_t* mat, int row, int S_, int ib, int K, uint32_t (&r)[I8NR<T>]) {
+    static_assert(strata::kernels::dense_soa32_kquant_type(T));
+    const int n_sb = K >> 8;
+    const int rt   = row >> 5;
+    const int lr   = row & 31;
+    if constexpr (T == 14) {
+        const auto& tile = reinterpret_cast<const strata::kernels::Q6KSoATile32*>(mat)[(size_t) rt * (size_t) n_sb + (size_t) S_];
+        const uint4 ql = tile.ql[ib][lr];
+        const uint2 qh = tile.qh[ib][lr];
+        const uint4 sc = tile.sc[lr];
+        const uint32_t scw = (ib < 2) ? sc.x : ((ib < 4) ? sc.y : ((ib < 6) ? sc.z : sc.w));
+        r[0] = ql.x; r[1] = ql.y; r[2] = ql.z; r[3] = ql.w;
+        r[4] = qh.x; r[5] = qh.y;
+        r[6] = (ib & 1) ? (scw >> 16) : (scw & 0xFFFFu);
+        r[7] = tile.d[lr];
+    } else if constexpr (T == 13 || T == 12) {
+        using TileT = typename std::conditional<T == 13, strata::kernels::Q5KSoATile32, strata::kernels::Q4KSoATile32>::type;
+        const auto& tile = reinterpret_cast<const TileT*>(mat)[(size_t) rt * (size_t) n_sb + (size_t) S_];
+        const uint4 qs = tile.qs[ib][lr];
+        const uint4 dm_sc = tile.dm_sc[lr];
+        auto sb = [&](int j) -> uint32_t {
+            const int jw = j >> 2;
+            return ((jw == 0 ? dm_sc.y : jw == 1 ? dm_sc.z : dm_sc.w) >> (8 * (j & 3))) & 255u;
+        };
+        uint32_t sc, m;
+        if (ib < 4) { sc = sb(ib) & 63u; m = sb(ib + 4) & 63u; }
+        else { sc = (sb(ib + 4) & 15u) | ((sb(ib - 4) >> 6) << 4); m = (sb(ib + 4) >> 4) | ((sb(ib) >> 6) << 4); }
+        r[0] = qs.x; r[1] = qs.y; r[2] = qs.z; r[3] = qs.w;
+        r[4] = dm_sc.x;
+        r[5] = sc | (m << 8);
+        if constexpr (T == 13) r[6] = tile.qh[ib][lr];
+    } else {
+        const auto& tile = reinterpret_cast<const strata::kernels::IQ4XSSoATile32*>(mat)[(size_t) rt * (size_t) n_sb + (size_t) S_];
+        const uint4 qs = tile.qs[ib][lr];
+        const uint2 d_sc = tile.d_sc[lr];
+        r[0] = qs.x; r[1] = qs.y; r[2] = qs.z; r[3] = qs.w;
+        r[4] = d_sc.x; r[5] = d_sc.y;
+    }
+}
+
+template <int T>
+__device__ __forceinline__ void i8_convert_dense_soa32(const uint32_t (&r)[I8NR<T>], int ib, const uint32_t (&kv)[4],
+                                                       uint32_t (&q)[8], float& f0, float& f1, float& mn) {
+    static_assert(strata::kernels::dense_soa32_kquant_type(T));
+    if constexpr (T == 14) {
+        const uint32_t u0 = r[0], u1 = r[1], u2 = r[2], u3 = r[3], h0 = r[4], h1 = r[5];
+        auto sub32 = [](uint32_t v) -> uint32_t {
+            return (((v | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        };
+        q[0] = sub32((u0 & 0x0f0f0f0fu) | ((h0 << 4) & 0x30303030u));
+        q[1] = sub32(((u0 >> 4) & 0x0f0f0f0fu) | ((h0 << 2) & 0x30303030u));
+        q[2] = sub32((u1 & 0x0f0f0f0fu) | (h0 & 0x30303030u));
+        q[3] = sub32(((u1 >> 4) & 0x0f0f0f0fu) | ((h0 >> 2) & 0x30303030u));
+        q[4] = sub32((u2 & 0x0f0f0f0fu) | ((h1 << 4) & 0x30303030u));
+        q[5] = sub32(((u2 >> 4) & 0x0f0f0f0fu) | ((h1 << 2) & 0x30303030u));
+        q[6] = sub32((u3 & 0x0f0f0f0fu) | (h1 & 0x30303030u));
+        q[7] = sub32(((u3 >> 4) & 0x0f0f0f0fu) | ((h1 >> 2) & 0x30303030u));
+        const float d = i8_half(r[7]);
+        f0 = d * (float) (int8_t) (r[6] & 255u);
+        f1 = d * (float) (int8_t) ((r[6] >> 8) & 255u);
+    } else if constexpr (T == 13 || T == 12) {
+        const uint32_t u0 = r[0], u1 = r[1], u2 = r[2], u3 = r[3];
+        q[0] = u0 & 0x0f0f0f0fu;
+        q[1] = (u0 >> 4) & 0x0f0f0f0fu;
+        q[2] = u1 & 0x0f0f0f0fu;
+        q[3] = (u1 >> 4) & 0x0f0f0f0fu;
+        q[4] = u2 & 0x0f0f0f0fu;
+        q[5] = (u2 >> 4) & 0x0f0f0f0fu;
+        q[6] = u3 & 0x0f0f0f0fu;
+        q[7] = (u3 >> 4) & 0x0f0f0f0fu;
+        if constexpr (T == 13) {
+            const uint32_t qh = r[6];
+#pragma unroll
+            for (int g = 0; g < 8; ++g) q[g] |= (((qh >> g) & 0x01010101u) << 4);
+        }
+        const uint32_t sc = r[5] & 255u;
+        const uint32_t m  = (r[5] >> 8) & 255u;
+        f0 = f1 = i8_half(r[4]) * (float) sc;
+        mn = -i8_half(r[4] >> 16) * (float) m;
+    } else {
+        i8_table16(r[0], kv, q[0], q[4]);
+        i8_table16(r[1], kv, q[1], q[5]);
+        i8_table16(r[2], kv, q[2], q[6]);
+        i8_table16(r[3], kv, q[3], q[7]);
+        const uint32_t ls = ((r[5] >> (4 * (ib & 1) + 8 * (ib >> 1))) & 15u) | (((r[4] >> (16 + 2 * ib)) & 3u) << 4);
+        f0 = f1 = i8_half(r[4]) * (float) ((int) ls - 32);
+    }
+}
+
 template <int T, int NJ, int WR, bool RAW, bool SM75_COMPACT = false, int SOA_MODE = 0>
 __global__ void __launch_bounds__(i8m_threads(T, NJ, WR, SM75_COMPACT)) i8m_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_bytes,
                                                                   int n_out, int K,
@@ -784,7 +875,8 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR, SM75_COMPACT)) i8m_kern
                 const int S_ = S;
                 const uint32_t row_off_ = row_off;
 #endif
-                if constexpr (SOA_MODE != 0 && strata::kernels::moe_soa_type_any(T)) i8_load_soa<T, SOA_MODE>(mat, n0 + wr, S_, ib, n_out, wraw[part]);
+                if constexpr ((SOA_MODE == 1 || SOA_MODE == 2) && strata::kernels::moe_soa_type_any(T)) i8_load_soa<T, SOA_MODE>(mat, n0 + wr, S_, ib, n_out, wraw[part]);
+                else if constexpr (SOA_MODE == 3 && strata::kernels::dense_soa32_kquant_type(T)) i8_load_dense_soa32<T>(mat, n0 + wr, S_, ib, K, wraw[part]);
                 else if constexpr (T == 11) i8m_q3k_load(blob + row_off_, S_, ib, wraw[part]);
                 else if constexpr (T == 10) i8m_q2k_load(blob + row_off_, S_, ib, wraw[part]);
                 else if constexpr (T == 8) i8m_q8_load(blob + row_off_, S_, ib, wraw[part]);
@@ -855,7 +947,9 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR, SM75_COMPACT)) i8m_kern
             uint32_t q[8] = {0, 0, 0, 0, 0, 0, 0, 0};
             float f0 = 0.0f, f1 = 0.0f, mn = 0.0f, mn1 = 0.0f;
             if (w_in && here(S, ib)) {
-                if constexpr (T == 11) {
+                if constexpr (SOA_MODE == 3 && strata::kernels::dense_soa32_kquant_type(T)) {
+                    i8_convert_dense_soa32<T>(wraw[part], ib, kv, q, f0, f1, mn);
+                } else if constexpr (T == 11) {
                     i8m_q3k_convert(wraw[part], ib, q, f0, f1);
                 } else if constexpr (T == 10) {
                     i8m_q2k_convert(wraw[part], ib, q, f0, f1, mn, mn1);
@@ -1492,7 +1586,7 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
             const long long ch = (max_rows + 127) / 128, gy = (long long) n_mats * ch;
             if (gy <= 65535) {
                 const dim3 grid((unsigned) ((n_out + 63) / 64), (unsigned) gy);
-                return i8m_launch<T, 8, 64, false, true>(dev, grid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS,
+                return i8m_launch<T, 8, 64, false, true, SOA_MODE>(dev, grid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS,
                                                          bounds, (int) ch, ids, from, at, Y, ldy);
             }
         }
@@ -1502,9 +1596,9 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
 #if defined(__HIPCC__)
     constexpr bool kRaw = false;
 #else
-    constexpr bool kRaw = i8m_raw_type(T);
+    constexpr bool kRaw = (SOA_MODE == 0) && i8m_raw_type(T);
 #endif
-    const bool raw = kRaw && raw_on && card.arch >= 800 && i8m_raw_type(T) && K % 256 == 0 && (uintptr_t) W % 16 == 0 &&
+    const bool raw = (SOA_MODE == 0) && kRaw && raw_on && card.arch >= 800 && i8m_raw_type(T) && K % 256 == 0 && (uintptr_t) W % 16 == 0 &&
                      (i8m_raw_bytes(T) % 16 != 0 || (row_bytes % 16 == 0 && mat_bytes % 16 == 0)) &&
                      i8m_tile_bytes<T>(nj, wr, true) <= card.shared &&
                      per_sm(i8m_tile_bytes<T>(nj, wr, true)) >= per_sm(i8m_tile_bytes<T>(nj, wr, false));

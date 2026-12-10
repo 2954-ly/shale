@@ -1,4 +1,5 @@
 #include "strata/kernels/lmhead_prune_sm75.hpp"
+#include "strata/kernels/dense_soa_sm75.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/poly/kernels.hpp"
 
@@ -306,8 +307,9 @@ __global__ void __launch_bounds__(128, 8) lmhead_stage1_coarse_scan_sm75_kernel(
 }
 
 // 0-ULP EXACT Q6_K row evaluator matching dense_i8_tc_decode_sm75_kernel<Q6_K> reduction order BIT-FOR-BIT!
-// Reads untouched row-major original Q6_K output.weight (1680 B/row, zero tile-scatter amplification!).
+// Supports both untouched AoS Q6_K (IS_SOA=false) and Q6KSoATile32 (IS_SOA=true, Arch 5A, 0 B padding).
 // 32 lanes = 4 groups (w = lane>>3 in 0..3) x 2 halves (half16 = (lane>>2)&1) x 4 lanes (tig = lane&3).
+template <bool IS_SOA>
 __device__ __forceinline__ float exact_q6k_row_dot_0ulp_warp(
     const uint8_t* __restrict__ q6k, const Q81Block* __restrict__ xq, int r, int tk, int n_sb, int lane) {
     const int w = lane >> 3;           // 0..3 (matches warp 0..3 in dense_i8_tc_decode_sm75_kernel!)
@@ -315,44 +317,78 @@ __device__ __forceinline__ float exact_q6k_row_dot_0ulp_warp(
     const int tig = lane & 3;          // 0..3 (4 bytes per lane -> 16 weights across 4 lanes)
     const int l0 = half16 * 16;
 
-    const uint8_t* row_p = q6k + (size_t) r * (size_t) n_sb * 210u;
     const Q81Block* x_row = xq + (size_t) tk * (size_t) n_sb * 8u;
     float acc_w = 0.0f;
 
 #pragma unroll 1
     for (int sb = 0; sb < n_sb; ++sb) {
-        const uint8_t* blk = row_p + (size_t) sb * 210u;
-        const float d_all = ld_fp16_b2(blk + 208);
-        const int8_t* sc_p = reinterpret_cast<const int8_t*>(blk + 192);
         const Q81Block* x_sb = x_row + sb * 8;
-
+        if constexpr (!IS_SOA) {
+            const uint8_t* blk = q6k + ((size_t) r * (size_t) n_sb + (size_t) sb) * 210u;
+            const float d_all = ld_fp16_b2(blk + 208);
+            const int8_t* sc_p = reinterpret_cast<const int8_t*>(blk + 192);
 #pragma unroll
-        for (int pass = 0; pass < 2; ++pass) {
-            const int b = w + pass * 4;
-            const int n = pass;
-            const int qid = w;
-            const int ql_off = 64 * n + ((qid & 1) ? 32 : 0);
+            for (int pass = 0; pass < 2; ++pass) {
+                const int b = w + pass * 4;
+                const int n = pass;
+                const int qid = w;
+                const int ql_off = 64 * n + ((qid & 1) ? 32 : 0);
 
-            const uint32_t qh = ld32_b2(blk + 128 + 32 * n + l0 + tig * 4);
-            const uint32_t src = ld32_b2(blk + ql_off + l0 + tig * 4);
-            const uint32_t lo = (qid < 2) ? (src & 0x0F0F0F0Fu) : ((src >> 4) & 0x0F0F0F0Fu);
-            const uint32_t a = __vsub4(lo | (((qh >> (2 * qid)) & 0x03030303u) << 4), 0x20202020u);
+                const uint32_t qh = ld32_b2(blk + 128 + 32 * n + l0 + tig * 4);
+                const uint32_t src = ld32_b2(blk + ql_off + l0 + tig * 4);
+                const uint32_t lo = (qid < 2) ? (src & 0x0F0F0F0Fu) : ((src >> 4) & 0x0F0F0F0Fu);
+                const uint32_t a = __vsub4(lo | (((qh >> (2 * qid)) & 0x03030303u) << 4), 0x20202020u);
 
-            const Q81Block* xb = x_sb + b;
-            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(xb->qs + l0 + tig * 4);
-            int dot = __dp4a((int) a, (int) b0, 0);
-            // Exact integer sum over 4 lanes (tig = 0..3) -> 16-element exact int32 dot product!
-            dot += __shfl_xor_sync(0xffffffffu, dot, 1);
-            dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+                const Q81Block* xb = x_sb + b;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(xb->qs + l0 + tig * 4);
+                int dot = __dp4a((int) a, (int) b0, 0);
+                dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+                dot += __shfl_xor_sync(0xffffffffu, dot, 2);
 
-            // Exchange half16=1 dot into half16=0 lane (tig==0) so ONE lane executes the exact sequential FMA!
-            const int dot_h1 = __shfl_xor_sync(0xffffffffu, dot, 4);
-            if (half16 == 0 && tig == 0) {
-                const float dx = __low2float(xb->ds);
-                const float dw0 = d_all * (float) sc_p[2 * b + 0];
-                const float dw1 = d_all * (float) sc_p[2 * b + 1];
-                acc_w = fmaf(dw0 * dx, (float) dot, acc_w);
-                acc_w = fmaf(dw1 * dx, (float) dot_h1, acc_w);
+                const int dot_h1 = __shfl_xor_sync(0xffffffffu, dot, 4);
+                if (half16 == 0 && tig == 0) {
+                    const float dx = __low2float(xb->ds);
+                    const float dw0 = d_all * (float) sc_p[2 * b + 0];
+                    const float dw1 = d_all * (float) sc_p[2 * b + 1];
+                    acc_w = fmaf(dw0 * dx, (float) dot, acc_w);
+                    acc_w = fmaf(dw1 * dx, (float) dot_h1, acc_w);
+                }
+            }
+        } else {
+            const int rt = r >> 5;
+            const int lr = r & 31;
+            const Q6KSoATile32& tile = reinterpret_cast<const Q6KSoATile32*>(q6k)[(size_t) rt * (size_t) n_sb + (size_t) sb];
+            const uint16_t d_bits = tile.d[lr];
+            const float d_all = __half2float(*reinterpret_cast<const half*>(&d_bits));
+            const uint4 sc_vec = tile.sc[lr];
+            const int g = half16 * 4 + tig;
+#pragma unroll
+            for (int pass = 0; pass < 2; ++pass) {
+                const int b = w + pass * 4;
+                const uint4 ql = tile.ql[b][lr];
+                const uint2 qh = tile.qh[b][lr];
+                const uint32_t uw = (g < 2) ? ql.x : ((g < 4) ? ql.y : ((g < 6) ? ql.z : ql.w));
+                const uint32_t lo = (g & 1) ? ((uw >> 4) & 0x0F0F0F0Fu) : (uw & 0x0F0F0F0Fu);
+                const uint32_t hw = (half16 == 0) ? qh.x : qh.y;
+                const uint32_t hi = ((hw >> (2 * tig)) & 0x03030303u) << 4;
+                const uint32_t a = __vsub4(lo | hi, 0x20202020u);
+
+                const Q81Block* xb = x_sb + b;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(xb->qs + l0 + tig * 4);
+                int dot = __dp4a((int) a, (int) b0, 0);
+                dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+                dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+
+                const int dot_h1 = __shfl_xor_sync(0xffffffffu, dot, 4);
+                if (half16 == 0 && tig == 0) {
+                    const uint32_t scw = (b < 2) ? sc_vec.x : ((b < 4) ? sc_vec.y : ((b < 6) ? sc_vec.z : sc_vec.w));
+                    const int sh = (b & 1) ? 16 : 0;
+                    const float dx = __low2float(xb->ds);
+                    const float dw0 = d_all * (float) (int8_t) ((scw >> (sh + 0)) & 0xFFu);
+                    const float dw1 = d_all * (float) (int8_t) ((scw >> (sh + 8)) & 0xFFu);
+                    acc_w = fmaf(dw0 * dx, (float) dot, acc_w);
+                    acc_w = fmaf(dw1 * dx, (float) dot_h1, acc_w);
+                }
             }
         }
     }
@@ -364,13 +400,14 @@ __device__ __forceinline__ float exact_q6k_row_dot_0ulp_warp(
     return s0 + s1 + s2 + s3;
 }
 
+template <bool IS_SOA>
 __global__ void __launch_bounds__(256) lmhead_stage1b_exact_seed_sm75_kernel(
     const uint8_t* __restrict__ q6k_orig, const Q81Block* __restrict__ xq,
     PruneWorkspace* __restrict__ ws, int n_sb, int T) {
     const int tk = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (tk >= T) return;
     const int r_seed = (int) (0xFFFFFFFFu - (uint32_t) (ws->seed_packed[tk] & 0xFFFFFFFFull));
-    const float exact_v = exact_q6k_row_dot_0ulp_warp(q6k_orig, xq, r_seed, tk, n_sb, lane);
+    const float exact_v = exact_q6k_row_dot_0ulp_warp<IS_SOA>(q6k_orig, xq, r_seed, tk, n_sb, lane);
     if (lane == 0) {
         ws->tau[tk] = exact_v;
         ws->pick_packed[tk] = pack_pick_max(exact_v, r_seed);
@@ -415,6 +452,7 @@ __global__ void __launch_bounds__(256) lmhead_stage1c_filter_sm75_kernel(
     }
 }
 
+template <bool IS_SOA>
 __global__ void __launch_bounds__(256) lmhead_stage2_exact_survivors_sm75_kernel(
     const uint8_t* __restrict__ q6k_orig, const Q81Block* __restrict__ xq,
     PruneWorkspace* __restrict__ ws, const int32_t* __restrict__ surv_ids,
@@ -429,7 +467,7 @@ __global__ void __launch_bounds__(256) lmhead_stage2_exact_survivors_sm75_kernel
         uint64_t best = 0ull;
         for (int i = gwarp; i < count; i += nwarps) {
             const int r = ovf ? i : ids[i];
-            const float val = exact_q6k_row_dot_0ulp_warp(q6k_orig, xq, r, tk, n_sb, lane);
+            const float val = exact_q6k_row_dot_0ulp_warp<IS_SOA>(q6k_orig, xq, r, tk, n_sb, lane);
             if (lane == 0) {
                 uint64_t pk = pack_pick_max(val, r);
                 if (pk > best) best = pk;
@@ -458,13 +496,24 @@ static void launch_pruned_picks_raw(LmHeadPruneSm75State* st, const float* h,
     lmhead_stage1_coarse_scan_sm75_kernel<<<st->n_tiles, 128, 0, cs>>>(
         (const PlaneATileSB*) st->planeA, (const PackedActSB*) st->d_pact, (PruneWorkspace*) st->d_ws,
         (half*) st->d_ub, st->n_out, st->n_sb, T);
-    lmhead_stage1b_exact_seed_sm75_kernel<<<1, 256, 0, cs>>>(
-        (const uint8_t*) st->q6k_orig, (const Q81Block*) st->d_xq, (PruneWorkspace*) st->d_ws, st->n_sb, T);
+    if (st->is_soa) {
+        lmhead_stage1b_exact_seed_sm75_kernel<true><<<1, 256, 0, cs>>>(
+            (const uint8_t*) st->q6k_orig, (const Q81Block*) st->d_xq, (PruneWorkspace*) st->d_ws, st->n_sb, T);
+    } else {
+        lmhead_stage1b_exact_seed_sm75_kernel<false><<<1, 256, 0, cs>>>(
+            (const uint8_t*) st->q6k_orig, (const Q81Block*) st->d_xq, (PruneWorkspace*) st->d_ws, st->n_sb, T);
+    }
     lmhead_stage1c_filter_sm75_kernel<<<dim3(64, T), 256, 0, cs>>>(
         (const half*) st->d_ub, (PruneWorkspace*) st->d_ws, (int32_t*) st->d_surv, st->n_out, T);
-    lmhead_stage2_exact_survivors_sm75_kernel<<<256, 256, 0, cs>>>(
-        (const uint8_t*) st->q6k_orig, (const Q81Block*) st->d_xq, (PruneWorkspace*) st->d_ws,
-        (const int32_t*) st->d_surv, st->n_out, st->n_sb, T);
+    if (st->is_soa) {
+        lmhead_stage2_exact_survivors_sm75_kernel<true><<<256, 256, 0, cs>>>(
+            (const uint8_t*) st->q6k_orig, (const Q81Block*) st->d_xq, (PruneWorkspace*) st->d_ws,
+            (const int32_t*) st->d_surv, st->n_out, st->n_sb, T);
+    } else {
+        lmhead_stage2_exact_survivors_sm75_kernel<false><<<256, 256, 0, cs>>>(
+            (const uint8_t*) st->q6k_orig, (const Q81Block*) st->d_xq, (PruneWorkspace*) st->d_ws,
+            (const int32_t*) st->d_surv, st->n_out, st->n_sb, T);
+    }
     lmhead_stage2b_finalize_picks_sm75_kernel<<<1, 32, 0, cs>>>(
         (const PruneWorkspace*) st->d_ws, d_picks, T);
 }
@@ -525,6 +574,10 @@ bool lmhead_prune_sm75_init(LmHeadPruneSm75State* st, const void* output_q6k, in
                  "n_out=%d, PlaneA=%.1f MiB, total_index=%.1f MiB; output.weight untouched for temp>0)\n",
                  n_out, (double) pA_b / 1048576.0, tot_mib);
     return true;
+}
+
+void lmhead_prune_sm75_set_soa(LmHeadPruneSm75State* st, bool on) {
+    if (st) st->is_soa = on;
 }
 
 void lmhead_prune_sm75_destroy(LmHeadPruneSm75State* st) {
