@@ -2073,15 +2073,16 @@ bool dense_i8_tc_decode_enabled() {
         return std::atoi(v) != 0 ? 1 : 0;
     }();
     if (env == 0) return false;
-    const bool ok = dense_i8_tc_supported();
-    if (ok && current_cc() == 75) {
-        static const bool p3_on = [] {
-            const char* v = std::getenv("STRATA_DECODE_P3_SM75");
-            return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
-        }();
-        if (p3_on) (void) get_sm75_ksplit_scratch(nullptr);
-    }
-    return ok;
+    return dense_i8_tc_supported();
+}
+
+void dense_i8_tc_prewarm(void* stream) {
+    if (!dense_i8_tc_decode_enabled() || current_cc() != 75) return;
+    static const bool p3_on = [] {
+        const char* v = std::getenv("STRATA_DECODE_P3_SM75");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    if (p3_on) (void) get_sm75_ksplit_scratch(static_cast<cudaStream_t>(stream));
 }
 
 bool dense_i8_tc_prefill_enabled() {

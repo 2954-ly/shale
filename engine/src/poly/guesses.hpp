@@ -75,6 +75,7 @@ public:
         prev_ask_ms_ = ask_ms_;
         prev_asked_at_ = asked_at_;
         sure_ = tokens_ = 1.0;
+        last_n_ = 0;
         one_ = at_[1] ? ms_[1] : policy.cost_ms(1);   // a token alone is the measure, old or not
         return blocks && gate.ask();
     }
@@ -82,7 +83,9 @@ public:
     /// Whether the block is asked for a guess more, the window having n of them.
     bool wants(int n) {
         const int to = n + 2;   // the window's tokens with this guess
-        more_ = knows(to) ? std::clamp((ms_[to] - round_ms(to - 1)) / one_, 0.2, 0.8) : kUnmeasured;
+        const bool dyn = dyn_window_enabled() && !at_once_;
+        const double min_more = dyn ? 0.10 : 0.2;
+        more_ = knows(to) ? std::clamp((ms_[to] - round_ms(to - 1)) / one_, min_more, 0.8) : unmeasured_step();
         // asking takes time too: not when a guess the block were sure of would not pay for it (with at_once, only
         // the first call runs the block; later guesses are already computed)
         const double ask = measured_ && fresh(asked_at_) && (!at_once_ || n == 0) ? ask_ms_ : 0.0;
@@ -100,10 +103,18 @@ public:
             asked_at_ = round_;
         }
         ++asked_;
-        sure_ *= p;
+        const double eff_p =
+            (dyn_window_enabled() && !at_once_ && n >= 0 && n < kMaxD) ? std::clamp(p * cal(n), 0.0, 0.995) : p;
+        sure_ *= eff_p;
         if (sure_ * round_ms(n + 1) <= tokens_ * more_ * one_) return false;
         tokens_ += sure_;
         return true;
+    }
+
+    void record_seq(const float* p, int n) {
+        n = std::clamp(n, 0, kMaxD);
+        for (int i = 0; i < n; ++i) last_p_[i] = p[i];
+        last_n_ = n;
     }
 
     /// AngelSpec D-cut: given an at-once block drafter's n draft probabilities p[0..n-1] (computed in `ask_ms` ms, or
@@ -191,6 +202,14 @@ public:
         return on;
     }
 
+    static bool dyn_window_enabled() {
+        static const bool on = [] {
+            const char* v = std::getenv("STRATA_DYN_WINDOW");
+            return !v || v[0] != '0';
+        }();
+        return on;
+    }
+
     /// The round is over: a window of t tokens wrote `wrote` of them in `ms`.  Returns the time as it counts,
     /// which is the policy's too: none for a round that recorded launches, which took many rounds' time.
     /// `fused`: true when the window also ran the next round's draft block inside the same GPU sync.
@@ -234,8 +253,11 @@ private:
         }
         return 0.25 * one_;
     }
+    double unmeasured_step() const { return (dyn_window_enabled() && !at_once_) ? 0.18 : kUnmeasured; }
     // what a round with a window of t tokens takes: as measured, or a token more than the next shorter one
-    double round_ms(int t) const { return t <= 1 ? one_ : knows(t) ? ms_[t] : round_ms(t - 1) + kUnmeasured * one_; }
+    double round_ms(int t) const {
+        return t <= 1 ? one_ : knows(t) ? ms_[t] : round_ms(t - 1) + unmeasured_step() * one_;
+    }
 
     long long round_ = 0;                            // the first is 1
     double ms_[spec::DraftPolicy::kMaxT + 1] = {};   // a round's verify time by its window's tokens

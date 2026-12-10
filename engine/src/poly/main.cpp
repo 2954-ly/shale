@@ -778,7 +778,7 @@ struct Session {
         if (max_new > 0) {
             int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
             float dp[strata::spec::DraftPolicy::kMaxT];
-            const int block_window = engine.guesses_at_once() ? most : kBlockWindow;
+            const int block_window = (engine.guesses_at_once() || Guesses::dyn_window_enabled()) ? most : kBlockWindow;
             const bool use_dcut = engine.guesses_at_once() && Guesses::dcut_enabled();
             bool prefetched_draft = false;
             int32_t prefetched_anchor = -1;
@@ -864,8 +864,10 @@ struct Session {
                             float p = 0.f;
                             const Clock::time_point asked_at = Clock::now();
                             d[n_d] = engine.draft(from, n_d, &p);
+                            dp[n_d] = p;
                             if (!guesses.takes(n_d, p, ms_since(asked_at))) break;
                         }
+                        if (Guesses::dyn_window_enabled() && n_d > 0) guesses.record_seq(dp, n_d);
                     }
                     use = policy.choose(1 + n_d, k, match);
                 }
@@ -914,7 +916,8 @@ struct Session {
                         df2_rounds = 0;
                     }
                 }
-                if (use_dcut && !use.lookup && dcut_sent > 0) guesses.observe_block(use.t - 1, right);
+                if (!use.lookup && ((use_dcut && dcut_sent > 0) || (Guesses::dyn_window_enabled() && use.t > 1)))
+                    guesses.observe_block(use.t - 1, right);
                 policy.observe(use.lookup, use.t, right, match,
                                count(use.t, right + 1, engine.fused_draft_ready()));
                 if (!more) break;

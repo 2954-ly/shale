@@ -31,6 +31,7 @@
 #include "strata/gpu/metal.hpp"
 #endif
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/iq3_soa_moe.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -4857,7 +4858,13 @@ void Engine::alloc() {
     if (draft_) {
         hn_ = state_ + rec_n_;
         h_guess_ = (Likeliest*) hmalloc(sizeof(Likeliest), "pinned memory");   // likeliest() writes it
+        h_mtp_r_ = (float*) hmalloc((size_t) streams() * n_embd_ * sizeof(float), "pinned memory");
+        h_mtp_at_ = (long long*) hmalloc(2 * sizeof(long long), "pinned memory");
+        d_mtp_at_ = (long long*) dmalloc(2 * sizeof(long long), "scratch");
     }
+#if !defined(STRATA_GPU_METAL)
+    kernels::dense_i8_tc_prewarm(st_);
+#endif
     if (block_guess_) h_block_ = (Likeliest*) hmalloc((size_t) opt_.window * sizeof(Likeliest), "pinned memory");
     // window(): the state after tokens of it, for keep(), and every token's logits
     snap_places_ = snaps_spread() ? std::min(opt_.window - 1, kSnapPlaces) : opt_.window - 1;
@@ -11552,6 +11559,18 @@ void Engine::guess_block(int32_t token) {
     block_n_ = n - 1;
 }
 
+bool Engine::mtp_graph_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MTP_GRAPH");
+        return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
+    }();
+    return on;
+#endif
+}
+
 int32_t Engine::draft(int32_t token, int i, float* prob) {
     if (next_) return next_->draft(token, i, prob);   // the last card has the draft block
     OnCard here(device_, split_);
@@ -11565,10 +11584,60 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
     }
     cover(pos_ + i + 1);
     if (!decode_graph_sm75()) ck(cudaStreamSynchronize(cs(st_)), "draft");
-    draft_step(token, i);
-    // The guess and its probability are found on the card.  On the host a vocabulary's softmax takes up to 2 ms
-    // where the block is unsure, four times what the block takes.
-    likeliest(logits_, draft_head_rows(), h_guess_, st_);
+#if !defined(STRATA_GPU_METAL)
+    bool use_mtp_graph = false;
+    std::vector<int> mtp_key;
+    if (!opt_.dump && decode_graph_sm75() && mtp_graph_enabled() && h_mtp_r_ && h_mtp_at_ && d_mtp_at_ &&
+        all_cached() && layers_.size() > (size_t) n_layer_ && layers_[(size_t) n_layer_].card == 1) {
+        struct PosGuard {
+            int64_t& p;
+            int64_t saved;
+            ~PosGuard() { p = saved; }
+        } pg{pos_, pos_};
+        pos_ = pg.saved + i;
+        if (layer_fixed_for_whole(n_layer_, 1)) {
+            use_mtp_graph = true;
+            mtp_key = {INT_MIN + 1, i == 0 ? 0 : 1, head_key(n_layer_, 1), 0};
+        }
+    }
+    if (use_mtp_graph) {
+        input(token, pos_ + i, h_mtp_r_);
+        h_mtp_at_[0] = pos_ + i;
+        h_mtp_at_[1] = turn(pos_ + i);
+        void*& g = passes_[mtp_key];
+        if (!g) {
+            struct PtrSwap {
+                long long*& dev_at;
+                long long* old_dev_at;
+                float*& hr;
+                float* old_hr;
+                long long*& hat;
+                long long* old_hat;
+                ~PtrSwap() {
+                    dev_at = old_dev_at;
+                    hr = old_hr;
+                    hat = old_hat;
+                }
+            } ptr_swap{at_, at_, h_r_, h_r_, h_at_, h_at_};
+            at_ = d_mtp_at_;
+            h_r_ = h_mtp_r_;
+            h_at_ = h_mtp_at_;
+            g = record([&] {
+                ck(cudaMemcpyAsync(at_, h_at_, 2 * sizeof(long long), cudaMemcpyHostToDevice, cs(st_)), "mtp at");
+                if (!draft_step_picks(token, i, h_guess_))
+                    likeliest(logits_, draft_head_rows(), h_guess_, st_);
+            });
+        }
+        if (g) {
+            on_graph_launch();
+            ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), "mtp graph");
+        }
+    } else
+#endif
+    {
+        if (!draft_step_picks(token, i, h_guess_))
+            likeliest(logits_, draft_head_rows(), h_guess_, st_);
+    }
     ck(cudaStreamSynchronize(cs(st_)), "draft");
     h_guess_->token = draft_real_id(h_guess_->token);   // compact index -> real token id
     if (i == 0) {

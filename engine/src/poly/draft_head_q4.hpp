@@ -145,6 +145,23 @@ void q4_draft_head_gather_rows(const void* src, int64_t row_bytes, const int32_t
 /// and probability into `*out` (which may be mapped host memory).
 void q4_likeliest_remap(const float* logits, int n, const int32_t* vocab_dev, Likeliest* out, void* stream);
 
+/// Returns whether Split-2/2 fused Q4_0 draft LM head optimization (`STRATA_DRAFT_HEAD_OPT`, default 1) is enabled.
+bool q4_draft_head_opt_enabled();
+
+/// Bytes required for Split-2/2 planar Q4_0 draft head (`hi2 + scales + lo2`) of `n_rows` rows (`n_in % 32 == 0`).
+size_t q4_draft_head_split22_bytes(int n_in, int64_t n_rows);
+
+/// Bytes required for Split-2/2 activation quantization and 2-stage reduction control scratch.
+size_t q4_draft_head_split22_act_bytes(int n_in);
+
+/// Packs `out_rows` rows from `head_src` into Split-2/2 planar layout (`hi2`, `scales`, `lo2`) at `dst_split22`.
+void q4_draft_head_split22_pack(const void* head_src, uint32_t src_type, int n_in, int64_t src_rows,
+                                const int32_t* vocab_dev, int64_t out_rows, void* dst_split22, void* stream);
+
+/// Graph-safe 2-stage Split-2/2 draft head GEMV + Top-1/softmax directly writing `*out_guess` (`token` is compact index).
+void q4_draft_head_split22_pick(const void* split22_head, const float* x, void* act_buf, float* y_scratch, int n_in,
+                                int64_t n_rows, float scale, Likeliest* out_guess, void* stream);
+
 #endif  // !STRATA_GPU_METAL && !STRATA_GPU_SYCL
 
 }  // namespace strata::poly

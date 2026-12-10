@@ -62,6 +62,7 @@ protected:
     bool draft_h_from_residual() const override { return true; }
     void draft_rows(const int32_t* tokens, int first, int n) override;
     void draft_step(int32_t token, int i) override;
+    bool draft_step_picks(int32_t token, int i, Likeliest* out) override;
     size_t recurrent_floats() const override;
     bool snaps_spread() const override { return !full_snaps_; }
     bool whole_pdl() const override { return true; }
@@ -251,6 +252,7 @@ private:
     int32_t* mtp_dvocab_ = nullptr;
     int mtp_head_rows_ = 0;
     bool draft_head_q4_ = false;
+    bool mtp_head_split22_ = false;
     float theta_scale_ = 0.f, attn_scale_ = 0.f;
     int sections_ = 1;
     int idx_heads_ = 0, idx_dim_ = 0, idx_top_k_ = 0;

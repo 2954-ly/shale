@@ -25,6 +25,9 @@ bool dense_i8_tc_type_ok(int ggml_type) noexcept;
 /// True when STRATA_DENSE_I8_TC is enabled for decode verify (default ON on sm_80+ for T >= 4; =0 disables).
 bool dense_i8_tc_decode_enabled();
 
+/// Pre-allocates any decode scratch outside CUDA graph capture on the given stream.
+void dense_i8_tc_prewarm(void* stream);
+
 /// True when STRATA_PREFILL_DENSE_I8_TC is enabled for prompt prefill (default ON on sm_80+; =0 disables).
 bool dense_i8_tc_prefill_enabled();
 

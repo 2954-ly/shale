@@ -578,6 +578,12 @@ protected:
     /// model's output for the token before pos(); the second is this step's to leave and the next step's to read.
     /// The engine's own runs the draft block.
     virtual void draft_step(int32_t token, int i);
+    /// Like draft_step(), optionally computing argmax + prob directly into `*out` (returns true if `*out` was written).
+    virtual bool draft_step_picks(int32_t token, int i, Likeliest* out) {
+        draft_step(token, i);
+        (void) out;
+        return false;
+    }
     /// The floats of every recurrent layer's state together.  They are state_'s first.
     virtual size_t recurrent_floats() const = 0;
     /// Whether the recurrent layers leave their state after any tokens of a call, and not only after its first
@@ -1335,6 +1341,10 @@ protected:
     size_t state_n_ = 0, rec_n_ = 0;   ///< all of it, and the recurrent layers' part
     // The draft block reads the model's output for the token before each of its tokens.  Row 0 is the output of
     // the last token of the sequence, and the outputs of the tokens of the call under way follow it.
+    static bool mtp_graph_enabled();
+    float* h_mtp_r_ = nullptr;         ///< dedicated pinned single-row embed buffer for 1-step MTP graph
+    long long* h_mtp_at_ = nullptr;    ///< dedicated pinned {pos, turn} for 1-step MTP graph
+    long long* d_mtp_at_ = nullptr;    ///< dedicated card {pos, turn} for 1-step MTP graph
     float* hn_ = nullptr;
     Likeliest* h_guess_ = nullptr;   ///< a guess and its probability, pinned
     int32_t win_tok_[8] = {};           ///< the window's tokens, for keep()
