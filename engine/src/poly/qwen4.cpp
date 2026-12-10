@@ -2986,6 +2986,24 @@ void Qwen4::draft_rows(const int32_t* tokens, int first, int n) {
     ahead_pos_ = -1;
 }
 
+// Shale v0.3 Arch 3A-Plus: draft_rows(first, n) may be recorded once per (first, n) and replayed when it is a single
+// chunk whose launches read every position from at_: the indexer's small-row pool (q4_idx_store_pool with at), the
+// KV store (store_*_at) straight into the hot ring, and lin() below kStageRows rows (no prompt MMQ path).
+bool Qwen4::draft_rows_graph_ok(int first, int n) {
+    if (!block_layer_ || first >= n || basinkv_on() || rows_of_ || !images_.empty()) return false;
+    const int m = n - first;
+    const int step_cap = std::max(1, std::min(buf_rows_ / 2, std::max(1, rows_ / hc_)));
+    if (m > step_cap || m * hc_ >= kStageRows || m >= kStageRows) return false;
+    const Block& B = blocks_[(size_t) n_layer_];
+    if (B.idx_block > 0 && m > kIdxRawRing - B.idx_block) return false;
+    const int64_t pos = pos_ + first;
+    if (kv_ring() > 0) {
+        if (!hot_ring_direct(B, pos, m)) return false;
+        if (pos < prefetched_m_) prefetched_il_ = -1;   // attn_store()'s host bookkeeping for the hot ring
+    }
+    return true;
+}
+
 void Qwen4::draft_step(int32_t token, int i) { (void) draft_step_picks(token, i, nullptr); }
 
 bool Qwen4::draft_step_picks(int32_t token, int i, Likeliest* out) {

@@ -1018,7 +1018,7 @@ Engine::~Engine() {
     vpool_.clear();
     for (void* p : host_allocs_) cudaFreeHost(p);
     for (void* e : {ev_stage_[0], ev_stage_[1], ev_ahead_, ev_free_, ev_slot_free_[0], ev_slot_free_[1], ev_slot_ready_[0],
-                    ev_slot_ready_[1], ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1], ev_hr_, ev_saved_, ev_bell_})
+                    ev_slot_ready_[1], ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1], ev_hr_, ev_saved_, ev_bell_, ev_dr_})
         if (e) cudaEventDestroy((cudaEvent_t) e);
     for (void* e : swap_pin_ev_)
         if (e) cudaEventDestroy((cudaEvent_t) e);
@@ -2853,8 +2853,9 @@ void Engine::fill_expert_cache() {
         // A slot is a whole number of blocks of each of the experts' types, so the slots of a layer that lie one
         // behind the other are the matrices of one launch (moe_rows()), and of 8 bytes, which keeps every block
         // where its type may be read.
-        const size_t align_min = (kernels::iq3_soa_enabled() && kernels::iq3_soa_dims_supported(n_embd_, n_ff_exp_) &&
-                                  (kernels::iq3_soa_type_supported((int) L.gu_type) || kernels::iq3_soa_type_supported((int) L.d_type)))
+        const size_t align_min = ((kernels::iq3_soa_enabled() || kernels::iq2_soa_enabled()) &&
+                                  kernels::iq3_soa_dims_supported(n_embd_, n_ff_exp_) &&
+                                  (kernels::moe_soa_type_supported((int) L.gu_type) || kernels::moe_soa_type_supported((int) L.d_type)))
                                      ? size_t(16)
                                      : size_t(8);
         const size_t unit = std::lcm(std::lcm(std::lcm(type_block_bytes(L.gu_type),
@@ -3028,7 +3029,7 @@ void Engine::fill_expert_cache() {
     for (Layer& L : layers_) { L.gu_soa = false; L.d_soa = false; }
     const bool do_iq3_soa =
 #if !defined(STRATA_GPU_METAL)
-        kernels::iq3_soa_enabled() && !split_ && taken.size() == cands.size() &&
+        (kernels::iq3_soa_enabled() || kernels::iq2_soa_enabled()) && !split_ && taken.size() == cands.size() &&
         kernels::iq3_soa_dims_supported(n_embd_, n_ff_exp_);
 #else
         false;
@@ -3043,8 +3044,8 @@ void Engine::fill_expert_cache() {
         size_t max_gu2 = 0, max_dn = 0;
         for (const Layer& L : layers_) {
             if (!L.moe) continue;
-            if (!L.mixed() && kernels::iq3_soa_type_supported((int) L.gu_type)) max_gu2 = std::max(max_gu2, L.gu2());
-            if (kernels::iq3_soa_type_supported((int) L.d_type)) max_dn = std::max(max_dn, L.d_bytes);
+            if (!L.mixed() && kernels::moe_soa_type_supported((int) L.gu_type)) max_gu2 = std::max(max_gu2, L.gu2());
+            if (kernels::moe_soa_type_supported((int) L.d_type)) max_dn = std::max(max_dn, L.d_bytes);
         }
         soa_tmp_bytes = (size_t) kSoaBatch * std::max(max_gu2, max_dn);
         if (soa_tmp_bytes > 0) {
@@ -3066,8 +3067,8 @@ void Engine::fill_expert_cache() {
         while (tj < taken.size() && taken[tj].il == il) ++tj;
         const size_t n_in_layer = tj - ti;
         const bool layer_full = (n_in_layer == (size_t) n_expert_);
-        const bool want_gu_soa = d_soa_tmp && layer_full && !L.mixed() && kernels::iq3_soa_type_supported((int) L.gu_type);
-        const bool want_d_soa  = d_soa_tmp && layer_full && kernels::iq3_soa_type_supported((int) L.d_type);
+        const bool want_gu_soa = d_soa_tmp && layer_full && !L.mixed() && kernels::moe_soa_type_supported((int) L.gu_type);
+        const bool want_d_soa  = d_soa_tmp && layer_full && kernels::moe_soa_type_supported((int) L.d_type);
 
         // Assign contiguous slots for this layer
         uint8_t* const layer_base = exp_ + exp_at_;
@@ -4861,6 +4862,9 @@ void Engine::alloc() {
         h_mtp_r_ = (float*) hmalloc((size_t) streams() * n_embd_ * sizeof(float), "pinned memory");
         h_mtp_at_ = (long long*) hmalloc(2 * sizeof(long long), "pinned memory");
         d_mtp_at_ = (long long*) dmalloc(2 * sizeof(long long), "scratch");
+        h_dr_r_ = (float*) hmalloc((size_t) 8 * (size_t) std::max(1, streams()) * n_embd_ * sizeof(float), "pinned memory");
+        h_dr_at_ = (long long*) hmalloc(2 * sizeof(long long), "pinned memory");
+        d_dr_at_ = (long long*) dmalloc(2 * sizeof(long long), "scratch");
     }
 #if !defined(STRATA_GPU_METAL)
     kernels::dense_i8_tc_prewarm(st_);
@@ -11444,7 +11448,10 @@ void Engine::keep(int n) {
             pos_ -= from;
         }
     }
-    if (draft_) draft_rows(win_tok_, ahead_pos_ == pos_ && win_tok_[0] == ahead_tok_ ? 1 : 0, n);
+    if (draft_) {
+        const int dr_first = ahead_pos_ == pos_ && win_tok_[0] == ahead_tok_ ? 1 : 0;
+        if (!draft_rows_graphed(dr_first, n)) draft_rows(win_tok_, dr_first, n);
+    }
     on_keep(pos_, n);
     on_after_keep(pos_ + n);
     if (next_) next_->keep(n);
@@ -11505,6 +11512,69 @@ void Engine::draft_rows(const int32_t* tokens, int first, int n) {
     }
     copy2(hn_ + (size_t) n * e, hn_, n_embd_, nullptr, nullptr, 0, st_);
     ahead_pos_ = -1;
+}
+
+// Shale v0.3 Arch 3A-Plus (STRATA_MTP_GRAPH=1): keep()'s draft_rows() as one recording per (first, n), replayed with
+// the embeddings in h_dr_r_ and {pos, turn} in h_dr_at_ (the launches read their positions from at_).  False: the
+// caller runs draft_rows() as before.
+bool Engine::draft_rows_graphed(int first, int n) {
+#if defined(STRATA_GPU_METAL)
+    (void) first, (void) n;
+    return false;
+#else
+    if (opt_.dump || !draft_ || !mtp_graph_enabled() || !decode_graph_sm75() || !h_dr_r_ || !h_dr_at_ || !d_dr_at_ ||
+        !all_cached() || first >= n || n > 8 || layers_.size() <= (size_t) n_layer_ || layers_[(size_t) n_layer_].card != 1)
+        return false;
+    const int m = n - first;
+    for (int t = first; t < n; ++t)
+        if (win_tok_[t] < 0 || win_tok_[t] >= n_vocab_ || image_at(pos_ + t)) return false;
+    if (!draft_rows_graph_ok(first, n)) return false;
+    if (!ev_dr_) {
+        cudaEvent_t ev = nullptr;
+        ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+        ev_dr_ = ev;
+    } else {
+        ck(cudaEventSynchronize((cudaEvent_t) ev_dr_), "draft rows");
+    }
+    const size_t e = (size_t) n_embd_;
+    for (int t = 0; t < m; ++t) input(win_tok_[first + t], pos_ + first + t, h_dr_r_ + (size_t) t * e);
+    h_dr_at_[0] = pos_ + first;
+    h_dr_at_[1] = turn(pos_ + first);
+    const std::vector<int> key{INT_MIN + 2, first, n, head_key(n_layer_, m), (prompt_lent_ || work_lent_) ? 1 : 0};
+    void*& g = passes_[key];
+    if (!g) {
+        struct PtrSwap {
+            long long*& dev_at;
+            long long* old_dev_at;
+            float*& hr;
+            float* old_hr;
+            long long*& hat;
+            long long* old_hat;
+            ~PtrSwap() {
+                dev_at = old_dev_at;
+                hr = old_hr;
+                hat = old_hat;
+            }
+        } ptr_swap{at_, at_, h_r_, h_r_, h_at_, h_at_};
+        at_ = d_dr_at_;
+        h_r_ = h_dr_r_;
+        h_at_ = h_dr_at_;
+        g = record([&] {
+            ck(cudaMemcpyAsync(at_, h_at_, 2 * sizeof(long long), cudaMemcpyHostToDevice, cs(st_)), "draft rows at");
+            draft_rows(win_tok_, first, n);
+        });
+        if (!g) {   // run unrecorded (record()'s run_direct()): done, nothing to launch
+            ck(cudaEventRecord((cudaEvent_t) ev_dr_, cs(st_)), "draft rows");
+            ahead_pos_ = -1;
+            return true;
+        }
+    }
+    on_graph_launch();
+    ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), "draft rows graph");
+    ck(cudaEventRecord((cudaEvent_t) ev_dr_, cs(st_)), "draft rows");
+    ahead_pos_ = -1;
+    return true;
+#endif
 }
 
 // One token through the draft block, at pos() + i.  The first token's row is then what draft_rows() would leave

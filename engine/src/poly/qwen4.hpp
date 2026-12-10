@@ -61,6 +61,7 @@ protected:
     int draft_h_floats() const override { return hc_dim_; }
     bool draft_h_from_residual() const override { return true; }
     void draft_rows(const int32_t* tokens, int first, int n) override;
+    bool draft_rows_graph_ok(int first, int n) override;
     void draft_step(int32_t token, int i) override;
     bool draft_step_picks(int32_t token, int i, Likeliest* out) override;
     size_t recurrent_floats() const override;

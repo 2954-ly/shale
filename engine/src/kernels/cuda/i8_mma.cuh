@@ -531,54 +531,101 @@ __global__ void __launch_bounds__(I8M_NT) i8m_quantize4_kernel(const float* __re
     }
 }
 
-// Tile-Local Slice-First True SoA loader for Prefill int8 TC path (T=21 IQ3_S, T=18 IQ3_XXS; SOA_MODE=1 GateUp, 2 Down).
+// Tile-Local Slice-First True SoA loader for Prefill int8 TC path (T in {21, 18, 16, 17, 22}; SOA_MODE=1 GateUp, 2 Down).
 // Produces bit-identical wraw[] to i8_load<T>() on AoS, with 4B/8B aligned global loads!
 template <int T, int SOA_MODE>
-__device__ __forceinline__ void i8_load_soa(const uint8_t* mat, int row, int S_, int ib, uint32_t (&r)[I8NR<T>]) {
-    static_assert((T == 21 || T == 18) && (SOA_MODE == 1 || SOA_MODE == 2));
+__device__ __forceinline__ void i8_load_soa(const uint8_t* mat, int row, int S_, int ib, int n_out, uint32_t (&r)[I8NR<T>]) {
+    static_assert(strata::kernels::moe_soa_type_any(T) && (SOA_MODE == 1 || SOA_MODE == 2));
     const int half = ib & 1;
     if constexpr (SOA_MODE == 1) {
         using TileT = typename std::conditional<T == 21, strata::kernels::GateUpSoaTile16_IQ3S,
-                                                         strata::kernels::GateUpSoaTile16_IQ3XXS>::type;
-        const int is_up = (row >= 512) ? 1 : 0;
-        const int r_ff  = row & 511;
+                      typename std::conditional<T == 18, strata::kernels::GateUpSoaTile16_IQ3XXS,
+                      typename std::conditional<T == 16, strata::kernels::GateUpSoaTile16_IQ2XXS,
+                      typename std::conditional<T == 17, strata::kernels::GateUpSoaTile16_IQ2XS,
+                                                         strata::kernels::GateUpSoaTile16_IQ2S>::type>::type>::type>::type;
+        const int n_ff  = n_out >> 1;
+        const int is_up = (row >= n_ff) ? 1 : 0;
+        const int r_ff  = row - (is_up ? n_ff : 0);
         const int tile_idx = (r_ff >> 6) * 8 + is_up * 4 + ((r_ff >> 4) & 3);
         const int lr    = r_ff & 15;
         const int lane  = S_ * 4 + (ib >> 1);
         const int ti    = lr * 32 + lane;
         const TileT* Tile = reinterpret_cast<const TileT*>(mat) + tile_idx;
-        const uint2 qv2 = reinterpret_cast<const uint2*>(Tile->qs)[ti * 2 + half];
-        r[0] = qv2.x;
-        r[1] = qv2.y;
         if constexpr (T == 21) {
+            const uint2 qv2 = reinterpret_cast<const uint2*>(Tile->qs)[ti * 2 + half];
+            r[0] = qv2.x;
+            r[1] = qv2.y;
             r[2] = Tile->signs[ti * 2 + half];
             r[3] = Tile->d[lr * 8 + S_];
             r[4] = (Tile->qh[ti] >> (8 * half)) & 0xFFu;
             r[5] = Tile->scales[ti];
-        } else {
+        } else if constexpr (T == 18) {
+            const uint2 qv2 = reinterpret_cast<const uint2*>(Tile->qs)[ti * 2 + half];
+            r[0] = qv2.x;
+            r[1] = qv2.y;
             r[2] = Tile->ss[ti * 2 + half];
             r[3] = Tile->d[lr * 8 + S_];
+        } else if constexpr (T == 16) {
+            const uint2 qv2 = reinterpret_cast<const uint2*>(Tile->qs)[ti * 2 + half];
+            r[0] = qv2.x;
+            r[1] = qv2.y;
+            r[2] = Tile->d[lr * 8 + S_];
+        } else if constexpr (T == 17) {
+            const uint2 qv2 = reinterpret_cast<const uint2*>(Tile->qs)[ti * 2 + half];
+            r[0] = qv2.x;
+            r[1] = qv2.y;
+            r[2] = Tile->d[lr * 8 + S_];
+            r[3] = (Tile->scales[ti] >> (8 * half)) & 0xFFu;
+        } else {
+            r[0] = Tile->qs[ti * 2 + half];
+            r[1] = Tile->signs[ti * 2 + half];
+            r[2] = Tile->d[lr * 8 + S_];
+            r[3] = (Tile->qh[ti] >> (8 * half)) & 0xFFu;
+            r[4] = (Tile->scales[ti] >> (8 * half)) & 0xFFu;
         }
     } else {
         using TileT = typename std::conditional<T == 21, strata::kernels::DownSlice8Tile64_IQ3S,
-                                                         strata::kernels::DownSlice8Tile64_IQ3XXS>::type;
+                      typename std::conditional<T == 18, strata::kernels::DownSlice8Tile64_IQ3XXS,
+                      typename std::conditional<T == 16, strata::kernels::DownSlice8Tile64_IQ2XXS,
+                      typename std::conditional<T == 17, strata::kernels::DownSlice8Tile64_IQ2XS,
+                                                         strata::kernels::DownSlice8Tile64_IQ2S>::type>::type>::type>::type;
         const int s8   = S_ * 4 + (ib >> 1);
         const int t64  = row >> 6;
         const int lr64 = row & 63;
         const TileT* dn_slices = reinterpret_cast<const TileT*>(mat);
         const uint16_t* dn_d   = reinterpret_cast<const uint16_t*>(dn_slices + 8 * 32);
         const TileT* Tile = dn_slices + s8 * 32 + t64;
-        const uint2 qv2 = reinterpret_cast<const uint2*>(Tile->qs)[lr64 * 2 + half];
-        r[0] = qv2.x;
-        r[1] = qv2.y;
         if constexpr (T == 21) {
+            const uint2 qv2 = reinterpret_cast<const uint2*>(Tile->qs)[lr64 * 2 + half];
+            r[0] = qv2.x;
+            r[1] = qv2.y;
             r[2] = Tile->signs[lr64 * 2 + half];
-            r[3] = dn_d[S_ * 2048 + row];
+            r[3] = dn_d[S_ * n_out + row];
             r[4] = (Tile->qh[lr64] >> (8 * half)) & 0xFFu;
             r[5] = Tile->scales[lr64];
-        } else {
+        } else if constexpr (T == 18) {
+            const uint2 qv2 = reinterpret_cast<const uint2*>(Tile->qs)[lr64 * 2 + half];
+            r[0] = qv2.x;
+            r[1] = qv2.y;
             r[2] = Tile->ss[lr64 * 2 + half];
-            r[3] = dn_d[S_ * 2048 + row];
+            r[3] = dn_d[S_ * n_out + row];
+        } else if constexpr (T == 16) {
+            const uint2 qv2 = reinterpret_cast<const uint2*>(Tile->qs)[lr64 * 2 + half];
+            r[0] = qv2.x;
+            r[1] = qv2.y;
+            r[2] = dn_d[S_ * n_out + row];
+        } else if constexpr (T == 17) {
+            const uint2 qv2 = reinterpret_cast<const uint2*>(Tile->qs)[lr64 * 2 + half];
+            r[0] = qv2.x;
+            r[1] = qv2.y;
+            r[2] = dn_d[S_ * n_out + row];
+            r[3] = (Tile->scales[lr64] >> (8 * half)) & 0xFFu;
+        } else {
+            r[0] = Tile->qs[lr64 * 2 + half];
+            r[1] = Tile->signs[lr64 * 2 + half];
+            r[2] = dn_d[S_ * n_out + row];
+            r[3] = (Tile->qh[lr64] >> (8 * half)) & 0xFFu;
+            r[4] = (Tile->scales[lr64] >> (8 * half)) & 0xFFu;
         }
     }
 }
@@ -737,7 +784,7 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR, SM75_COMPACT)) i8m_kern
                 const int S_ = S;
                 const uint32_t row_off_ = row_off;
 #endif
-                if constexpr (SOA_MODE != 0 && (T == 21 || T == 18)) i8_load_soa<T, SOA_MODE>(mat, n0 + wr, S_, ib, wraw[part]);
+                if constexpr (SOA_MODE != 0 && strata::kernels::moe_soa_type_any(T)) i8_load_soa<T, SOA_MODE>(mat, n0 + wr, S_, ib, n_out, wraw[part]);
                 else if constexpr (T == 11) i8m_q3k_load(blob + row_off_, S_, ib, wraw[part]);
                 else if constexpr (T == 10) i8m_q2k_load(blob + row_off_, S_, ib, wraw[part]);
                 else if constexpr (T == 8) i8m_q8_load(blob + row_off_, S_, ib, wraw[part]);

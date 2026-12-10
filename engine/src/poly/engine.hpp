@@ -1345,6 +1345,15 @@ protected:
     float* h_mtp_r_ = nullptr;         ///< dedicated pinned single-row embed buffer for 1-step MTP graph
     long long* h_mtp_at_ = nullptr;    ///< dedicated pinned {pos, turn} for 1-step MTP graph
     long long* d_mtp_at_ = nullptr;    ///< dedicated card {pos, turn} for 1-step MTP graph
+    // Shale v0.3 Arch 3A-Plus: keep()'s draft-block row update (draft_rows()) replayed as a CUDA Graph.
+    float* h_dr_r_ = nullptr;          ///< dedicated pinned embed rows (<= 8) for the draft_rows graph
+    long long* h_dr_at_ = nullptr;     ///< dedicated pinned {pos, turn} for the draft_rows graph
+    long long* d_dr_at_ = nullptr;     ///< dedicated card {pos, turn} for the draft_rows graph
+    void* ev_dr_ = nullptr;            ///< the last draft_rows graph launch (h_dr_* reusable once it passed)
+    /// Whether the family can replay draft_rows(first, n) from a recording (a single chunk whose launches read
+    /// their positions from at_); applies any host-side bookkeeping draft_rows() would do.  Default: no.
+    virtual bool draft_rows_graph_ok(int first, int n) { (void) first, (void) n; return false; }
+    bool draft_rows_graphed(int first, int n);
     float* hn_ = nullptr;
     Likeliest* h_guess_ = nullptr;   ///< a guess and its probability, pinned
     int32_t win_tok_[8] = {};           ///< the window's tokens, for keep()
