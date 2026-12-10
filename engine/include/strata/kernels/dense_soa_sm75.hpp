@@ -77,4 +77,40 @@ bool dense_soa32_mmvq(int ty, const void* w_soa, const void* x_q8_1, float* y,
 bool dense_soa32_dequant_f16(int ty, const void* w_soa, int n_in, int n_out,
                              uint16_t* dst_f16, void* stream);
 
+// ---- Shale v0.3 Architecture 5C: Universal 0 B-padding Dual-Plane SoA for Q8_0 (ty == 8) ----
+// Layout (exact same size as AoS: n_out * (n_in / 32) * 34 B, 0 B padding, works for ANY n_out >= 1, n_in % 256 == 0):
+//   Plane 0 (offset 0):                   int8_t   qs[n_out][n_in]       (256-byte aligned per row, LDG.E.EF.128 coalesced)
+//   Plane 1 (offset size_t(n_out)*n_in):  uint16_t d[n_out][n_in / 32]   (16-byte aligned per row)
+#if defined(__CUDACC__)
+#define STRATA_Q8_SOA_HD __host__ __device__
+#else
+#define STRATA_Q8_SOA_HD
+#endif
+
+STRATA_Q8_SOA_HD inline constexpr bool q8_dense_soa_dims_supported(int ty, int n_in, int n_out) {
+    return ty == 8 && n_in > 0 && (n_in % 256) == 0 && n_out > 0;
+}
+
+#undef STRATA_Q8_SOA_HD
+
+/// STRATA_Q8_DENSE_SOA=1 (default ON on sm_75+; set =0 to stay 100% on original AoS Q8_0 path).
+bool q8_dense_soa_enabled();
+
+/// GPU in-place repack AoS Q8_0 -> Dual-Plane SoA (0 B padding), requires matrix bytes <= scratch_bytes.
+bool q8_dense_soa_repack_inplace(void* d_weights, int n_in, int n_out,
+                                 void* d_scratch, size_t scratch_bytes, void* stream);
+
+/// Decode MMVQ (M = 1..8) reading Dual-Plane SoA Q8_0 weights with LDG.E.EF.128 + IDP.4A.
+bool dense_q8_soa_mmvq(const void* w_soa, const void* x_q8_1, float* y,
+                       int n_in, int n_out, int ncols, void* stream);
+
+/// Paired Decode MMVQ (M = 1..8) reading two Dual-Plane SoA Q8_0 matrices with shared SMEM x_q8_1 (e.g. shexp gate+up).
+bool dense_q8_soa_mmvq_pair(const void* w1_soa, const void* w2_soa, const void* x_q8_1,
+                            float* y1, float* y2, int n_in, int n_out1, int n_out2,
+                            int ncols, void* stream);
+
+/// Fallback FP16 dequant from Dual-Plane SoA Q8_0 weights.
+bool dense_q8_soa_dequant_f16(const void* w_soa, int n_in, int n_out,
+                              uint16_t* dst_f16, void* stream);
+
 }  // namespace strata::kernels

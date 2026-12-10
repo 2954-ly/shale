@@ -1254,6 +1254,7 @@ protected:
     void* dense_soa_scratch_ = nullptr;            ///< transient <= 24 MiB GPU scratch for load-time in-place SoA repack
     size_t dense_soa_scratch_bytes_ = 0;
     int dense_soa_repacked_ = 0;
+    int q8_dense_soa_repacked_ = 0;
     Dev draft_head_;                 ///< --draft-vocab-file: output_'s selected rows, gathered once (empty: use output_)
     std::vector<int32_t> draft_ids_;  ///< compact draft-head row -> real token id
     int32_t* draft_ids_dev_ = nullptr;///< the same ids on the card, only for gather_rows() at load

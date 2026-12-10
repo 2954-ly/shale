@@ -165,7 +165,7 @@ void q4_swiglu_clamp_q8_1(const float* gate, const float* up, void* q8, int n, i
 bool q4_gr_down_silu_quant(int w_type, const void* w, const void* xn_xq, const float* xn_f32,
                            float* lo, void* lo_xq, float* inject, unsigned* q8_cnt,
                            int hc_dim, int hc_lr, int hc, bool has_inject, int rows, void* stream,
-                           float* part_scratch = nullptr);
+                           float* part_scratch = nullptr, bool w_soa = false);
 
 /// Fused GR up GEMV + sigmoid gate + stream mean + optional Q8_1 quantization of mixed (rows in 1..8).
 /// Eliminates the [rows, hc * n_embd] gr_gate_ DRAM round-trip and separate gate_mean launch.
@@ -175,7 +175,7 @@ bool q4_gr_down_silu_quant(int w_type, const void* w, const void* xn_xq, const f
 /// Returns false (nothing launched) if the weight type or geometry is outside the fused fast path.
 bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, const float* lo_f32,
                               const float* xn, float* mixed, void* mixed_xq, unsigned* q8_cnt,
-                              int n_embd, int hc, int hc_lr, int rows, void* stream);
+                              int n_embd, int hc, int hc_lr, int rows, void* stream, bool w_soa = false);
 
 /// Fused MoE combine + GR tail write + optional DFlash2 HC mean tap:
 ///   1) fo_i = fo[t, i] * sigmoid(sg[t]) + sum_k (w[t,k] * down_scale[ids[t,k]]) * d[t,k,i]

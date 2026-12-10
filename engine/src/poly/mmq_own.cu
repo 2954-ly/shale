@@ -507,6 +507,8 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
             if (r <= 0) continue;
             if (soa_mode == 3)
                 kernels::dense_soa32_dequant_f16(ggml_type, (const char*) w + (size_t) e * stride, (int) w_cols, (int) w_rows, (uint16_t*) c.dq, stream);
+            else if (soa_mode == 4)
+                kernels::dense_q8_soa_dequant_f16((const char*) w + (size_t) e * stride, (int) w_cols, (int) w_rows, (uint16_t*) c.dq, stream);
             else if (soa_mode != 0)
                 kernels::iq3_soa_dequant_f16(ggml_type, (const char*) w + (size_t) e * stride, soa_mode, values, (uint16_t*) c.dq, stream);
             else

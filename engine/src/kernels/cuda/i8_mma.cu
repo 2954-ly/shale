@@ -112,6 +112,10 @@ bool gemm_iq_i8_grouped(int ty, const void* W, size_t mat_bytes, int n_out, int 
         if (ty == 23) return i8m_launch_type<23, 3>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy);
         return false;
     }
+    if (soa_mode == 4) {
+        if (ty == 8) return i8m_launch_type<8, 4>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy);
+        return false;
+    }
     switch (ty) {
 #define STRATA_I8M_CASE(T) \
         case T: \

@@ -1024,17 +1024,19 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
     bool down_done = false;
     if (n >= 1 && n <= 8 && gr_q8_cnt_) {
         void* const dst_lo_q8 = q_up ? gr_lo_q8_ : nullptr;
-        if (w.down_inject.p && w.down_inject.soa == 0 && w.down_inject.scale == 1.0f && (!q_up || dst_lo_q8)) {
+        if (w.down_inject.p && (w.down_inject.soa == 0 || w.down_inject.soa == 2) && w.down_inject.scale == 1.0f && (!q_up || dst_lo_q8)) {
             down_done = q4_gr_down_silu_quant((int) w.down_inject.type, w.down_inject.p,
                                               q_first ? q8_ : nullptr, gr_xn_,
                                               gr_lo_, dst_lo_q8, out_inj, gr_q8_cnt_,
-                                              hc_dim_, hc_lr_, hc_, true, n, st_, gr_gate_);
+                                              hc_dim_, hc_lr_, hc_, true, n, st_, gr_gate_,
+                                              w.down_inject.soa == 2);
             if (down_done) lo_xq_buf = dst_lo_q8;
-        } else if (!w.down_inject.p && w.down.p && w.down.soa == 0 && !w.inject.p && w.down.scale == 1.0f && (!q_up || dst_lo_q8)) {
+        } else if (!w.down_inject.p && w.down.p && (w.down.soa == 0 || w.down.soa == 2) && !w.inject.p && w.down.scale == 1.0f && (!q_up || dst_lo_q8)) {
             down_done = q4_gr_down_silu_quant((int) w.down.type, w.down.p,
                                               q_first ? q8_ : nullptr, gr_xn_,
                                               gr_lo_, dst_lo_q8, nullptr, gr_q8_cnt_,
-                                              hc_dim_, hc_lr_, hc_, false, n, st_, gr_gate_);
+                                              hc_dim_, hc_lr_, hc_, false, n, st_, gr_gate_,
+                                              w.down.soa == 2);
             if (down_done) lo_xq_buf = dst_lo_q8;
         }
     }
@@ -1053,9 +1055,9 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
     }
 
 #if !defined(STRATA_GPU_METAL)
-    if (n >= 1 && n <= 8 && w.up.p && w.up.soa == 0 && w.up.scale == 1.0f &&
+    if (n >= 1 && n <= 8 && w.up.p && (w.up.soa == 0 || w.up.soa == 2) && w.up.scale == 1.0f &&
         q4_gr_up_gate_mean_quant((int) w.up.type, w.up.p, lo_xq_buf, gr_lo_, gr_xn_, out_mixed, out_xq, gr_q8_cnt_,
-                                 n_embd_, hc_, hc_lr_, n, st_)) {
+                                 n_embd_, hc_, hc_lr_, n, st_, w.up.soa == 2)) {
         return;
     }
 #else

@@ -295,6 +295,14 @@ __device__ __forceinline__ void i8m_q8_load(I8P row, int S, int ib, uint32_t (&r
     for (int k = 0; k < 8; ++k) r[k] = q[k];
     r[8] = i8_ld16(b);
 }
+__device__ __forceinline__ void i8m_q8_soa_load(const uint8_t* mat, int row, int n_out, int K, int S, int ib, uint32_t (&r)[9]) {
+    const uint4* qp = reinterpret_cast<const uint4*>(mat + (size_t) row * (size_t) K + (size_t) S * 256u + (size_t) ib * 32u);
+    const uint4 q0 = qp[0], q1 = qp[1];
+    r[0] = q0.x; r[1] = q0.y; r[2] = q0.z; r[3] = q0.w;
+    r[4] = q1.x; r[5] = q1.y; r[6] = q1.z; r[7] = q1.w;
+    const uint16_t* dp = reinterpret_cast<const uint16_t*>(mat + (size_t) n_out * (size_t) K);
+    r[8] = dp[(size_t) row * (size_t) (K >> 5) + (size_t) S * 8u + (size_t) ib];
+}
 __device__ __forceinline__ void i8m_q6k_load(I8P row, int S, int ib, uint32_t (&r)[18]) {
     I8P b = row + (size_t) S * 210;
     const int h = ib >> 2, k4 = ib & 3;
@@ -879,6 +887,7 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR, SM75_COMPACT)) i8m_kern
                 else if constexpr (SOA_MODE == 3 && strata::kernels::dense_soa32_kquant_type(T)) i8_load_dense_soa32<T>(mat, n0 + wr, S_, ib, K, wraw[part]);
                 else if constexpr (T == 11) i8m_q3k_load(blob + row_off_, S_, ib, wraw[part]);
                 else if constexpr (T == 10) i8m_q2k_load(blob + row_off_, S_, ib, wraw[part]);
+                else if constexpr (SOA_MODE == 4 && T == 8) i8m_q8_soa_load(mat, n0 + wr, n_out, K, S_, ib, wraw[part]);
                 else if constexpr (T == 8) i8m_q8_load(blob + row_off_, S_, ib, wraw[part]);
                 else if constexpr (T == 14) i8m_q6k_load(blob + row_off_, S_, ib, wraw[part]);
                 else if constexpr (T == 23) i8m_iq4xs_load(blob + row_off_, S_, ib, wraw[part]);

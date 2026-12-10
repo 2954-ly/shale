@@ -2757,12 +2757,21 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
     if (as_is) {
         h2d(d.p, home(*t).data(*t), bytes);
 #if !defined(STRATA_GPU_METAL)
-        if (dense_soa_scratch_ && name != "output.weight" &&
-            kernels::dense_soa32_dims_supported((int) type, (int) n_in, (int) n_out)) {
-            if (kernels::dense_soa32_repack_inplace((int) type, d.p, (int) n_in, (int) n_out,
-                                                    dense_soa_scratch_, dense_soa_scratch_bytes_, st_)) {
-                d.soa = 1;
-                ++dense_soa_repacked_;
+        if (dense_soa_scratch_ && name != "output.weight") {
+            if (kernels::dense_soa_enabled() &&
+                kernels::dense_soa32_dims_supported((int) type, (int) n_in, (int) n_out)) {
+                if (kernels::dense_soa32_repack_inplace((int) type, d.p, (int) n_in, (int) n_out,
+                                                        dense_soa_scratch_, dense_soa_scratch_bytes_, st_)) {
+                    d.soa = 1;
+                    ++dense_soa_repacked_;
+                }
+            } else if (kernels::q8_dense_soa_enabled() &&
+                       kernels::q8_dense_soa_dims_supported((int) type, (int) n_in, (int) n_out)) {
+                if (kernels::q8_dense_soa_repack_inplace(d.p, (int) n_in, (int) n_out,
+                                                         dense_soa_scratch_, dense_soa_scratch_bytes_, st_)) {
+                    d.soa = 2;
+                    ++q8_dense_soa_repacked_;
+                }
             }
         }
 #endif
@@ -4393,7 +4402,7 @@ void Engine::load(const Options& o) {
             dense_ = (uint8_t*) dmalloc(dense_bytes_ + 256, "the dense weights");
             zero_vram(dense_, dense_bytes_ + 256);   // between the tensors: kTail
 #if !defined(STRATA_GPU_METAL)
-            if (kernels::dense_soa_enabled()) {
+            if (kernels::dense_soa_enabled() || kernels::q8_dense_soa_enabled()) {
                 dense_soa_scratch_bytes_ = size_t(24) << 20;
                 dense_soa_scratch_ = dmalloc(dense_soa_scratch_bytes_, "dense soa scratch");
             }
@@ -4445,10 +4454,10 @@ void Engine::load(const Options& o) {
         ck(cudaStreamSynchronize(cs(st_)), "dense soa output repack");
         cudaFree(tmp);
     }
-    if (dense_soa_repacked_ > 0) {
-        std::fprintf(stderr, "strata-poly: Arch 5A STRATA_DENSE_SOA=1 repacked %d dense K-quant/IQ4_XS matrices "
-                             "(output.soa=%d, 0 B padding, <=24 MiB transient scratch)\n",
-                     dense_soa_repacked_, (int) output_.soa);
+    if (dense_soa_repacked_ > 0 || q8_dense_soa_repacked_ > 0) {
+        std::fprintf(stderr, "strata-poly: Arch 5A/5C repacked %d K-quant/IQ4_XS (output.soa=%d) + %d Q8_0 Dual-Plane SoA matrices "
+                             "(0 B padding, <=24 MiB transient scratch)\n",
+                     dense_soa_repacked_, (int) output_.soa, q8_dense_soa_repacked_);
     }
 #endif
     if (!opt_.profile.empty()) read_profile(opt_.profile, (int) layers_.size(), n_expert_, prior_);
@@ -5918,6 +5927,16 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
         gemv_pair(w1.type == kTypeBF16 ? 1 : 0, w1.p, w2.p, x, y1, y2, w1.n_in, w1.n_out, w2.n_out, n, st_);
         return;
     }
+    if (n >= 1 && n <= 8 && w1.soa == 2 && w2.soa == 2 && w1.type == 8u && w2.type == 8u &&
+        w1.n_in == w2.n_in && w1.scale == 1.0f && w2.scale == 1.0f && !(mmq_ && n >= kStageRows)) {
+        const void* qin = xq;
+        if (!qin && (w1.n_in % 32) == 0) {
+            kernels::native_quantize_q8_1(x, q8_, w1.n_in * n, 1, st_);
+            qin = q8_;
+        }
+        if (qin && kernels::dense_q8_soa_mmvq_pair(w1.p, w2.p, qin, y1, y2, w1.n_in, w1.n_out, w2.n_out, n, st_))
+            return;
+    }
     const bool pair = xq && n >= 2 && n <= 8 && w1.soa == 0 && w2.soa == 0 && w1.type == w2.type && w1.n_in == w2.n_in &&
                       w1.scale == 1.0f && w2.scale == 1.0f && !(mmq_ && n >= kStageRows);
     if (pair && kernels::native_mmvq_pair((int) w1.type, w1.p, w2.p, xq, y1, y2, w1.n_in, w1.n_out, n, st_, w2.n_out))
@@ -5995,7 +6014,7 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         const bool guard = half_sum_guard_ && Mmq::half_sums((int) w.type);
         if (!guard && xq_is_half && xq && mm_rows_active(w.n_in)) {
             mmq_->mul(w.p, (int) w.type, w.n_out, w.n_in, 0, 1, xq, nullptr, nullptr, n, n, y, w.n_out, st_, nullptr,
-                      w.soa == 1 ? 3 : 0);
+                      w.soa == 1 ? 3 : w.soa == 2 ? 4 : 0);
             return;
         }
         float* xs = const_cast<float*>(x);
@@ -6003,7 +6022,7 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         Mmq::quantize(x, nullptr, mqx_, (int) w.type, w.n_in, w.n_in, n, st_);
         if (guard) scale_rows(xs, w.n_in, w.n_in, n, nullptr, hf_, false, st_);
         mmq_->mul(w.p, (int) w.type, w.n_out, w.n_in, 0, 1, mqx_, nullptr, nullptr, n, n, y, w.n_out, st_, nullptr,
-                  w.soa == 1 ? 3 : 0);
+                  w.soa == 1 ? 3 : w.soa == 2 ? 4 : 0);
         if (guard) scale_rows(y, w.n_out, w.n_out, n, nullptr, hf_, false, st_);
         return;
     }
@@ -6020,6 +6039,8 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         float* y_at = y + (size_t) at * w.n_out;
 #if !defined(STRATA_GPU_METAL)
         if (w.soa == 1 && kernels::dense_soa32_mmvq((int) w.type, w.p, x_at, y_at, w.n_in, w.n_out, chunk, st_))
+            continue;
+        if (w.soa == 2 && kernels::dense_q8_soa_mmvq(w.p, x_at, y_at, w.n_in, w.n_out, chunk, st_))
             continue;
 #endif
         kernels::native_mmvq((int) w.type, w.p, x_at, y_at, w.n_in, w.n_out, chunk, st_);
