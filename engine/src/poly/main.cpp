@@ -775,6 +775,45 @@ struct Session {
         const bool card_picks =
             Sampler::greedy(s) && !follow && !reads_logits &&
             (card_picks_all || !engine.drafts() || engine.guesses_at_once());
+        const bool has_penalty = s.penalty_last_n != 0 &&
+                                 (s.penalty_repeat != 1.f || s.penalty_freq != 0.f || s.penalty_present != 0.f);
+        const bool card_sample = !card_picks && !follow && !reads_logits && s.temperature > 0.f &&
+                                 engine.gpu_sample_ready();
+        std::vector<int32_t> pen_ids_buf, pen_cnt_buf;
+        std::unordered_map<int32_t, int> pen_seen;
+        auto arm_gpu_sample = [&](int n_rows) -> bool {
+            if (!card_sample || n_rows < 1 || n_rows > 8) return false;
+            if (has_penalty && n_rows > 1) return false;   // exact per-row sliding history fallback
+            strata::kernels::GpuSampleParams gp{};
+            gp.temperature = s.temperature;
+            gp.top_p = s.top_p;
+            gp.min_p = s.min_p;
+            gp.top_k = s.top_k;
+            gp.penalty_repeat = s.penalty_repeat;
+            gp.penalty_freq = s.penalty_freq;
+            gp.penalty_present = s.penalty_present;
+            std::uniform_real_distribution<float> udist(0.0f, 1.0f);
+            for (int i = 0; i < n_rows; ++i) gp.u[i] = udist(rng);
+            if (has_penalty) {
+                const size_t n = s.penalty_last_n < 0 ? history.size() : std::min(history.size(), (size_t) s.penalty_last_n);
+                pen_seen.clear();
+                for (size_t i = history.size() - n; i < history.size(); ++i) {
+                    const int32_t id = history[i];
+                    if (id >= 0 && id < engine.n_vocab()) ++pen_seen[id];
+                }
+                if (pen_seen.size() > 2048) return false;
+                pen_ids_buf.clear(); pen_cnt_buf.clear();
+                for (const auto& [id, c] : pen_seen) {
+                    pen_ids_buf.push_back(id);
+                    pen_cnt_buf.push_back(c);
+                }
+                gp.pen_ids = pen_ids_buf.data();
+                gp.pen_cnt = pen_cnt_buf.data();
+                gp.n_pen = (int) pen_ids_buf.size();
+            }
+            engine.eval_sample(gp);
+            return true;
+        };
         if (max_new > 0) {
             int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
             float dp[strata::spec::DraftPolicy::kMaxT];
@@ -874,9 +913,11 @@ struct Session {
                 if (use.t == 1) {
                     engine.clear_fused_draft();
                     if (card_picks) engine.eval_picks();
+                    else (void) arm_gpu_sample(1);
                     engine.eval(&t, 1, true);
                     kept.read(&t, 1);
-                    t = card_picks ? engine.picked(0) : pick(engine.logits());
+                    t = card_picks ? engine.picked(0)
+                                   : (engine.has_sampled(0) ? engine.sampled(0) : pick(engine.logits()));
                     policy.observe(false, 1, 0, 0, count(1, 1));
                     continue;
                 }
@@ -888,15 +929,21 @@ struct Session {
                         engine.pos() + use.t + engine.draft_block_cap() <= engine.max_context() &&
                         r.produced + use.t < max_new)
                         engine.fuse_draft_next();
+                } else {
+                    (void) arm_gpu_sample(use.t);
                 }
                 engine.window(w, use.t);
                 // logits_of(i) is what follows w[i].  A guess that is what was picked has been through the model
                 // already; the token an answer ends with is shown and never fed, as without guesses.
                 int right = 0;
                 bool more = true;
-                t = card_picks ? engine.picked(0) : pick(engine.logits_of(0));
-                while (right < use.t - 1 && t == w[right + 1] && (more = show(t)))
-                    t = card_picks ? engine.picked(++right) : pick(engine.logits_of(++right));
+                t = card_picks ? engine.picked(0)
+                               : (engine.has_sampled(0) ? engine.sampled(0) : pick(engine.logits_of(0)));
+                while (right < use.t - 1 && t == w[right + 1] && (more = show(t))) {
+                    ++right;
+                    t = card_picks ? engine.picked(right)
+                                   : (engine.has_sampled(right) ? engine.sampled(right) : pick(engine.logits_of(right)));
+                }
                 engine.keep(right + 1);
                 kept.read(w, right + 1);
                 r.guessed += use.t - 1;

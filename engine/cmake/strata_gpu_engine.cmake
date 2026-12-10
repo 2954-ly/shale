@@ -99,6 +99,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/i8_mma.cu
                           src/kernels/cuda/iq3_soa_moe.cu
                           src/kernels/cuda/dense_soa_sm75.cu
+                          src/kernels/cuda/gpu_sample_sm75.cu
                           src/kernels/cuda/rdna_gr.cu
                           src/kernels/cuda/rdna_mmvq.cu
                           src/kernels/cuda/megakernel_gdn.cu

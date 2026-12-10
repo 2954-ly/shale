@@ -15,6 +15,7 @@
 #pragma once
 
 #include "cpu_experts.hpp"
+#include "strata/kernels/gpu_sample_sm75.hpp"
 #include "strata/kernels/lmhead_prune_sm75.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
@@ -418,6 +419,25 @@ public:
     void eval_picks() {
         if (next_) next_->eval_picks();
         else eval_picks_ = true;
+    }
+    /// Arch 5B: Arm GPU-side T > 0 full-vocabulary sampling for the next eval(n=1) or window().
+    /// Eliminates the multi-MB PCIe D2H logits copy and CPU vocabulary scan (copies <= 32 B D2H).
+    bool gpu_sample_ready() const { return next_ ? next_->gpu_sample_ready() : gpu_sample_.ready; }
+    void eval_sample(const kernels::GpuSampleParams& params) {
+        if (next_) {
+            next_->eval_sample(params);
+        } else {
+            eval_sample_ = true;
+            eval_sample_params_ = params;
+        }
+    }
+    bool has_sampled(int i) const {
+        if (next_) return next_->has_sampled(i);
+        return sampled_ok_ && i >= 0 && i < sampled_n_ && gpu_sample_.h_sampled && gpu_sample_.h_sampled[i] >= 0;
+    }
+    int32_t sampled(int i) const {
+        if (next_) return next_->sampled(i);
+        return gpu_sample_.h_sampled[i];
     }
     void keep(int n);
 
@@ -1251,6 +1271,11 @@ protected:
     std::vector<Layer> layers_;   ///< the model's, and after them the draft block
     Dev out_norm_, output_;
     kernels::LmHeadPruneSm75State lmhead_prune_;   ///< opt-in sm_75 exact Split-3/3 pruned LM Head (STRATA_LMHEAD_PRUNE_SM75)
+    kernels::GpuSampleState gpu_sample_;           ///< Arch 5B: GPU T > 0 full-vocab sampler (STRATA_GPU_SAMPLE=1)
+    bool eval_sample_ = false;
+    bool sampled_ok_ = false;
+    int sampled_n_ = 0;
+    kernels::GpuSampleParams eval_sample_params_{};
     void* dense_soa_scratch_ = nullptr;            ///< transient <= 24 MiB GPU scratch for load-time in-place SoA repack
     size_t dense_soa_scratch_bytes_ = 0;
     int dense_soa_repacked_ = 0;

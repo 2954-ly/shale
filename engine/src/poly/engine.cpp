@@ -958,6 +958,7 @@ Engine::~Engine() {
     next_.reset();
     OnCard here(device_, split_);
     kernels::lmhead_prune_sm75_destroy(&lmhead_prune_);
+    kernels::gpu_sample_sm75_free(&gpu_sample_);
     map_quit_.store(true);
     if (mapper_.joinable()) mapper_.join();
     {
@@ -4440,6 +4441,13 @@ void Engine::load(const Options& o) {
         n_embd_ == 2048 && (n_vocab_ & 15) == 0 && output_.scale == 1.0f) {
         kernels::lmhead_prune_sm75_init(&lmhead_prune_, output_.p, (int) n_vocab_, (int) n_embd_, st_);
     }
+#if !defined(STRATA_GPU_METAL)
+    if (!next_ && kernels::gpu_sample_enabled() && output_.p) {
+        if (kernels::gpu_sample_sm75_init(&gpu_sample_, std::min(8, std::max(1, opt_.window)))) {
+            std::fprintf(stderr, "strata-poly: Arch 5B STRATA_GPU_SAMPLE=1 GPU T>0 full-vocab sampler ready (~150 KiB)\n");
+        }
+    }
+#endif
 #if !defined(STRATA_GPU_METAL)
     if (kernels::dense_soa_enabled() && output_.p && output_.soa == 0 && output_.scale == 1.0f &&
         kernels::dense_soa32_dims_supported((int) output_.type, output_.n_in, output_.n_out)) {
@@ -10696,6 +10704,9 @@ void Engine::carry_in(int64_t from, int n) {
 
 void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     const bool picks = !next_ && std::exchange(eval_picks_, false) && want_logits && n == 1 && d_picks_;
+    const bool do_sample = !next_ && !picks && std::exchange(eval_sample_, false) && want_logits && n == 1 && gpu_sample_.ready;
+    sampled_ok_ = false;
+    sampled_n_ = 0;
     OnCard here(device_, split_);
     struct WantsLogits {
         bool& flag;
@@ -10719,7 +10730,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     // The model's output: the last token's for the logits, and every token's for the draft block.
     picks_ = picks;
     if (want_logits || draft_) {
-        const bool replay = opt_.graphs && n == 1 && want_logits && !opt_.dump && !prompt_scratch_;
+        const bool replay = opt_.graphs && n == 1 && want_logits && !opt_.dump && !prompt_scratch_ && !do_sample;
         const bool raw_h = draft_ && draft_h_from_residual();
         const int m = draft_ && !raw_h ? n : 1;
         float* h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
@@ -10747,6 +10758,12 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
                 ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)), "logits");
                 return;
             }
+            if (do_sample &&
+                kernels::gpu_sample_sm75_launch(&gpu_sample_, logits_, n_vocab_, 1, eval_sample_params_, st_)) {
+                sampled_ok_ = true;
+                sampled_n_ = 1;
+                return;
+            }
             ck(cudaMemcpyAsync(h_logits_, logits_, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,
                                cs(st_)),
                "logits");
@@ -10759,6 +10776,14 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
             tail();
         }
         if (want_logits) ck(cudaStreamSynchronize(cs(st_)), "eval");
+        if (sampled_ok_ && gpu_sample_.h_sampled[0] < 0) {
+            // Degenerate flat-distribution fallback: copy logits row to host for CPU Sampler::pick
+            ck(cudaMemcpyAsync(h_logits_, logits_, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,
+                               cs(st_)),
+               "logits fallback");
+            ck(cudaStreamSynchronize(cs(st_)), "eval fallback");
+            sampled_ok_ = false;
+        }
     }
     // behind the logits: the caller has them while the card does this
     if (draft_) draft_rows(tokens, ahead_pos_ == pos_ && tokens[0] == ahead_tok_ ? 1 : 0, n);
@@ -11437,6 +11462,9 @@ void Engine::window(const int32_t* tokens, int t) {
         return;
     }
     picks_ = picks;
+    const bool do_sample = !picks && std::exchange(eval_sample_, false) && gpu_sample_.ready && t >= 1 && t <= gpu_sample_.max_rows;
+    sampled_ok_ = false;
+    sampled_n_ = 0;
     const bool raw_h = draft_ && draft_h_from_residual();
     if (raw_h) {
         const size_t dh = (size_t) draft_h_floats();
@@ -11459,6 +11487,10 @@ void Engine::window(const int32_t* tokens, int t) {
             ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
                "logits");
             if (want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
+        } else if (do_sample &&
+                   kernels::gpu_sample_sm75_launch(&gpu_sample_, wlogits_, n_vocab_, t, eval_sample_params_, st_)) {
+            sampled_ok_ = true;
+            sampled_n_ = t;
         } else {
             ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,
                                cs(st_)),
@@ -11466,6 +11498,18 @@ void Engine::window(const int32_t* tokens, int t) {
         }
     }
     ck(cudaStreamSynchronize(cs(st_)), "window");
+    if (sampled_ok_) {
+        bool any_fallback = false;
+        for (int i = 0; i < t; ++i) {
+            if (gpu_sample_.h_sampled[i] < 0) {
+                any_fallback = true;
+                ck(cudaMemcpyAsync(h_wlogits_ + (size_t) i * n_vocab_, wlogits_ + (size_t) i * n_vocab_,
+                                   (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+                   "window logits fallback");
+            }
+        }
+        if (any_fallback) ck(cudaStreamSynchronize(cs(st_)), "window fallback");
+    }
     if (timed && !recorded_ && !freeze_experts_) took_way(t, ms_since(t0));
     recorded_ = recorded_ || recorded;
     win_ = t;
