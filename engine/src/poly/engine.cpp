@@ -10704,7 +10704,8 @@ void Engine::carry_in(int64_t from, int n) {
 
 void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     const bool picks = !next_ && std::exchange(eval_picks_, false) && want_logits && n == 1 && d_picks_;
-    const bool do_sample = !next_ && !picks && std::exchange(eval_sample_, false) && want_logits && n == 1 && gpu_sample_.ready;
+    const bool do_sample = !next_ && !picks && std::exchange(eval_sample_, false) && want_logits && n == 1 &&
+                           gpu_sample_.ready && eval_sample_params_.temperature > 0.0f;
     sampled_ok_ = false;
     sampled_n_ = 0;
     OnCard here(device_, split_);
@@ -11462,7 +11463,8 @@ void Engine::window(const int32_t* tokens, int t) {
         return;
     }
     picks_ = picks;
-    const bool do_sample = !picks && std::exchange(eval_sample_, false) && gpu_sample_.ready && t >= 1 && t <= gpu_sample_.max_rows;
+    const bool do_sample = !picks && std::exchange(eval_sample_, false) && gpu_sample_.ready &&
+                           eval_sample_params_.temperature > 0.0f && t >= 1 && t <= gpu_sample_.max_rows;
     sampled_ok_ = false;
     sampled_n_ = 0;
     const bool raw_h = draft_ && draft_h_from_residual();

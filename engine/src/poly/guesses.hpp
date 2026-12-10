@@ -205,7 +205,7 @@ public:
     static bool dyn_window_enabled() {
         static const bool on = [] {
             const char* v = std::getenv("STRATA_DYN_WINDOW");
-            return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+            return !v || v[0] == '\0' || std::atoi(v) != 0;
         }();
         return on;
     }
