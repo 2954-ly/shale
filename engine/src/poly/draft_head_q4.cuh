@@ -525,13 +525,20 @@ __global__ void dhq4_likeliest_remap_kernel(const float* __restrict__ x, int n, 
 // ---- Zero-Extra-VRAM Split-2/2 Fused Draft Head (Stage 1: hi2 coarse scan -> Stage 2: exact lo2 + softmax) ----
 
 constexpr int kDhq4Split22Ctas = 68;
+constexpr int kDhq4SpecBuf = 2048;
 
 struct Dhq4Split22Ctrl {
     uint32_t max_ord;
     uint32_t done_cnt;
+    uint32_t cand_cnt;
+    float exact_max;
+    float exact_sum;
+    int32_t exact_idx;
     float part_max[kDhq4Split22Ctas];
     float part_sum[kDhq4Split22Ctas];
     int32_t part_idx[kDhq4Split22Ctas];
+    float cand_val[kDhq4SpecBuf];
+    int32_t cand_id[kDhq4SpecBuf];
 };
 
 __device__ __forceinline__ uint32_t dhq4_f32_to_ordered_u32(float f) {
@@ -657,6 +664,7 @@ __global__ void __launch_bounds__(256) dhq4_quant_act_split22_kernel(
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         ctrl->max_ord = 0x007FFFFFu;   // -INFINITY in monotonic ordered u32
         ctrl->done_cnt = 0u;
+        ctrl->cand_cnt = 0u;
     }
     if (blk >= nb) return;
 
@@ -805,12 +813,16 @@ __global__ void __launch_bounds__(256) dhq4_split22_stage1_kernel(
 }
 
 // Stage 2: 68-CTA online log-sum-exp over surviving candidates (`lo2` exact refinement) + tail `[max-26, max-14)`.
+// When `d_spec != nullptr && d_spec->temperature > 0.0f`, also collects exact candidates within `g_max_a - 12.0f`
+// into `ctrl->cand_{val,id}` for graph-safe T > 0 sparse speculative rejection sampling.
 __global__ void __launch_bounds__(256) dhq4_split22_stage2_likeliest_kernel(
     const uint2* __restrict__ lo2, const uint16_t* __restrict__ scales, const int32_t* __restrict__ xq_i32,
     const float* __restrict__ xd, const int32_t* __restrict__ xsum_raw, const float* __restrict__ y_scratch,
-    int n_in, int64_t n_rows, float scale, Dhq4Split22Ctrl* __restrict__ ctrl, Likeliest* __restrict__ out_guess) {
+    int n_in, int64_t n_rows, float scale, Dhq4Split22Ctrl* __restrict__ ctrl, Likeliest* __restrict__ out_guess,
+    const kernels::DraftSpecParams* __restrict__ d_spec) {
     constexpr float kExactMargin = 14.0f;
     constexpr float kTailMargin = 26.0f;
+    constexpr float kSpecMargin = 12.0f;
 
     __shared__ float s_m[8];
     __shared__ float s_s[8];
@@ -823,6 +835,8 @@ __global__ void __launch_bounds__(256) dhq4_split22_stage2_likeliest_kernel(
     const float g_max_a = dhq4_ordered_u32_to_f32(ctrl->max_ord);
     const float exact_thr = g_max_a - kExactMargin;
     const float tail_thr = g_max_a - kTailMargin;
+    const float spec_thr = g_max_a - kSpecMargin;
+    const bool collect_spec = (d_spec != nullptr && d_spec->temperature > 0.0f);
 
     float loc_m = -INFINITY, loc_s = 0.0f;
     int32_t loc_idx = 0;
@@ -856,6 +870,13 @@ __global__ void __launch_bounds__(256) dhq4_split22_stage2_likeliest_kernel(
             if (lane == bit) {
                 const float y_exact = ya + sum_b * scale;
                 dhq4_lse_merge(loc_m, loc_idx, loc_s, y_exact, (int32_t) rr, 1.0f);
+                if (collect_spec && y_exact >= spec_thr) {
+                    const uint32_t cpos = atomicAdd(&ctrl->cand_cnt, 1u);
+                    if (cpos < (uint32_t) kDhq4SpecBuf) {
+                        ctrl->cand_val[cpos] = y_exact;
+                        ctrl->cand_id[cpos] = (int32_t) rr;
+                    }
+                }
             }
         }
     }
@@ -891,9 +912,174 @@ __global__ void __launch_bounds__(256) dhq4_split22_stage2_likeliest_kernel(
             for (int k = 1; k < kDhq4Split22Ctas; ++k) {
                 dhq4_lse_merge(gm, gi, gs, ctrl->part_max[k], ctrl->part_idx[k], ctrl->part_sum[k]);
             }
+            ctrl->exact_max = gm;
+            ctrl->exact_idx = gi;
+            ctrl->exact_sum = gs;
             out_guess->token = gi;
             out_guess->prob = gs > 0.0f ? (1.0f / gs) : 0.0f;
         }
+    }
+}
+
+__device__ __forceinline__ bool dhq4_cand_better(float va, int32_t ia, float vb, int32_t ib) {
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+// Stage 3 (1 block, < 4 us when T > 0; immediate early-return when T <= 0):
+// Sorts surviving exact draft candidates in SMEM, applies top_k -> top_p -> min_p -> cap(64) -> temperature -> softmax,
+// samples draft token d ~ q_sparse, stores real-vocab q_sparse in `d_slots[d_spec->slot]`, and updates `*out_guess`.
+__global__ void __launch_bounds__(256) dhq4_split22_spec_finalize_kernel(
+    const Dhq4Split22Ctrl* __restrict__ ctrl, const kernels::DraftSpecParams* __restrict__ d_spec,
+    const int32_t* __restrict__ vocab_dev, kernels::DraftDistSlot* __restrict__ d_slots,
+    Likeliest* __restrict__ out_guess) {
+    if (!d_spec || d_spec->temperature <= 0.0f || !d_slots) return;
+    const int slot = d_spec->slot;
+    if (slot < 0 || slot >= kernels::kSpecMaxSlots) return;
+
+    const int tid = int(threadIdx.x);
+    uint32_t raw_cnt = ctrl->cand_cnt;
+    int cnt = (raw_cnt > (uint32_t) kDhq4SpecBuf) ? kDhq4SpecBuf : int(raw_cnt);
+
+    __shared__ float s_val[kDhq4SpecBuf];
+    __shared__ int32_t s_id[kDhq4SpecBuf];
+
+    if (cnt <= 0) {
+        if (tid == 0) {
+            const int32_t cid = ctrl->exact_idx;
+            const int32_t rid = vocab_dev ? vocab_dev[cid] : cid;
+            kernels::DraftDistSlot& ds = d_slots[slot];
+            ds.draft_id = rid;
+            ds.draft_prob = 1.0f;
+            ds.count = 1;
+            ds.id[0] = rid;
+            ds.prob[0] = 1.0f;
+            out_guess->token = cid;
+            out_guess->prob = 0.95f;
+        }
+        return;
+    }
+
+    int pad = 1;
+    while (pad < cnt) pad <<= 1;
+
+    for (int i = tid; i < pad; i += 256) {
+        if (i < cnt) {
+            s_val[i] = ctrl->cand_val[i];
+            s_id[i] = ctrl->cand_id[i];
+        } else {
+            s_val[i] = -3.402823466e+38f;
+            s_id[i] = INT32_MAX;
+        }
+    }
+    __syncthreads();
+
+    for (int k = 2; k <= pad; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = tid; i < pad; i += 256) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const float va = s_val[i], vb = s_val[ixj];
+                    const int32_t ia = s_id[i], ib = s_id[ixj];
+                    const bool asc = ((i & k) == 0);
+                    const bool b_better = dhq4_cand_better(vb, ib, va, ia);
+                    if ((asc && b_better) || (!asc && !b_better && (va != vb || ia != ib))) {
+                        s_val[i] = vb;
+                        s_id[i] = ib;
+                        s_val[ixj] = va;
+                        s_id[ixj] = ia;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0) {
+        // Guarantee true Stage-2 argmax is present even if cand_cnt overflowed kDhq4SpecBuf.
+        if (ctrl->exact_max > s_val[0] || (ctrl->exact_max == s_val[0] && ctrl->exact_idx != s_id[0])) {
+            const int lim = (cnt < kernels::kSpecMaxCand) ? cnt : (kernels::kSpecMaxCand - 1);
+            for (int i = lim; i > 0; --i) {
+                s_val[i] = s_val[i - 1];
+                s_id[i] = s_id[i - 1];
+            }
+            s_val[0] = ctrl->exact_max;
+            s_id[0] = ctrl->exact_idx;
+            if (cnt < kDhq4SpecBuf) ++cnt;
+        }
+
+        const int top_k = d_spec->top_k;
+        const float top_p = d_spec->top_p;
+        const float min_p = d_spec->min_p;
+        const float temperature = d_spec->temperature;
+
+        int keep = (top_k > 0 && top_k < cnt) ? top_k : cnt;
+        const float max_l = s_val[0];
+
+        if (top_p < 1.0f && keep > 1) {
+            double cand_sum = 0.0;
+            for (int i = 0; i < keep; ++i) cand_sum += exp(double(s_val[i] - max_l));
+            double denom = (top_k == 0) ? fmax(double(ctrl->exact_sum), cand_sum) : cand_sum;
+            if (denom > 0.0) {
+                double cum = 0.0;
+                int new_keep = keep;
+                for (int i = 0; i < keep; ++i) {
+                    cum += exp(double(s_val[i] - max_l)) / denom;
+                    if (cum >= double(top_p)) {
+                        new_keep = i + 1;
+                        break;
+                    }
+                }
+                keep = new_keep;
+            }
+        }
+
+        if (min_p > 0.0f && keep > 1) {
+            const float floor_l = max_l + logf(min_p);
+            int new_keep = 1;
+            while (new_keep < keep && s_val[new_keep] >= floor_l) ++new_keep;
+            keep = new_keep;
+        }
+
+        if (keep > kernels::kSpecMaxCand) keep = kernels::kSpecMaxCand;
+
+        const float inv_t = 1.0f / temperature;
+        double sum_p = 0.0;
+        for (int i = 0; i < keep; ++i) {
+            const float p = float(exp(double((s_val[i] - max_l) * inv_t)));
+            s_val[i] = p;
+            sum_p += double(p);
+        }
+        const double inv_sum_p = (sum_p > 0.0) ? (1.0 / sum_p) : 0.0;
+        for (int i = 0; i < keep; ++i) s_val[i] = float(double(s_val[i]) * inv_sum_p);
+
+        const double target = double(d_spec->u);
+        double acc = 0.0;
+        int chosen = keep - 1;
+        for (int i = 0; i < keep; ++i) {
+            acc += double(s_val[i]);
+            if (acc >= target) {
+                chosen = i;
+                break;
+            }
+        }
+
+        kernels::DraftDistSlot& ds = d_slots[slot];
+        const int32_t chosen_compact = s_id[chosen];
+        const int32_t chosen_real = vocab_dev ? vocab_dev[chosen_compact] : chosen_compact;
+        ds.draft_id = chosen_real;
+        ds.draft_prob = s_val[chosen];
+        ds.count = keep;
+        for (int i = 0; i < keep; ++i) {
+            const int32_t ci = s_id[i];
+            ds.id[i] = vocab_dev ? vocab_dev[ci] : ci;
+            ds.prob[i] = s_val[i];
+        }
+
+        out_guess->token = chosen_compact;
+        // True untempered draft probability of the chosen token (identical to 1/exact_sum when chosen==0).
+        const float top1_raw = (ctrl->exact_sum > 0.0f) ? (1.0f / ctrl->exact_sum) : s_val[0];
+        const float ratio = (s_val[0] > 0.0f) ? fminf(1.0f, s_val[chosen] / s_val[0]) : 1.0f;
+        out_guess->prob = (chosen == 0) ? top1_raw : (top1_raw * powf(ratio, temperature));
     }
 }
 
@@ -1087,7 +1273,9 @@ void q4_draft_head_split22_pack(const void* head_src, uint32_t src_type, int n_i
 }
 
 void q4_draft_head_split22_pick(const void* split22_head, const float* x, void* act_buf, float* y_scratch, int n_in,
-                                int64_t n_rows, float scale, Likeliest* out_guess, void* stream) {
+                                int64_t n_rows, float scale, Likeliest* out_guess, void* stream,
+                                const kernels::DraftSpecParams* d_spec, const int32_t* vocab_dev,
+                                kernels::DraftDistSlot* d_slots) {
     if (!split22_head || !x || !act_buf || !y_scratch || !out_guess || n_in <= 0 || (n_in % 32) != 0 || n_rows <= 0)
         throw std::invalid_argument("q4_draft_head_split22_pick: invalid pointer or shape");
 
@@ -1118,8 +1306,13 @@ void q4_draft_head_split22_pick(const void* split22_head, const float* x, void* 
     dhq4_launched("q4_draft_head_split22_stage1");
 
     dhq4_split22_stage2_likeliest_kernel<<<kDhq4Split22Ctas, 256, 0, dhq4_cs(stream)>>>(
-        lo2, scales, xq_i32, xd, xs, y_scratch, n_in, n_rows, scale, ctrl, out_guess);
+        lo2, scales, xq_i32, xd, xs, y_scratch, n_in, n_rows, scale, ctrl, out_guess, d_spec);
     dhq4_launched("q4_draft_head_split22_stage2");
+
+    if (d_spec && d_slots) {
+        dhq4_split22_spec_finalize_kernel<<<1, 256, 0, dhq4_cs(stream)>>>(ctrl, d_spec, vocab_dev, d_slots, out_guess);
+        dhq4_launched("q4_draft_head_split22_spec_finalize");
+    }
 }
 
 }  // namespace strata::poly

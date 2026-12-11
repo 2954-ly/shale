@@ -9,6 +9,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 
 namespace strata::kernels {
@@ -280,12 +281,17 @@ gpu_sample_refilter_kernel(const float* __restrict__ logits, int n_vocab,
 
 // Pass 3: 1 block per row (256 threads). Bitonic sort candidates in SMEM (16 KiB), apply exact
 // top_k -> top_p -> min_p -> temperature -> softmax -> CDF draw with u[row].
+// When `draft_slots != nullptr && row < n_draft_slots`, executes exact Leviathan/Chen speculative
+// rejection sampling: accepts `draft_id` if `u_acc[row] * q(draft_id) < p(draft_id)`, else samples
+// from the exact normalized residual `max(0, p(x) - q_sparse(x))` (100% lossless target distribution).
 // Writes out_tokens[row] = chosen_id, or -1 if degenerate fallback is required.
 __global__ void __launch_bounds__(256, 2)
 gpu_sample_select_kernel(const float* __restrict__ cand_val, const int32_t* __restrict__ cand_id,
                          const int32_t* __restrict__ cand_cnt, const float* __restrict__ sum_exp,
                          int n_vocab, int top_k, float top_p, float min_p, float temperature,
-                         U8Pack u_pack, int32_t* __restrict__ out_tokens) {
+                         U8Pack u_pack, U8Pack u_acc_pack,
+                         const DraftDistSlot* __restrict__ draft_slots, int n_draft_slots,
+                         int32_t* __restrict__ out_tokens) {
     const int row = int(blockIdx.y);
     const int tid = int(threadIdx.x);
     const int cnt = cand_cnt[row];
@@ -298,6 +304,14 @@ gpu_sample_select_kernel(const float* __restrict__ cand_val, const int32_t* __re
 
     __shared__ float   s_val[kMaxCand];
     __shared__ int32_t s_id[kMaxCand];
+    __shared__ int32_t s_qid[kSpecMaxCand];
+    __shared__ float   s_qprob[kSpecMaxCand];
+    __shared__ int32_t s_keep;
+    __shared__ float   s_inv_sum_p;
+    __shared__ float   s_pd;
+    __shared__ int32_t s_qcnt;
+    __shared__ int32_t s_draft_id;
+    __shared__ float   s_draft_prob;
 
     int pad = 1;
     while (pad < cnt) pad <<= 1;
@@ -337,8 +351,9 @@ gpu_sample_select_kernel(const float* __restrict__ cand_val, const int32_t* __re
         }
     }
 
-    // Now s_val[0..cnt-1] is strictly sorted descending! Perform exact chain in thread 0
-    // (keep is typically 1..64; even at 2048 this takes < 4 us on 1 SM thread, zero extra SMEM!).
+    const bool try_spec = (draft_slots != nullptr && row < n_draft_slots);
+
+    // Now s_val[0..cnt-1] is strictly sorted descending! Perform exact filter + tempered exp in thread 0.
     if (tid == 0) {
         int keep = (top_k > 0 && top_k < cnt) ? top_k : cnt;
         const float max_l = s_val[0];
@@ -379,7 +394,79 @@ gpu_sample_select_kernel(const float* __restrict__ cand_val, const int32_t* __re
             sum_p += double(p);
         }
 
-        const double target = double(u_pack.u[row]) * sum_p;
+        int qcnt = 0;
+        if (try_spec && sum_p > 0.0) {
+            const DraftDistSlot& ds = draft_slots[row];
+            if (ds.count > 0 && ds.count <= kSpecMaxCand && ds.draft_prob > 0.0f) {
+                qcnt = ds.count;
+                s_draft_id   = ds.draft_id;
+                s_draft_prob = ds.draft_prob;
+            }
+        }
+        s_qcnt = qcnt;
+        s_keep = keep;
+        s_inv_sum_p = (sum_p > 0.0) ? float(1.0 / sum_p) : 0.0f;
+        s_pd = 0.0f;
+
+        if (qcnt == 0) {
+            const double target = double(u_pack.u[row]) * sum_p;
+            double acc = 0.0;
+            int chosen = keep - 1;
+            for (int i = 0; i < keep; ++i) {
+                acc += double(s_val[i]);
+                if (acc >= target) {
+                    chosen = i;
+                    break;
+                }
+            }
+            out_tokens[row] = s_id[chosen];
+        }
+    }
+    __syncthreads();
+
+    const int qcnt = s_qcnt;
+    if (qcnt <= 0) return;
+
+    // Parallel exact rejection + residual distribution computation (<= 0.5 us even at keep=2048)
+    const DraftDistSlot& ds = draft_slots[row];
+    if (tid < qcnt) {
+        s_qid[tid]   = ds.id[tid];
+        s_qprob[tid] = ds.prob[tid];
+    }
+    __syncthreads();
+
+    const int keep = s_keep;
+    const float inv_sum_p = s_inv_sum_p;
+    const int32_t draft_id = s_draft_id;
+
+    for (int i = tid; i < keep; i += 256) {
+        const float p = s_val[i] * inv_sum_p;
+        const int32_t id = s_id[i];
+        if (id == draft_id) s_pd = p;
+        float q = 0.0f;
+        for (int j = 0; j < qcnt; ++j) {
+            if (s_qid[j] == id) {
+                q = s_qprob[j];
+                break;
+            }
+        }
+        s_val[i] = fmaxf(0.0f, p - q);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        const float pd = s_pd;
+        if (pd > 0.0f && double(u_acc_pack.u[row]) * double(s_draft_prob) < double(pd)) {
+            out_tokens[row] = draft_id;
+            return;
+        }
+        double sum_r = 0.0;
+        for (int i = 0; i < keep; ++i) sum_r += double(s_val[i]);
+        if (sum_r <= 0.0) {
+            out_tokens[row] = (pd > 0.0f) ? draft_id : s_id[0];
+            return;
+        }
+        const double target = double(u_pack.u[row]) * sum_r;
         double acc = 0.0;
         int chosen = keep - 1;
         for (int i = 0; i < keep; ++i) {
@@ -404,37 +491,55 @@ bool gpu_sample_enabled() {
     return on;
 }
 
+bool spec_reject_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SPEC_REJECT");
+        if (v && v[0] != '\0') return std::atoi(v) != 0;
+        return true;
+    }();
+    return on;
+}
+
 bool gpu_sample_sm75_init(GpuSampleState* st, int max_rows) {
     if (!st || max_rows <= 0 || max_rows > 8) return false;
     gpu_sample_sm75_free(st);
     st->max_rows = max_rows;
     const auto fail = [&] { gpu_sample_sm75_free(st); return false; };
-    if (cudaMalloc(&st->d_blk_max,  size_t(max_rows) * kGridBlocks * sizeof(float)) != cudaSuccess) return fail();
-    if (cudaMalloc(&st->d_cand_val, size_t(max_rows) * kMaxCand * sizeof(float)) != cudaSuccess) return fail();
-    if (cudaMalloc(&st->d_cand_id,  size_t(max_rows) * kMaxCand * sizeof(int32_t)) != cudaSuccess) return fail();
-    if (cudaMalloc(&st->d_cand_cnt, size_t(max_rows) * sizeof(int32_t)) != cudaSuccess) return fail();
-    if (cudaMalloc(&st->d_hist,     size_t(max_rows) * kHistBins * sizeof(int32_t)) != cudaSuccess) return fail();
-    if (cudaMalloc(&st->d_sum_exp,  size_t(max_rows) * sizeof(float)) != cudaSuccess) return fail();
-    if (cudaMalloc(&st->d_sampled,  size_t(max_rows) * sizeof(int32_t)) != cudaSuccess) return fail();
-    if (cudaMalloc(&st->d_pen_ids,  size_t(kMaxPen) * sizeof(int32_t)) != cudaSuccess) return fail();
-    if (cudaMalloc(&st->d_pen_cnt,  size_t(kMaxPen) * sizeof(int32_t)) != cudaSuccess) return fail();
-    if (cudaHostAlloc(&st->h_sampled, size_t(max_rows) * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) return fail();
+    if (cudaMalloc(&st->d_blk_max,     size_t(max_rows) * kGridBlocks * sizeof(float)) != cudaSuccess) return fail();
+    if (cudaMalloc(&st->d_cand_val,    size_t(max_rows) * kMaxCand * sizeof(float)) != cudaSuccess) return fail();
+    if (cudaMalloc(&st->d_cand_id,     size_t(max_rows) * kMaxCand * sizeof(int32_t)) != cudaSuccess) return fail();
+    if (cudaMalloc(&st->d_cand_cnt,    size_t(max_rows) * sizeof(int32_t)) != cudaSuccess) return fail();
+    if (cudaMalloc(&st->d_hist,        size_t(max_rows) * kHistBins * sizeof(int32_t)) != cudaSuccess) return fail();
+    if (cudaMalloc(&st->d_sum_exp,     size_t(max_rows) * sizeof(float)) != cudaSuccess) return fail();
+    if (cudaMalloc(&st->d_sampled,     size_t(max_rows) * sizeof(int32_t)) != cudaSuccess) return fail();
+    if (cudaMalloc(&st->d_pen_ids,     size_t(kMaxPen) * sizeof(int32_t)) != cudaSuccess) return fail();
+    if (cudaMalloc(&st->d_pen_cnt,     size_t(kMaxPen) * sizeof(int32_t)) != cudaSuccess) return fail();
+    if (cudaMalloc(&st->d_draft_slots, size_t(kSpecMaxSlots) * sizeof(DraftDistSlot)) != cudaSuccess) return fail();
+    if (cudaMalloc(&st->d_draft_spec,  sizeof(DraftSpecParams)) != cudaSuccess) return fail();
+    if (cudaHostAlloc(&st->h_sampled,    size_t(max_rows) * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) return fail();
+    if (cudaHostAlloc(&st->h_draft_spec, sizeof(DraftSpecParams), cudaHostAllocDefault) != cudaSuccess) return fail();
+    *st->h_draft_spec = DraftSpecParams{};
+    (void) cudaMemset(st->d_draft_spec, 0, sizeof(DraftSpecParams));
+    (void) cudaMemset(st->d_draft_slots, 0, size_t(kSpecMaxSlots) * sizeof(DraftDistSlot));
     st->ready = true;
     return true;
 }
 
 void gpu_sample_sm75_free(GpuSampleState* st) {
     if (!st) return;
-    if (st->d_blk_max)  cudaFree(st->d_blk_max);
-    if (st->d_cand_val) cudaFree(st->d_cand_val);
-    if (st->d_cand_id)  cudaFree(st->d_cand_id);
-    if (st->d_cand_cnt) cudaFree(st->d_cand_cnt);
-    if (st->d_hist)     cudaFree(st->d_hist);
-    if (st->d_sum_exp)  cudaFree(st->d_sum_exp);
-    if (st->d_sampled)  cudaFree(st->d_sampled);
-    if (st->d_pen_ids)  cudaFree(st->d_pen_ids);
-    if (st->d_pen_cnt)  cudaFree(st->d_pen_cnt);
-    if (st->h_sampled)  cudaFreeHost(st->h_sampled);
+    if (st->d_blk_max)     cudaFree(st->d_blk_max);
+    if (st->d_cand_val)    cudaFree(st->d_cand_val);
+    if (st->d_cand_id)     cudaFree(st->d_cand_id);
+    if (st->d_cand_cnt)    cudaFree(st->d_cand_cnt);
+    if (st->d_hist)        cudaFree(st->d_hist);
+    if (st->d_sum_exp)     cudaFree(st->d_sum_exp);
+    if (st->d_sampled)     cudaFree(st->d_sampled);
+    if (st->d_pen_ids)     cudaFree(st->d_pen_ids);
+    if (st->d_pen_cnt)     cudaFree(st->d_pen_cnt);
+    if (st->d_draft_slots) cudaFree(st->d_draft_slots);
+    if (st->d_draft_spec)  cudaFree(st->d_draft_spec);
+    if (st->h_sampled)     cudaFreeHost(st->h_sampled);
+    if (st->h_draft_spec)  cudaFreeHost(st->h_draft_spec);
     *st = GpuSampleState{};
 }
 
@@ -471,12 +576,17 @@ bool gpu_sample_sm75_launch(GpuSampleState* st, float* d_logits, int n_vocab, in
     gpu_sample_refilter_kernel<<<grid_scan, 256, 0, cs>>>(
         d_logits, n_vocab, st->d_blk_max, st->d_cand_val, st->d_cand_id, st->d_cand_cnt);
 
-    U8Pack up{};
-    for (int i = 0; i < 8; ++i) up.u[i] = params.u[i];
+    U8Pack up{}, uacc{};
+    for (int i = 0; i < 8; ++i) {
+        up.u[i]   = params.u[i];
+        uacc.u[i] = params.u_acc[i];
+    }
+    const DraftDistSlot* d_slots = (params.n_draft_slots > 0 && params.draft_slots) ? params.draft_slots : nullptr;
+    const int n_dslots = d_slots ? params.n_draft_slots : 0;
     gpu_sample_select_kernel<<<grid_row, 256, 0, cs>>>(
         st->d_cand_val, st->d_cand_id, st->d_cand_cnt, st->d_sum_exp,
         n_vocab, params.top_k, params.top_p, params.min_p, params.temperature,
-        up, st->d_sampled);
+        up, uacc, d_slots, n_dslots, st->d_sampled);
 
     if (cudaMemcpyAsync(st->h_sampled, st->d_sampled, size_t(n_rows) * sizeof(int32_t),
                         cudaMemcpyDeviceToHost, cs) != cudaSuccess) return false;

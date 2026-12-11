@@ -239,7 +239,7 @@ private:
     static constexpr int kMaxD = spec::DraftPolicy::kMaxT;
     bool fresh(long long at) const { return at && round_ - at <= kFresh; }
     bool knows(int t) const { return t >= 1 && t <= spec::DraftPolicy::kMaxT && fresh(at_[t]); }
-    double cal(int i) const { return std::clamp((acc_sum_[i] + 8.0) / (pred_sum_[i] + 8.0), 0.75, 1.15); }
+    double cal(int i) const { return std::clamp((acc_sum_[i] + 3.0) / (pred_sum_[i] + 3.0), 0.30, 1.80); }
     double estimate_step_ms(int max_t) const {
         int hi = -1;
         for (int t = std::min(max_t, spec::DraftPolicy::kMaxT); t >= 2; --t)

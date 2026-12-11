@@ -48,6 +48,9 @@ protected:
     void on_reset() override;
     void set_df2_active(bool on) override;
     bool has_dflash2() const override { return df2_ != nullptr; }
+    bool supports_spec_reject() const override {
+        return mtp_head_q4_ != nullptr && mtp_head_split22_ && gpu_sample_.ready && kernels::spec_reject_enabled();
+    }
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;
     bool can_record(int n) const override;

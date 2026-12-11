@@ -11783,6 +11783,8 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
     }
     cover(pos_ + i + 1);
     if (!decode_graph_sm75()) ck(cudaStreamSynchronize(cs(st_)), "draft");
+    const bool spec_active = gpu_sample_.ready && gpu_sample_.d_draft_spec && gpu_sample_.h_draft_spec &&
+                             kernels::spec_reject_enabled() && gpu_sample_.h_draft_spec->temperature > 0.0f;
 #if !defined(STRATA_GPU_METAL)
     bool use_mtp_graph = false;
     std::vector<int> mtp_key;
@@ -11796,7 +11798,7 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
         pos_ = pg.saved + i;
         if (layer_fixed_for_whole(n_layer_, 1)) {
             use_mtp_graph = true;
-            mtp_key = {INT_MIN + 1, i == 0 ? 0 : 1, head_key(n_layer_, 1), 0};
+            mtp_key = {INT_MIN + 1, i == 0 ? 0 : 1, head_key(n_layer_, 1), spec_active ? 1 : 0};
         }
     }
     if (use_mtp_graph) {
@@ -11823,6 +11825,11 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
             h_at_ = h_mtp_at_;
             g = record([&] {
                 ck(cudaMemcpyAsync(at_, h_at_, 2 * sizeof(long long), cudaMemcpyHostToDevice, cs(st_)), "mtp at");
+                if (spec_active) {
+                    ck(cudaMemcpyAsync(gpu_sample_.d_draft_spec, gpu_sample_.h_draft_spec,
+                                       sizeof(kernels::DraftSpecParams), cudaMemcpyHostToDevice, cs(st_)),
+                       "mtp spec");
+                }
                 if (!draft_step_picks(token, i, h_guess_))
                     likeliest(logits_, draft_head_rows(), h_guess_, st_);
             });
@@ -11834,6 +11841,11 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
     } else
 #endif
     {
+        if (spec_active) {
+            ck(cudaMemcpyAsync(gpu_sample_.d_draft_spec, gpu_sample_.h_draft_spec,
+                               sizeof(kernels::DraftSpecParams), cudaMemcpyHostToDevice, cs(st_)),
+               "mtp spec");
+        }
         if (!draft_step_picks(token, i, h_guess_))
             likeliest(logits_, draft_head_rows(), h_guess_, st_);
     }

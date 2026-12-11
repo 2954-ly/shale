@@ -3164,8 +3164,14 @@ bool Qwen4::draft_step_picks(int32_t token, int i, Likeliest* out) {
     if (mtp_head_q4_) {
         if (mtp_head_split22_) {
             Likeliest* dst = out ? out : h_guess_;
+            const bool pass_spec = gpu_sample_.ready && kernels::spec_reject_enabled() &&
+                                   gpu_sample_.d_draft_spec && gpu_sample_.h_draft_spec &&
+                                   gpu_sample_.d_draft_slots && gpu_sample_.h_draft_spec->temperature > 0.0f;
             q4_draft_head_split22_pick(mtp_head_q4_, xn_, mtp_head_q4_act_, logits_, n_embd_, mtp_head_rows_,
-                                       output_.scale, dst, st_);
+                                       output_.scale, dst, st_,
+                                       pass_spec ? gpu_sample_.d_draft_spec : nullptr,
+                                       pass_spec ? mtp_dvocab_ : nullptr,
+                                       pass_spec ? gpu_sample_.d_draft_slots : nullptr);
             return true;
         }
         q4_draft_head_gemv(mtp_head_q4_, xn_, mtp_head_q4_act_, logits_, n_embd_, mtp_head_rows_, 1, output_.scale, st_);

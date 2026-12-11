@@ -423,6 +423,25 @@ public:
     /// Arch 5B: Arm GPU-side T > 0 full-vocabulary sampling for the next eval(n=1) or window().
     /// Eliminates the multi-MB PCIe D2H logits copy and CPU vocabulary scan (copies <= 32 B D2H).
     bool gpu_sample_ready() const { return next_ ? next_->gpu_sample_ready() : gpu_sample_.ready; }
+    /// Shale v0.3.4: True when the engine's MTP drafter writes sparse draft distributions for exact T > 0 rejection sampling.
+    virtual bool supports_spec_reject() const { return next_ ? next_->supports_spec_reject() : false; }
+    const kernels::DraftDistSlot* draft_slots() const {
+        return next_ ? next_->draft_slots() : (gpu_sample_.ready ? gpu_sample_.d_draft_slots : nullptr);
+    }
+    void set_draft_spec(const kernels::DraftSpecParams& p) {
+        if (next_) {
+            next_->set_draft_spec(p);
+        } else if (gpu_sample_.ready && gpu_sample_.h_draft_spec) {
+            *gpu_sample_.h_draft_spec = p;
+        }
+    }
+    void clear_draft_spec() {
+        if (next_) {
+            next_->clear_draft_spec();
+        } else if (gpu_sample_.ready && gpu_sample_.h_draft_spec) {
+            *gpu_sample_.h_draft_spec = kernels::DraftSpecParams{};
+        }
+    }
     void eval_sample(const kernels::GpuSampleParams& params) {
         if (next_) {
             next_->eval_sample(params);

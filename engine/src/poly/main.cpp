@@ -779,9 +779,16 @@ struct Session {
                                  (s.penalty_repeat != 1.f || s.penalty_freq != 0.f || s.penalty_present != 0.f);
         const bool card_sample = !card_picks && !follow && !reads_logits && s.temperature > 0.f &&
                                  engine.gpu_sample_ready();
+        const bool use_spec_reject = card_sample && !has_penalty && engine.supports_spec_reject();
+        engine.clear_draft_spec();
+        std::uniform_real_distribution<float> udist(0.0f, 1.0f);
+        auto next_u = [&]() -> float {
+            const float v = udist(rng);
+            return v >= 0.99999994f ? 0.99999994f : v;
+        };
         std::vector<int32_t> pen_ids_buf, pen_cnt_buf;
         std::unordered_map<int32_t, int> pen_seen;
-        auto arm_gpu_sample = [&](int n_rows) -> bool {
+        auto arm_gpu_sample = [&](int n_rows, int n_draft_slots = 0) -> bool {
             if (!card_sample || n_rows < 1 || n_rows > 8) return false;
             if (has_penalty && n_rows > 1) return false;   // exact per-row sliding history fallback
             strata::kernels::GpuSampleParams gp{};
@@ -792,8 +799,12 @@ struct Session {
             gp.penalty_repeat = s.penalty_repeat;
             gp.penalty_freq = s.penalty_freq;
             gp.penalty_present = s.penalty_present;
-            std::uniform_real_distribution<float> udist(0.0f, 1.0f);
-            for (int i = 0; i < n_rows; ++i) gp.u[i] = udist(rng);
+            for (int i = 0; i < n_rows; ++i) gp.u[i] = next_u();
+            if (use_spec_reject && n_draft_slots > 0) {
+                for (int i = 0; i < n_draft_slots; ++i) gp.u_acc[i] = next_u();
+                gp.draft_slots = engine.draft_slots();
+                gp.n_draft_slots = n_draft_slots;
+            }
             if (has_penalty) {
                 const size_t n = s.penalty_last_n < 0 ? history.size() : std::min(history.size(), (size_t) s.penalty_last_n);
                 pen_seen.clear();
@@ -867,9 +878,9 @@ struct Session {
                 prefetched_draft = false;
                 strata::spec::DraftPolicy::Pick use = policy.choose(1, k, match);
                 int dcut_sent = 0;
+                int n_d = 0;
                 if (ask) {
                     const int max_d = std::min(most, block_window) - 1;
-                    int n_d = 0;
                     if (use_dcut && max_d > 0) {
                         double ask_ms = 0.0;
                         int avail = 0;
@@ -899,7 +910,27 @@ struct Session {
                             ++n_d;
                         }
                     } else {
+                        static const float spec_alpha = [] {
+                            const char* v = std::getenv("STRATA_SPEC_ALPHA");
+                            if (v && v[0] != '\0') {
+                                const float a = std::strtof(v, nullptr);
+                                if (a > 0.0f && a <= 2.0f) return a;
+                            }
+                            return 1.00f;
+                        }();
                         for (int32_t from = t; n_d < max_d && guesses.wants(n_d); from = d[n_d++]) {
+                            if (use_spec_reject) {
+                                strata::kernels::DraftSpecParams dsp{};
+                                dsp.temperature = s.temperature * spec_alpha;
+                                dsp.top_p = (s.top_p < 1.0f) ? std::min(1.0f, s.top_p + 0.05f) : 1.0f;
+                                dsp.min_p = s.min_p;
+                                dsp.top_k = s.top_k;
+                                dsp.u = next_u();
+                                dsp.slot = n_d;
+                                engine.set_draft_spec(dsp);
+                            } else {
+                                engine.clear_draft_spec();
+                            }
                             float p = 0.f;
                             const Clock::time_point asked_at = Clock::now();
                             d[n_d] = engine.draft(from, n_d, &p);
@@ -930,7 +961,8 @@ struct Session {
                         r.produced + use.t < max_new)
                         engine.fuse_draft_next();
                 } else {
-                    (void) arm_gpu_sample(use.t);
+                    const int spec_slots = (use_spec_reject && ask && !use.lookup) ? std::min(n_d, use.t - 1) : 0;
+                    (void) arm_gpu_sample(use.t, spec_slots);
                 }
                 engine.window(w, use.t);
                 // logits_of(i) is what follows w[i].  A guess that is what was picked has been through the model

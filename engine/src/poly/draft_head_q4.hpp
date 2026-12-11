@@ -9,6 +9,7 @@
 //      + FP16 scales, 1,152 B/row at N=2048) and scores 1..8 columns per launch via bank-conflict-free dp4a GEMV.
 #pragma once
 
+#include "strata/kernels/gpu_sample_sm75.hpp"
 #include "strata/poly/kernels.hpp"
 
 #include <cstddef>
@@ -159,8 +160,14 @@ void q4_draft_head_split22_pack(const void* head_src, uint32_t src_type, int n_i
                                 const int32_t* vocab_dev, int64_t out_rows, void* dst_split22, void* stream);
 
 /// Graph-safe 2-stage Split-2/2 draft head GEMV + Top-1/softmax directly writing `*out_guess` (`token` is compact index).
+/// When `d_spec != nullptr && d_slots != nullptr`, also supports graph-safe T > 0 sparse draft distribution sampling
+/// (`d_spec->temperature > 0.0f` writes top-64 real-vocab probabilities to `d_slots[d_spec->slot]` and samples `*out_guess`;
+/// `d_spec->temperature <= 0.0f` executes exact 0-ULP greedy argmax).
 void q4_draft_head_split22_pick(const void* split22_head, const float* x, void* act_buf, float* y_scratch, int n_in,
-                                int64_t n_rows, float scale, Likeliest* out_guess, void* stream);
+                                int64_t n_rows, float scale, Likeliest* out_guess, void* stream,
+                                const kernels::DraftSpecParams* d_spec = nullptr,
+                                const int32_t* vocab_dev = nullptr,
+                                kernels::DraftDistSlot* d_slots = nullptr);
 
 #endif  // !STRATA_GPU_METAL && !STRATA_GPU_SYCL
 

@@ -8,19 +8,47 @@
 
 namespace strata::kernels {
 
+/// Shale v0.3.4: Sparse normalized draft distribution for lossless GPU speculative rejection sampling (T > 0).
+/// Stores top-S (S <= 64) real target vocabulary IDs and normalized probabilities q(x) summing to 1.0,
+/// plus the sampled draft token `draft_id` and its probability `draft_prob = q(draft_id)`.
+constexpr int kSpecMaxCand  = 64;
+constexpr int kSpecMaxSlots = 8;
+
+struct DraftDistSlot {
+    int32_t draft_id   = -1;
+    float   draft_prob = 0.0f;
+    int32_t count      = 0;
+    int32_t id[kSpecMaxCand];
+    float   prob[kSpecMaxCand];
+};
+
+/// 24-byte control packet copied H2D inside the 1-Step MTP CUDA Graph before each draft step.
+/// When `temperature <= 0.0f`, draft head executes exact 0-ULP greedy argmax (zero overhead).
+struct DraftSpecParams {
+    float   temperature = 0.0f;
+    float   top_p       = 1.0f;
+    float   min_p       = 0.0f;
+    int32_t top_k       = 0;
+    float   u           = 0.0f;
+    int32_t slot        = 0;
+};
+
 struct GpuSampleState {
     bool ready = false;
     int max_rows = 0;
-    float*    d_blk_max  = nullptr;  // [max_rows, 64]
-    float*    d_cand_val = nullptr;  // [max_rows, 2048]
-    int32_t*  d_cand_id  = nullptr;  // [max_rows, 2048]
-    int32_t*  d_cand_cnt = nullptr;  // [max_rows]
-    int32_t*  d_hist     = nullptr;  // [max_rows, 64]
-    float*    d_sum_exp  = nullptr;  // [max_rows]
-    int32_t*  d_sampled  = nullptr;  // [max_rows]
-    int32_t*  h_sampled  = nullptr;  // pinned [max_rows]
-    int32_t*  d_pen_ids  = nullptr;  // [2048]
-    int32_t*  d_pen_cnt  = nullptr;  // [2048]
+    float*           d_blk_max     = nullptr;  // [max_rows, 64]
+    float*           d_cand_val    = nullptr;  // [max_rows, 2048]
+    int32_t*         d_cand_id     = nullptr;  // [max_rows, 2048]
+    int32_t*         d_cand_cnt    = nullptr;  // [max_rows]
+    int32_t*         d_hist        = nullptr;  // [max_rows, 64]
+    float*           d_sum_exp     = nullptr;  // [max_rows]
+    int32_t*         d_sampled     = nullptr;  // [max_rows]
+    int32_t*         h_sampled     = nullptr;  // pinned [max_rows]
+    int32_t*         d_pen_ids     = nullptr;  // [2048]
+    int32_t*         d_pen_cnt     = nullptr;  // [2048]
+    DraftDistSlot*   d_draft_slots = nullptr;  // [kSpecMaxSlots] (~4.3 KiB)
+    DraftSpecParams* d_draft_spec  = nullptr;  // [1] (24 B)
+    DraftSpecParams* h_draft_spec  = nullptr;  // pinned [1] (24 B)
 };
 
 struct GpuSampleParams {
@@ -32,6 +60,9 @@ struct GpuSampleParams {
     float penalty_freq    = 0.0f;
     float penalty_present = 0.0f;
     float u[8]            = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float u_acc[8]        = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const DraftDistSlot* draft_slots = nullptr;
+    int   n_draft_slots   = 0;
     const int32_t* pen_ids = nullptr;
     const int32_t* pen_cnt = nullptr;
     int   n_pen           = 0;
@@ -39,6 +70,9 @@ struct GpuSampleParams {
 
 /// STRATA_GPU_SAMPLE=1 (default ON on CUDA; set =0 to stay on original D2H logits + CPU Sampler::pick).
 bool gpu_sample_enabled();
+
+/// STRATA_SPEC_REJECT=1 (default ON on CUDA; set =0 to disable lossless T > 0 speculative rejection sampling).
+bool spec_reject_enabled();
 
 /// Allocate tiny (~150 KiB) reusable workspace for GPU T > 0 sampling (max_rows <= 8).
 bool gpu_sample_sm75_init(GpuSampleState* st, int max_rows);
