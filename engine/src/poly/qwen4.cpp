@@ -767,6 +767,11 @@ void Qwen4::alloc_caches() {
     score_floats_ = std::max({dense_sf, qsa_part_sf, qsa_score_min});
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     score_ = (float*) dmalloc(score_floats_ * sizeof(float), "the attention's scores");
+    if (qsa_sel_cap_ > 0 && !basinkv_on()) {
+        const size_t ws_bytes = q4_qsa_topk_ws_bytes(8);
+        qsa_topk_ws_ = dmalloc(ws_bytes, "QSA parallel top-k workspace");
+        ck(cudaMemset(qsa_topk_ws_, 0, ws_bytes), "QSA top-k workspace zero");
+    }
 #endif
 
     if (has_ple_ && runs(ple_layer_)) {
@@ -2496,7 +2501,7 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
             q4_qsa_score(idx_q_ + (size_t) off * iq, B.idx_pool, score_, max_blocks, max_blocks,
                          idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, at);
             q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
-                        top_blocks, B.idx_block, pos + off, m, st_, at);
+                        top_blocks, B.idx_block, pos + off, m, st_, at, qsa_topk_ws_);
             q4_qsa_attend(q_ + (size_t) off * hq, kc, vc, kq8_qsa, vq8_qsa, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                           att_ + (size_t) off * hq, score_, score_floats_, head_dim_, n_head_, n_kv_, m,
                           attn_scale_, qsa_ring, st_, pos + off, at, hot_margin);
@@ -3100,13 +3105,21 @@ void Qwen4::draft_rows(const int32_t* tokens, int first, int n) {
 // chunk whose launches read every position from at_: the indexer's small-row pool (q4_idx_store_pool with at), the
 // KV store (store_*_at) straight into the hot ring, and lin() below kStageRows rows (no prompt MMQ path).
 bool Qwen4::draft_rows_graph_ok(int first, int n) {
-    if (!block_layer_ || first >= n || basinkv_on() || rows_of_ || !images_.empty()) return false;
+    if (!block_layer_ || first >= n || basinkv_on() || rows_of_) return false;
     const int m = n - first;
     const int step_cap = std::max(1, std::min(buf_rows_ / 2, std::max(1, rows_ / hc_)));
     if (m > step_cap || m * hc_ >= kStageRows || m >= kStageRows) return false;
     const Block& B = blocks_[(size_t) n_layer_];
     if (B.idx_block > 0 && m > kIdxRawRing - B.idx_block) return false;
     const int64_t pos = pos_ + first;
+    // Shale v0.3.5: allow graphed draft_rows() after earlier screenshots in the conversation;
+    // only skip graph capture when an image actually overlaps this window's rotary/block positions.
+    if (!images_.empty()) {
+        const int64_t pad_back = B.idx_block > 0 ? (B.idx_block - 1) : 0;
+        for (const Image& im : images_) {
+            if (im.at < pos + m && im.at + im.n > pos - pad_back) return false;
+        }
+    }
     if (kv_ring() > 0) {
         if (!uva_qsa_direct(B) && !hot_ring_direct(B, pos, m)) return false;
         if (pos < prefetched_m_) prefetched_il_ = -1;   // attn_store()'s host bookkeeping for the hot ring

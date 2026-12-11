@@ -98,9 +98,12 @@ void q4_qsa_score(const float* idx_q, const float* idx_pool, float* score, int s
 /// Exact radix top-k selection of top_blocks complete blocks (ascending block index tie-breaking, emitted in
 /// ascending order) + incomplete tail positions (p+1)%idx_block -> sel_ids [rows, sel_cap] and sel_count [rows].
 /// When (p+1)/idx_block <= top_blocks, emits 0..p directly.
+/// Optional preallocated zero-initialized workspace `ws` (size q4_qsa_topk_ws_bytes(max_rows)) enables
+/// multi-CTA parallel top-k for rows <= 8 (Shale v0.3.5, STRATA_QSA_INDEX_OPT=1).
+size_t q4_qsa_topk_ws_bytes(int max_rows);
 void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
                  int top_blocks, int idx_block, int64_t pos, int rows, void* stream,
-                 const long long* at = nullptr);
+                 const long long* at = nullptr, void* ws = nullptr);
 
 /// Sparse GQA attention over sel_ids [rows, sel_cap] (sel_count [rows] valid cells per token).
 /// Supports FP16 caches (keys/vals) or Q8_0 caches (kq8/vq8 with codes != nullptr; also used by Q4_0 via Q8 unpack).

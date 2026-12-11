@@ -904,6 +904,487 @@ q4_qsa_topk_coal_kernel(const float* __restrict__ score, int score_stride,
     if (tid == 0) sel_count[qi] = top_blocks * idx_block + n_tail;
 }
 
+// ---- Shale v0.3.5: 0-ULP Decode QSA Score (Multi-Row Subwarp-8 __ldcs) + Multi-CTA Parallel Top-K ----
+// Eliminates M-times redundant idx_pool reads in decode (M=1..8) and single-CTA radix bottleneck across 68 SMs.
+
+template<int ROWS>
+__global__ void __launch_bounds__(256)
+q4_qsa_score_sub8_cs_kernel(const float* __restrict__ idx_q, const float* __restrict__ idx_pool,
+                            float* __restrict__ score, int score_stride, int max_blocks,
+                            int idx_heads, int idx_dim, int idx_block, long long pos,
+                            const long long* __restrict__ at) {
+    const int sub = threadIdx.x >> 3;   // 0..31 -> 32 pooled blocks per CTA
+    const int g   = threadIdx.x & 7;    // 0..7  -> 8 threads per block (4 float4s each)
+    const int b = blockIdx.x * 32 + sub;
+    if (b >= max_blocks) return;
+
+    const long long p0 = at ? at[0] : pos;
+    const long long nv_max = (p0 + ROWS) / idx_block;
+    if (b >= nv_max) {
+        if (g == 0) {
+#pragma unroll
+            for (int t = 0; t < ROWS; ++t) score[(size_t) t * score_stride + b] = -INFINITY;
+        }
+        return;
+    }
+
+    // Streaming loads (__ldcs) keep idx_q pinned in L1 while reading idx_pool ONCE for all ROWS tokens.
+    // Lane g owns quads {g, g+8, g+16, g+24}; (d0+d2)+(d1+d3) + shfl(4,2,1) matches 32-lane warp_sum(16,8,4,2,1) 0-ULP!
+    const float4* kb = reinterpret_cast<const float4*>(idx_pool + (size_t) b * 128);
+    const float4 k0 = __ldcs(kb + g);
+    const float4 k1 = __ldcs(kb + g + 8);
+    const float4 k2 = __ldcs(kb + g + 16);
+    const float4 k3 = __ldcs(kb + g + 24);
+
+    float total[ROWS];
+#pragma unroll
+    for (int t = 0; t < ROWS; ++t) total[t] = 0.0f;
+
+    for (int h = 0; h < idx_heads; ++h) {
+#pragma unroll
+        for (int t = 0; t < ROWS; ++t) {
+            const float4* qh = reinterpret_cast<const float4*>(idx_q + ((size_t) t * idx_heads + h) * 128);
+            const float4 q0 = __ldg(qh + g);
+            const float4 q1 = __ldg(qh + g + 8);
+            const float4 q2 = __ldg(qh + g + 16);
+            const float4 q3 = __ldg(qh + g + 24);
+            const float d0 = k0.x * q0.x + k0.y * q0.y + k0.z * q0.z + k0.w * q0.w;
+            const float d2 = k2.x * q2.x + k2.y * q2.y + k2.z * q2.z + k2.w * q2.w;
+            const float d1 = k1.x * q1.x + k1.y * q1.y + k1.z * q1.z + k1.w * q1.w;
+            const float d3 = k3.x * q3.x + k3.y * q3.y + k3.z * q3.z + k3.w * q3.w;
+            float d = (d0 + d2) + (d1 + d3);
+            const unsigned sub_mask = 0xffu << (threadIdx.x & 24);
+            d += __shfl_xor_sync(sub_mask, d, 4);
+            d += __shfl_xor_sync(sub_mask, d, 2);
+            d += __shfl_xor_sync(sub_mask, d, 1);
+            total[t] += (d > 0.0f ? d : 0.0f);
+        }
+    }
+    if (g == 0) {
+        const float inv_sqrt_d = rsqrtf(float(idx_dim));
+#pragma unroll
+        for (int t = 0; t < ROWS; ++t) {
+            const long long nv_t = (p0 + t + 1) / idx_block;
+            score[(size_t) t * score_stride + b] = (b < nv_t) ? (total[t] * inv_sqrt_d) : -INFINITY;
+        }
+    }
+}
+
+#if !defined(STRATA_USE_HIP)
+static constexpr int kQsaTopkCandCap = 4096;
+struct Q4QsaTopkRowWs {
+    uint32_t g_hist[2048];
+    uint32_t done_p12;
+    uint32_t done_p34;
+    uint32_t cand_write;
+    uint32_t d0, above0, cand_cnt, thr, eq_budget, fast_mode;
+    uint32_t cta_gt0[32];
+    uint32_t cta_sel_off[32];
+    uint32_t cta_eq_off[32];
+    uint32_t cand_k[kQsaTopkCandCap];
+    uint16_t cand_c[kQsaTopkCandCap];
+};
+
+__device__ __forceinline__ void q4_warp_hist_add(uint32_t* hist, uint32_t bin, int lane) {
+    const unsigned mask = __activemask();
+    const unsigned peers = __match_any_sync(mask, bin);
+    const int leader = __ffs(peers) - 1;
+    if (lane == leader) atomicAdd(&hist[bin], __popc(peers));
+}
+
+__global__ void __launch_bounds__(256)
+q4_qsa_topk_p12_kernel(const float* __restrict__ score, int score_stride,
+                       Q4QsaTopkRowWs* __restrict__ ws, int S,
+                       int top_blocks, int idx_block, long long pos,
+                       const long long* __restrict__ at) {
+    __shared__ uint32_t sh[2048];
+    __shared__ int s_wsum[8];
+    __shared__ int s_is_last;
+
+    const int c = blockIdx.x, qi = blockIdx.y;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const long long p = (at ? at[0] : pos) + qi;
+    const int nv = (int) ((p + 1) / idx_block);
+    if (nv <= top_blocks) return;
+
+    for (int i = tid; i < 2048; i += 256) sh[i] = 0;
+    __syncthreads();
+
+    const int chunk = (nv + S - 1) / S;
+    const int b0 = c * chunk;
+    const int b1 = min(nv, b0 + chunk);
+    const float* sc = score + (size_t) qi * score_stride;
+
+    const int mis = (int) ((((uintptr_t) (sc + b0)) & 15u) >> 2);
+    const int b_al0 = min(b1, b0 + ((4 - mis) & 3));
+    const int b_al1 = b_al0 + ((b1 - b_al0) & ~3);
+    for (int b = b0 + tid; b < b_al0; b += 256) atomicAdd(&sh[order_key(sc[b]) >> 21], 1);
+    const float4* sc4 = reinterpret_cast<const float4*>(sc + b_al0);
+    const int n4 = (b_al1 - b_al0) >> 2;
+    for (int i = tid; i < n4; i += 256) {
+        const float4 v = sc4[i];
+        q4_warp_hist_add(sh, order_key(v.x) >> 21, lane);
+        q4_warp_hist_add(sh, order_key(v.y) >> 21, lane);
+        q4_warp_hist_add(sh, order_key(v.z) >> 21, lane);
+        q4_warp_hist_add(sh, order_key(v.w) >> 21, lane);
+    }
+    for (int b = b_al1 + tid; b < b1; b += 256) atomicAdd(&sh[order_key(sc[b]) >> 21], 1);
+    __syncthreads();
+
+    Q4QsaTopkRowWs& row = ws[qi];
+    for (int i = tid; i < 2048; i += 256) {
+        const uint32_t v = sh[i];
+        if (v) atomicAdd(&row.g_hist[i], v);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        __threadfence();
+        const uint32_t prev = atomicAdd(&row.done_p12, 1u);
+        s_is_last = (prev + 1u == (uint32_t) S) ? 1 : 0;
+    }
+    __syncthreads();
+    if (!s_is_last) return;
+
+    // L2-coherent read of g_hist into SMEM & self-zero for next call (zero cudaMemset!)
+    for (int i = tid; i < 2048; i += 256) {
+        sh[i] = __ldcg(&row.g_hist[i]);
+        row.g_hist[i] = 0;
+    }
+    __syncthreads();
+
+    const int w_hi = 2047 - warp * 256;
+    const int w_lo = w_hi - 255;
+    int wsum = 0;
+    for (int i = w_hi - lane; i >= w_lo; i -= 32) wsum += (int) sh[i];
+    wsum = (int) warp_sum((float) wsum);
+    if (lane == 0) s_wsum[warp] = wsum;
+    __syncthreads();
+
+    if (tid == 0) {
+        int cum = 0, target_w = 7;
+        for (int w = 0; w < 8; ++w) {
+            if (cum + s_wsum[w] >= top_blocks) { target_w = w; break; }
+            cum += s_wsum[w];
+        }
+        int d = 2047 - target_w * 256;
+        const int d_lo = d - 255;
+        for (; d > d_lo; --d) {
+            if (cum + (int) sh[d] >= top_blocks) break;
+            cum += (int) sh[d];
+        }
+        row.d0 = (uint32_t) d;
+        row.above0 = (uint32_t) cum;
+        row.cand_cnt = sh[d];
+        row.fast_mode = (sh[d] <= (uint32_t) kQsaTopkCandCap) ? 1u : 0u;
+        row.cand_write = 0;
+        row.done_p12 = 0;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+q4_qsa_topk_p34_kernel(const float* __restrict__ score, int score_stride,
+                       Q4QsaTopkRowWs* __restrict__ ws, int S,
+                       int top_blocks, int idx_block, long long pos,
+                       const long long* __restrict__ at) {
+    __shared__ uint32_t sh[2048];
+    __shared__ int s_wsum[8];
+    __shared__ uint32_t s_gt0;
+    __shared__ uint32_t s_cta_gt[32], s_cta_eq[32];
+    __shared__ int s_digit, s_above, s_is_last;
+
+    const int c = blockIdx.x, qi = blockIdx.y;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const long long p = (at ? at[0] : pos) + qi;
+    const int nv = (int) ((p + 1) / idx_block);
+    if (nv <= top_blocks) return;
+
+    Q4QsaTopkRowWs& row = ws[qi];
+    if (!__ldcg(&row.fast_mode)) return;
+    const uint32_t d0 = __ldcg(&row.d0);
+
+    if (tid == 0) s_gt0 = 0;
+    __syncthreads();
+
+    const int chunk = (nv + S - 1) / S;
+    const int b0 = c * chunk;
+    const int b1 = min(nv, b0 + chunk);
+    const float* sc = score + (size_t) qi * score_stride;
+
+    int local_gt = 0;
+    const int mis = (int) ((((uintptr_t) (sc + b0)) & 15u) >> 2);
+    const int b_al0 = min(b1, b0 + ((4 - mis) & 3));
+    const int b_al1 = b_al0 + ((b1 - b_al0) & ~3);
+
+    auto handle_k = [&](uint32_t k) {
+        const uint32_t bin = k >> 21;
+        if (bin > d0) ++local_gt;
+        const bool is_eq = (bin == d0);
+        const unsigned am = __activemask();
+        const unsigned m = __ballot_sync(am, is_eq);
+        if (m) {
+            const int cnt = __popc(m);
+            const int first = __ffs(m) - 1;
+            uint32_t base = 0;
+            if (lane == first) base = atomicAdd(&row.cand_write, (uint32_t) cnt);
+            base = __shfl_sync(am, base, first);
+            if (is_eq) {
+                const uint32_t slot = base + (uint32_t) __popc(m & ((1u << lane) - 1u));
+                if (slot < (uint32_t) kQsaTopkCandCap) {
+                    row.cand_k[slot] = k;
+                    row.cand_c[slot] = (uint16_t) c;
+                }
+            }
+        }
+    };
+    for (int b = b0 + tid; b < b_al0; b += 256) handle_k(order_key(sc[b]));
+    const float4* sc4 = reinterpret_cast<const float4*>(sc + b_al0);
+    const int n4 = (b_al1 - b_al0) >> 2;
+    for (int i = tid; i < n4; i += 256) {
+        const float4 v = sc4[i];
+        handle_k(order_key(v.x));
+        handle_k(order_key(v.y));
+        handle_k(order_key(v.z));
+        handle_k(order_key(v.w));
+    }
+    for (int b = b_al1 + tid; b < b1; b += 256) handle_k(order_key(sc[b]));
+
+    local_gt = (int) warp_sum((float) local_gt);
+    if (lane == 0 && local_gt > 0) atomicAdd(&s_gt0, (uint32_t) local_gt);
+    __syncthreads();
+    if (tid == 0) row.cta_gt0[c] = s_gt0;
+    __syncthreads();
+
+    if (tid == 0) {
+        __threadfence();
+        const uint32_t prev = atomicAdd(&row.done_p34, 1u);
+        s_is_last = (prev + 1u == (uint32_t) S) ? 1 : 0;
+    }
+    __syncthreads();
+    if (!s_is_last) return;
+
+    const int n_cand = (int) __ldcg(&row.cand_cnt);
+    uint32_t prefix = d0 << 21;
+    int above = (int) __ldcg(&row.above0);
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int shift = (pass == 0) ? 10 : 0;
+        const int nb    = (pass == 0) ? 2048 : 1024;
+        const uint32_t bmask = (uint32_t) (nb - 1);
+        for (int i = tid; i < nb; i += 256) sh[i] = 0;
+        __syncthreads();
+        const uint32_t hi_mask = (pass == 0) ? (0xffffffffu << 21) : (0xffffffffu << 10);
+        for (int i = tid; i < n_cand; i += 256) {
+            const uint32_t k = __ldcg(&row.cand_k[i]);
+            if ((k & hi_mask) == prefix) atomicAdd(&sh[(k >> shift) & bmask], 1);
+        }
+        __syncthreads();
+        const int ch = nb >> 3;
+        const int w_hi = nb - 1 - warp * ch;
+        const int w_lo = w_hi - ch + 1;
+        int wsum = 0;
+        for (int i = w_hi - lane; i >= w_lo; i -= 32) wsum += (int) sh[i];
+        wsum = (int) warp_sum((float) wsum);
+        if (lane == 0) s_wsum[warp] = wsum;
+        __syncthreads();
+        if (tid == 0) {
+            int cum = above, target_w = 7;
+            for (int w = 0; w < 8; ++w) {
+                if (cum + s_wsum[w] >= top_blocks) { target_w = w; break; }
+                cum += s_wsum[w];
+            }
+            int d = nb - 1 - target_w * ch;
+            const int d_lo = d - ch + 1;
+            for (; d > d_lo; --d) {
+                if (cum + (int) sh[d] >= top_blocks) break;
+                cum += (int) sh[d];
+            }
+            s_digit = d;
+            s_above = cum;
+        }
+        __syncthreads();
+        prefix |= (uint32_t) s_digit << shift;
+        above = s_above;
+        __syncthreads();
+    }
+
+    const uint32_t thr = prefix;
+    const uint32_t eq_budget = (uint32_t) (top_blocks - above);
+    if (tid < S) {
+        s_cta_gt[tid] = __ldcg(&row.cta_gt0[tid]);
+        s_cta_eq[tid] = 0;
+    }
+    __syncthreads();
+    for (int i = tid; i < n_cand; i += 256) {
+        const uint32_t k = __ldcg(&row.cand_k[i]);
+        if (k > thr) atomicAdd(&s_cta_gt[__ldcg(&row.cand_c[i])], 1u);
+        else if (k == thr) atomicAdd(&s_cta_eq[__ldcg(&row.cand_c[i])], 1u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        row.thr = thr;
+        row.eq_budget = eq_budget;
+        row.done_p34 = 0;
+        uint32_t sel_off = 0, eq_off = 0;
+        for (int cc = 0; cc < S; ++cc) {
+            row.cta_sel_off[cc] = sel_off;
+            row.cta_eq_off[cc] = eq_off;
+            const uint32_t take_eq = (eq_off < eq_budget) ? min(s_cta_eq[cc], eq_budget - eq_off) : 0u;
+            sel_off += s_cta_gt[cc] + take_eq;
+            eq_off += s_cta_eq[cc];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+q4_qsa_topk_p5_fast_kernel(const float* __restrict__ score, int score_stride,
+                           const Q4QsaTopkRowWs* __restrict__ ws,
+                           int32_t* __restrict__ sel_ids, int sel_cap, int32_t* __restrict__ sel_count,
+                           int S, int top_blocks, int idx_block, long long pos,
+                           const long long* __restrict__ at) {
+    __shared__ int s_wg[8], s_we[8];
+    const int c = blockIdx.x, qi = blockIdx.y;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const long long p = (at ? at[0] : pos) + qi;
+    const int n_kv = (int) (p + 1), nv = n_kv / idx_block, n_tail = n_kv - nv * idx_block;
+    int32_t* out = sel_ids + (size_t) qi * sel_cap;
+
+    if (nv <= top_blocks) {
+        if (c == 0) {
+            if (tid == 0) sel_count[qi] = n_kv;
+            for (int j = tid; j < n_kv; j += 256) out[j] = j;
+        }
+        return;
+    }
+
+    const Q4QsaTopkRowWs& row = ws[qi];
+    if (!__ldcg(&row.fast_mode)) return;
+    if (c == 0) {
+        if (tid < n_tail) out[top_blocks * idx_block + tid] = nv * idx_block + tid;
+        if (tid == 0) sel_count[qi] = top_blocks * idx_block + n_tail;
+    }
+    int written = (int) __ldcg(&row.cta_sel_off[c]);
+    const int my_end = (c + 1 < S) ? (int) __ldcg(&row.cta_sel_off[c + 1]) : top_blocks;
+    if (written >= my_end) return;
+
+    const uint32_t thr = __ldcg(&row.thr);
+    const int eq_budget = (int) __ldcg(&row.eq_budget);
+    int eq_seen = (int) __ldcg(&row.cta_eq_off[c]);
+
+    const int chunk = (nv + S - 1) / S;
+    const int b0 = c * chunk;
+    const int b1 = min(nv, b0 + chunk);
+    const float* sc = score + (size_t) qi * score_stride;
+    const unsigned lt = (1u << lane) - 1u;
+
+    for (int base = b0; base < b1; base += 256) {
+        const int b = base + tid;
+        const uint32_t k = b < b1 ? order_key(sc[b]) : 0u;
+        const bool g = b < b1 && k > thr;
+        const bool e = b < b1 && k == thr;
+        const unsigned me = __ballot_sync(0xffffffffu, e);
+        const unsigned mg = __ballot_sync(0xffffffffu, g);
+        if (lane == 0) { s_we[warp] = __popc(me); s_wg[warp] = __popc(mg); }
+        __syncthreads();
+        int any = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) any |= (s_we[w] | s_wg[w]);
+        if (!any) { __syncthreads(); continue; }
+
+        int e_before = eq_seen, e_round = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) { e_before += w < warp ? s_we[w] : 0; e_round += s_we[w]; }
+        const bool sel = g || (e && e_before + __popc(me & lt) < eq_budget);
+        const unsigned ms = __ballot_sync(0xffffffffu, sel);
+        if (lane == 0) s_wg[warp] = __popc(ms);
+        __syncthreads();
+        int s_before = written, s_round = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) { s_before += w < warp ? s_wg[w] : 0; s_round += s_wg[w]; }
+        if (sel) {
+            int wpos = (s_before + __popc(ms & lt)) * idx_block;
+            for (int cc = 0; cc < idx_block; ++cc) out[wpos++] = b * idx_block + cc;
+        }
+        eq_seen += e_round;
+        written += s_round;
+        __syncthreads();
+    }
+}
+
+// Conditional fallback for pathological ties (cand_cnt > 4096): 1-instruction early exit in all normal rounds!
+__global__ void __launch_bounds__(256)
+q4_qsa_topk_fallback_kernel(const float* __restrict__ score, int score_stride,
+                            const Q4QsaTopkRowWs* __restrict__ ws,
+                            int32_t* __restrict__ sel_ids, int sel_cap, int32_t* __restrict__ sel_count,
+                            int top_blocks, int idx_block, long long pos,
+                            const long long* __restrict__ at) {
+    __shared__ int hist[256];
+    __shared__ int s_digit, s_above;
+    __shared__ int s_wg[8], s_we[8];
+
+    const int qi = blockIdx.x;
+    const long long p = (at ? at[0] : pos) + qi;
+    const int n_kv = (int) (p + 1), nv = n_kv / idx_block;
+    if (nv <= top_blocks || __ldcg(&ws[qi].fast_mode) != 0u) return;
+
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int n_tail = n_kv - nv * idx_block;
+    int32_t* out = sel_ids + (size_t) qi * sel_cap;
+    const float* sc = score + (size_t) qi * score_stride;
+    uint32_t prefix = 0u;
+    int above = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[tid] = 0;
+        __syncthreads();
+        const uint32_t hi_mask = (shift == 24) ? 0u : (0xffffffffu << (shift + 8));
+        for (int b = tid; b < nv; b += 256) {
+            const uint32_t k = order_key(sc[b]);
+            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[(k >> shift) & 255u], 1);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int cum = above, d = 255;
+            for (; d > 0; --d) { if (cum + hist[d] >= top_blocks) break; cum += hist[d]; }
+            s_digit = d; s_above = cum;
+        }
+        __syncthreads();
+        prefix |= (uint32_t) s_digit << shift;
+        above = s_above;
+        __syncthreads();
+    }
+    const uint32_t thr = prefix;
+    const int eq_budget = top_blocks - above;
+    const unsigned lt = (1u << lane) - 1u;
+    int eq_seen = 0, written = 0;
+    for (int base = 0; base < nv; base += 256) {
+        const int b = base + tid;
+        const uint32_t k = b < nv ? order_key(sc[b]) : 0u;
+        const bool g = b < nv && k > thr;
+        const bool e = b < nv && k == thr;
+        const unsigned me = __ballot_sync(0xffffffffu, e);
+        if (lane == 0) s_we[warp] = __popc(me);
+        __syncthreads();
+        int e_before = eq_seen, e_round = 0;
+        for (int w = 0; w < 8; ++w) { e_before += w < warp ? s_we[w] : 0; e_round += s_we[w]; }
+        const bool sel = g || (e && e_before + __popc(me & lt) < eq_budget);
+        const unsigned ms = __ballot_sync(0xffffffffu, sel);
+        if (lane == 0) s_wg[warp] = __popc(ms);
+        __syncthreads();
+        int s_before = written, s_round = 0;
+        for (int w = 0; w < 8; ++w) { s_before += w < warp ? s_wg[w] : 0; s_round += s_wg[w]; }
+        if (sel) {
+            int wpos = (s_before + __popc(ms & lt)) * idx_block;
+            for (int c = 0; c < idx_block; ++c) out[wpos++] = b * idx_block + c;
+        }
+        eq_seen += e_round;
+        written += s_round;
+        __syncthreads();
+    }
+    if (tid < n_tail) out[top_blocks * idx_block + tid] = nv * idx_block + tid;
+    if (tid == 0) sel_count[qi] = top_blocks * idx_block + n_tail;
+}
+#endif
+
 // Sparse GQA KV loaders (FP16 or Q8_0, with optional hybrid VRAM-ring + UVA-host selection).
 template <bool IS_Q8, bool HYBRID_UVA = false>
 __device__ __forceinline__ void load_k8(const uint16_t* keys, Kvq8 kq8, size_t row, int kvh, int n_kv,
@@ -2390,9 +2871,22 @@ void q4_idx_store_pool_seqs(const float* idx_kraw, const float* w_k_norm, const 
 
 namespace {
 // q4_qsa_score_tiled(): tests compare the kernels; STRATA_QSA_TILED=0 keeps the warp-per-block scoring kernel and
-// the per-thread-range top-k
+// the per-thread-range top-k. STRATA_QSA_INDEX_OPT=0 disables Shale v0.3.5 decode multi-row score & split-N top-k.
 bool g_qsa_score_tiled = [] { const char* v = std::getenv("STRATA_QSA_TILED"); return !(v && std::atoi(v) == 0); }();
+bool g_qsa_index_opt = [] {
+    const char* v = std::getenv("STRATA_QSA_INDEX_OPT");
+    return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
+}();
 }  // namespace
+
+size_t q4_qsa_topk_ws_bytes(int max_rows) {
+#if !defined(STRATA_USE_HIP)
+    return (size_t) (max_rows > 0 ? max_rows : 1) * sizeof(Q4QsaTopkRowWs);
+#else
+    (void) max_rows;
+    return 64;
+#endif
+}
 
 void q4_qsa_score_tiled(bool on) { g_qsa_score_tiled = on; }
 
@@ -2407,6 +2901,21 @@ void q4_qsa_score(const float* idx_q, const float* idx_pool, float* score, int s
         launched("q4_qsa_score");
         return;
     }
+    if (g_qsa_index_opt && g_qsa_score_tiled && idx_dim == 128 && rows >= 1 && rows <= 8) {
+        const int g = grid_div(max_blocks, 32);
+        switch (rows) {
+            case 1: q4_qsa_score_sub8_cs_kernel<1><<<g, 256, 0, cs(stream)>>>(idx_q, idx_pool, score, score_stride, max_blocks, idx_heads, idx_dim, idx_block, (long long) pos, at); break;
+            case 2: q4_qsa_score_sub8_cs_kernel<2><<<g, 256, 0, cs(stream)>>>(idx_q, idx_pool, score, score_stride, max_blocks, idx_heads, idx_dim, idx_block, (long long) pos, at); break;
+            case 3: q4_qsa_score_sub8_cs_kernel<3><<<g, 256, 0, cs(stream)>>>(idx_q, idx_pool, score, score_stride, max_blocks, idx_heads, idx_dim, idx_block, (long long) pos, at); break;
+            case 4: q4_qsa_score_sub8_cs_kernel<4><<<g, 256, 0, cs(stream)>>>(idx_q, idx_pool, score, score_stride, max_blocks, idx_heads, idx_dim, idx_block, (long long) pos, at); break;
+            case 5: q4_qsa_score_sub8_cs_kernel<5><<<g, 256, 0, cs(stream)>>>(idx_q, idx_pool, score, score_stride, max_blocks, idx_heads, idx_dim, idx_block, (long long) pos, at); break;
+            case 6: q4_qsa_score_sub8_cs_kernel<6><<<g, 256, 0, cs(stream)>>>(idx_q, idx_pool, score, score_stride, max_blocks, idx_heads, idx_dim, idx_block, (long long) pos, at); break;
+            case 7: q4_qsa_score_sub8_cs_kernel<7><<<g, 256, 0, cs(stream)>>>(idx_q, idx_pool, score, score_stride, max_blocks, idx_heads, idx_dim, idx_block, (long long) pos, at); break;
+            case 8: q4_qsa_score_sub8_cs_kernel<8><<<g, 256, 0, cs(stream)>>>(idx_q, idx_pool, score, score_stride, max_blocks, idx_heads, idx_dim, idx_block, (long long) pos, at); break;
+        }
+        launched("q4_qsa_score");
+        return;
+    }
     const dim3 blocks(grid_div(max_blocks, 8), rows);
     q4_qsa_score_kernel<<<blocks, 256, 0, cs(stream)>>>(
         idx_q, idx_pool, score, score_stride, max_blocks, idx_heads, idx_dim, idx_block, (long long) pos, at);
@@ -2414,8 +2923,27 @@ void q4_qsa_score(const float* idx_q, const float* idx_pool, float* score, int s
 }
 
 void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
-                 int top_blocks, int idx_block, int64_t pos, int rows, void* stream, const long long* at) {
+                 int top_blocks, int idx_block, int64_t pos, int rows, void* stream,
+                 const long long* at, void* ws) {
     if (rows <= 0) return;
+#if !defined(STRATA_USE_HIP)
+    if (g_qsa_index_opt && g_qsa_score_tiled && ws != nullptr && rows >= 1 && rows <= 8) {
+        auto* row_ws = static_cast<Q4QsaTopkRowWs*>(ws);
+        const int S = (rows <= 2) ? 32 : 16;
+        q4_qsa_topk_p12_kernel<<<dim3(S, rows), 256, 0, cs(stream)>>>(
+            score, score_stride, row_ws, S, top_blocks, idx_block, (long long) pos, at);
+        q4_qsa_topk_p34_kernel<<<dim3(S, rows), 256, 0, cs(stream)>>>(
+            score, score_stride, row_ws, S, top_blocks, idx_block, (long long) pos, at);
+        q4_qsa_topk_p5_fast_kernel<<<dim3(S, rows), 256, 0, cs(stream)>>>(
+            score, score_stride, row_ws, sel_ids, sel_cap, sel_count, S, top_blocks, idx_block, (long long) pos, at);
+        q4_qsa_topk_fallback_kernel<<<rows, 256, 0, cs(stream)>>>(
+            score, score_stride, row_ws, sel_ids, sel_cap, sel_count, top_blocks, idx_block, (long long) pos, at);
+        launched("q4_qsa_topk");
+        return;
+    }
+#else
+    (void) ws;
+#endif
     if (g_qsa_score_tiled) {
         q4_qsa_topk_coal_kernel<<<rows, 256, 0, cs(stream)>>>(
             score, score_stride, sel_ids, sel_cap, sel_count, top_blocks, idx_block, (long long) pos, at);
