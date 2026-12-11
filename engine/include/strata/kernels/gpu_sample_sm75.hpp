@@ -33,22 +33,36 @@ struct DraftSpecParams {
     int32_t slot        = 0;
 };
 
+/// 88-byte per-verify-round sampler packet copied H2D inside the Verify-Tail CUDA Graph.
+struct GpuSampleExecParams {
+    float   temperature   = 1.0f;
+    float   top_p         = 1.0f;
+    float   min_p         = 0.0f;
+    int32_t top_k         = 0;
+    int32_t n_draft_slots = 0;
+    int32_t need_full_sum = 0;
+    float   u[8]          = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float   u_acc[8]      = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+};
+
 struct GpuSampleState {
     bool ready = false;
     int max_rows = 0;
-    float*           d_blk_max     = nullptr;  // [max_rows, 64]
-    float*           d_cand_val    = nullptr;  // [max_rows, 2048]
-    int32_t*         d_cand_id     = nullptr;  // [max_rows, 2048]
-    int32_t*         d_cand_cnt    = nullptr;  // [max_rows]
-    int32_t*         d_hist        = nullptr;  // [max_rows, 64]
-    float*           d_sum_exp     = nullptr;  // [max_rows]
-    int32_t*         d_sampled     = nullptr;  // [max_rows]
-    int32_t*         h_sampled     = nullptr;  // pinned [max_rows]
-    int32_t*         d_pen_ids     = nullptr;  // [2048]
-    int32_t*         d_pen_cnt     = nullptr;  // [2048]
-    DraftDistSlot*   d_draft_slots = nullptr;  // [kSpecMaxSlots] (~4.3 KiB)
-    DraftSpecParams* d_draft_spec  = nullptr;  // [1] (24 B)
-    DraftSpecParams* h_draft_spec  = nullptr;  // pinned [1] (24 B)
+    float*               d_blk_max     = nullptr;  // [max_rows, 64]
+    float*               d_cand_val    = nullptr;  // [max_rows, 2048]
+    int32_t*             d_cand_id     = nullptr;  // [max_rows, 2048]
+    int32_t*             d_cand_cnt    = nullptr;  // [max_rows]
+    int32_t*             d_hist        = nullptr;  // [max_rows, 64]
+    float*               d_sum_exp     = nullptr;  // [max_rows]
+    int32_t*             d_sampled     = nullptr;  // [max_rows]
+    int32_t*             h_sampled     = nullptr;  // pinned [max_rows]
+    int32_t*             d_pen_ids     = nullptr;  // [2048]
+    int32_t*             d_pen_cnt     = nullptr;  // [2048]
+    DraftDistSlot*       d_draft_slots = nullptr;  // [kSpecMaxSlots] (~4.3 KiB)
+    DraftSpecParams*     d_draft_spec  = nullptr;  // [1] (24 B)
+    DraftSpecParams*     h_draft_spec  = nullptr;  // pinned [1] (24 B)
+    GpuSampleExecParams* d_exec_params = nullptr;  // [1] (88 B)
+    GpuSampleExecParams* h_exec_params = nullptr;  // pinned [1] (88 B)
 };
 
 struct GpuSampleParams {
@@ -85,5 +99,12 @@ void gpu_sample_sm75_free(GpuSampleState* st);
 /// so the caller can seamlessly fall back to D2H + CPU Sampler::pick for that row.
 bool gpu_sample_sm75_launch(GpuSampleState* st, float* d_logits, int n_vocab, int n_rows,
                             const GpuSampleParams& params, void* stream);
+
+/// Populate pinned `st->h_exec_params` before launching a captured Verify-Tail CUDA Graph.
+void gpu_sample_sm75_set_exec_params(GpuSampleState* st, const GpuSampleParams& params);
+
+/// Graph-capturable GPU sampling (no penalty path): copies `h_exec_params -> d_exec_params` inside the graph,
+/// executes the 5 sampling kernels reading dynamic parameters from `d_exec_params`, and copies `d_sampled -> h_sampled`.
+bool gpu_sample_sm75_launch_graphed(GpuSampleState* st, float* d_logits, int n_vocab, int n_rows, void* stream);
 
 }  // namespace strata::kernels

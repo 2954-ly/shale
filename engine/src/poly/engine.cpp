@@ -11476,35 +11476,91 @@ void Engine::window(const int32_t* tokens, int t) {
     sampled_ok_ = false;
     sampled_n_ = 0;
     const bool raw_h = draft_ && draft_h_from_residual();
-    if (raw_h) {
-        const size_t dh = (size_t) draft_h_floats();
-        if (t < kStageRows) copy2(r_, hn_ + dh, t * (int) dh, nullptr, nullptr, 0, st_);
-        else ck(cudaMemcpyAsync(hn_ + dh, r_, (size_t) t * dh * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
-                "draft");
-    }
     float* h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
-    output_rows(0, t, h);
-    if (picks && lmhead_prune_.ready && t >= 1 && t <= 8 && output_.scale == 1.0f) {
-        kernels::lmhead_prune_sm75_picks(&lmhead_prune_, h, d_picks_, t, st_);
-        ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
-           "logits");
-        if (want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
+    static const bool tail_graph_on = [] {
+        const char* v = std::getenv("STRATA_TAIL_GRAPH");
+        return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
+    }();
+    const bool tail_can_graph =
+#if defined(STRATA_GPU_METAL)
+        false;
+#else
+        !opt_.dump && decode_graph_sm75() && tail_graph_on && !want_fuse && t >= 1 && t <= 8 && t < kStageRows;
+#endif
+    int tail_mode = 0;
+    if (tail_can_graph) {
+        if (picks && lmhead_prune_.ready && output_.scale == 1.0f) tail_mode = 2;
+        else if (picks) tail_mode = 3;
+        else if (do_sample && eval_sample_params_.n_pen == 0) tail_mode = 1;
+    }
+    if (tail_mode != 0) {
+        if (tail_mode == 1) {
+            kernels::gpu_sample_sm75_set_exec_params(&gpu_sample_, eval_sample_params_);
+            sampled_ok_ = true;
+            sampled_n_ = t;
+        }
+        const std::vector<int> tkey{INT_MIN + 3, t, tail_mode, raw_h ? 1 : 0, (prompt_lent_ || work_lent_) ? 1 : 0};
+        void*& tg = passes_[tkey];
+        if (!tg) {
+            tg = record([&] {
+                if (raw_h) {
+                    const size_t dh = (size_t) draft_h_floats();
+                    copy2(r_, hn_ + dh, t * (int) dh, nullptr, nullptr, 0, st_);
+                }
+                output_rows(0, t, h);
+                if (tail_mode == 2) {
+                    kernels::lmhead_prune_sm75_picks(&lmhead_prune_, h, d_picks_, t, st_);
+                    ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost,
+                                       cs(st_)),
+                       "logits");
+                } else {
+                    lin(output_, h, wlogits_, t);
+                    finish_logits(wlogits_, t);
+                    if (tail_mode == 3) {
+                        likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
+                        ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost,
+                                           cs(st_)),
+                           "logits");
+                    } else {
+                        kernels::gpu_sample_sm75_launch_graphed(&gpu_sample_, wlogits_, n_vocab_, t, st_);
+                    }
+                }
+            });
+        }
+        if (tg) {
+            on_graph_launch();
+            ck(cudaGraphLaunch((cudaGraphExec_t) tg, cs(st_)), "tail graph");
+        }
     } else {
-        lin(output_, h, wlogits_, t);
-        finish_logits(wlogits_, t);
-        if (picks) {
-            likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
+        if (raw_h) {
+            const size_t dh = (size_t) draft_h_floats();
+            if (t < kStageRows) copy2(r_, hn_ + dh, t * (int) dh, nullptr, nullptr, 0, st_);
+            else ck(cudaMemcpyAsync(hn_ + dh, r_, (size_t) t * dh * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+                    "draft");
+        }
+        output_rows(0, t, h);
+        if (picks && lmhead_prune_.ready && t >= 1 && t <= 8 && output_.scale == 1.0f) {
+            kernels::lmhead_prune_sm75_picks(&lmhead_prune_, h, d_picks_, t, st_);
             ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
                "logits");
             if (want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
-        } else if (do_sample &&
-                   kernels::gpu_sample_sm75_launch(&gpu_sample_, wlogits_, n_vocab_, t, eval_sample_params_, st_)) {
-            sampled_ok_ = true;
-            sampled_n_ = t;
         } else {
-            ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,
-                               cs(st_)),
-               "logits");
+            lin(output_, h, wlogits_, t);
+            finish_logits(wlogits_, t);
+            if (picks) {
+                likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
+                ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
+                   "logits");
+                if (want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
+            } else if (do_sample &&
+                       kernels::gpu_sample_sm75_launch(&gpu_sample_, wlogits_, n_vocab_, t, eval_sample_params_, st_)) {
+                sampled_ok_ = true;
+                sampled_n_ = t;
+            } else {
+                ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,
+                                   cs(st_)),
+                   "logits");
+            }
         }
     }
     ck(cudaStreamSynchronize(cs(st_)), "window");
