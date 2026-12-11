@@ -922,7 +922,7 @@ struct Session {
                             if (use_spec_reject) {
                                 strata::kernels::DraftSpecParams dsp{};
                                 dsp.temperature = s.temperature * spec_alpha;
-                                dsp.top_p = (s.top_p < 1.0f) ? std::min(1.0f, s.top_p + 0.05f) : 1.0f;
+                                dsp.top_p = s.top_p;
                                 dsp.min_p = s.min_p;
                                 dsp.top_k = s.top_k;
                                 dsp.u = next_u();

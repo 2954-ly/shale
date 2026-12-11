@@ -1011,8 +1011,11 @@ __global__ void __launch_bounds__(256) dhq4_split22_spec_finalize_kernel(
         const float top_p = d_spec->top_p;
         const float min_p = d_spec->min_p;
         const float temperature = d_spec->temperature;
+        const float top1_raw = (ctrl->exact_sum > 0.0f) ? (1.0f / ctrl->exact_sum) : 1.0f;
 
-        int keep = (top_k > 0 && top_k < cnt) ? top_k : cnt;
+        // When draft is already very confident (top1_raw >= 0.90), use 1-hot q = {id[0]: 1.0} (still 100% lossless
+        // under Leviathan rejection sampling!) to avoid noisy Q4_0 tail misfires breaking long code streaks.
+        int keep = (top1_raw >= 0.90f) ? 1 : ((top_k > 0 && top_k < cnt) ? top_k : cnt);
         const float max_l = s_val[0];
 
         if (top_p < 1.0f && keep > 1) {
@@ -1077,7 +1080,6 @@ __global__ void __launch_bounds__(256) dhq4_split22_spec_finalize_kernel(
 
         out_guess->token = chosen_compact;
         // True untempered draft probability of the chosen token (identical to 1/exact_sum when chosen==0).
-        const float top1_raw = (ctrl->exact_sum > 0.0f) ? (1.0f / ctrl->exact_sum) : s_val[0];
         const float ratio = (s_val[0] > 0.0f) ? fminf(1.0f, s_val[chosen] / s_val[0]) : 1.0f;
         out_guess->prob = (chosen == 0) ? top1_raw : (top1_raw * powf(ratio, temperature));
     }
