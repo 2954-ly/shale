@@ -1565,23 +1565,28 @@ bool moe_persistent_iq3_soa(int gu_ty, int dn_ty, const void* const* table, size
     const auto* x   = reinterpret_cast<const Q81Blk*>(xq);
     const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
 
-    auto launch_pair = [&](auto det_tag) -> bool {
+    auto dispatch_dn = [&](auto gu_tag, auto det_tag) -> bool {
+        constexpr int GU = decltype(gu_tag)::value;
         constexpr bool D = decltype(det_tag)::value;
-        if      (gu_ty == 21 && dn_ty == 21) launch_persistent_s8<21, 21, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st);
-        else if (gu_ty == 18 && dn_ty == 21) launch_persistent_s8<18, 21, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st);
-        else if (gu_ty == 21 && dn_ty == 18) launch_persistent_s8<21, 18, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st);
-        else if (gu_ty == 18 && dn_ty == 18) launch_persistent_s8<18, 18, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st);
-        else if (gu_ty == 16 && dn_ty == 21) launch_persistent_s8<16, 21, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st);
-        else if (gu_ty == 16 && dn_ty == 22) launch_persistent_s8<16, 22, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st);
-        else if (gu_ty == 17 && dn_ty == 21) launch_persistent_s8<17, 21, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st);
-        else if (gu_ty == 22 && dn_ty == 21) launch_persistent_s8<22, 21, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st);
-        else if (gu_ty == 22 && dn_ty == 22) launch_persistent_s8<22, 22, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st);
-        else if (gu_ty == 17 && dn_ty == 22) launch_persistent_s8<17, 22, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st);
-        else if (gu_ty == 16 && dn_ty == 18) launch_persistent_s8<16, 18, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st);
-        else if (gu_ty == 17 && dn_ty == 18) launch_persistent_s8<17, 18, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st);
-        else if (gu_ty == 22 && dn_ty == 18) launch_persistent_s8<22, 18, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st);
-        else return false;
+        switch (dn_ty) {
+            case 16: launch_persistent_s8<GU, 16, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st); break;
+            case 17: launch_persistent_s8<GU, 17, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st); break;
+            case 18: launch_persistent_s8<GU, 18, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st); break;
+            case 21: launch_persistent_s8<GU, 21, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st); break;
+            case 22: launch_persistent_s8<GU, 22, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st); break;
+            default: return false;
+        }
         return cudaGetLastError() == cudaSuccess;
+    };
+    auto launch_pair = [&](auto det_tag) -> bool {
+        switch (gu_ty) {
+            case 16: return dispatch_dn(std::integral_constant<int, 16>{}, det_tag);
+            case 17: return dispatch_dn(std::integral_constant<int, 17>{}, det_tag);
+            case 18: return dispatch_dn(std::integral_constant<int, 18>{}, det_tag);
+            case 21: return dispatch_dn(std::integral_constant<int, 21>{}, det_tag);
+            case 22: return dispatch_dn(std::integral_constant<int, 22>{}, det_tag);
+            default: return false;
+        }
     };
     return det_int32 ? launch_pair(std::true_type{}) : launch_pair(std::false_type{});
 }

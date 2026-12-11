@@ -3178,10 +3178,18 @@ void Engine::fill_expert_cache() {
         double steady_gib = 0.0;
         if (cudaMemGetInfo(&f_steady, &t_steady) == cudaSuccess)
             steady_gib = (double) (t_steady - f_steady) / (1024.0 * 1024.0 * 1024.0);
+        int soa_both_layers = 0, moe_total_layers = 0;
+        for (int il = lo_; il < hi_; ++il) {
+            if (layers_[(size_t) il].moe) {
+                ++moe_total_layers;
+                if (layers_[(size_t) il].gu_soa && layers_[(size_t) il].d_soa) ++soa_both_layers;
+            }
+        }
         std::fprintf(stderr,
-                     "strata-poly: iq3_soa repack: %d gu_layers, %d d_layers (%.1f ms, scratch=%.1f MiB, "
+                     "strata-poly: iq3_soa repack: %d gu_layers, %d d_layers, persistent_layers=%d/%d (%.1f ms, scratch=%.1f MiB, "
                      "load_peak_vram=%.2f GiB, post_load_vram=%.2f GiB, persistent=%d, det=%d)\n",
-                     soa_gu_layers, soa_d_layers, ms_since(soa_t0), (double) soa_tmp_bytes / (1024.0 * 1024.0),
+                     soa_gu_layers, soa_d_layers, soa_both_layers, moe_total_layers, ms_since(soa_t0),
+                     (double) soa_tmp_bytes / (1024.0 * 1024.0),
                      (double) soa_peak_used / (1024.0 * 1024.0 * 1024.0), steady_gib,
                      kernels::moe_persistent_enabled() ? 1 : 0, kernels::moe_det_enabled() ? 1 : 0);
     }
