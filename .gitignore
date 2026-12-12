@@ -129,3 +129,11 @@ node_modules/
 /build-vision-spark/
 /terminal/.venv-build/
 /.venv-build/
+
+# Shale local weights, audit dumps, and local build outputs
+*.gguf
+/shale_audit_out/
+HANDOFF-*.md
+/engine-poly/
+/experiments/turing_int4_tc/bench_int4_tc_sm75*
+!/experiments/turing_int4_tc/*.cu
