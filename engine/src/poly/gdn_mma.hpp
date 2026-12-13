@@ -10,5 +10,5 @@ bool gdn_mma_step(float* qkv, float* alpha, float* beta, const float* dt, const 
 bool gdn_mma_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* state,
                           const float* z, const float* norm, float* out, int dim, int heads, int key_heads, int rows,
                           float norm_eps, void* stream, bool snapshots = false, void* out_i8m = nullptr,
-                          bool write_fp32_out = true);
+                          bool write_fp32_out = true, int z_row_stride = 0);
 }

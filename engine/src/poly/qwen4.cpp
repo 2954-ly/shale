@@ -78,6 +78,16 @@ bool qwen4_sm75() {
 #endif
 }
 
+int qwen4_pf_m5_opt_mask() {
+    static const int mask = [] {
+        const char* v = std::getenv("STRATA_PF_M5_OPT");
+        if (v == nullptr || v[0] == '\0') return 15;
+        const int x = std::atoi(v);
+        return x <= 0 ? 0 : x;
+    }();
+    return mask;
+}
+
 }  // namespace
 
 void Qwen4::begin_pass() {
@@ -1438,6 +1448,12 @@ void Qwen4::gdn(Block& B, int n) {
         return;
     }
 
+    bool nosplit_qkv_gate = false;
+    int qkv_gate_stride = 0;
+#ifdef STRATA_POLY_GDN_MMA
+    nosplit_qkv_gate = !rows_of_ && !recording_ && !snap_bits_ && B.wqkv_gate.p && n >= 64 &&
+                       gdn_mma_.enabled() && (qwen4_pf_m5_opt_mask() & 4);
+#endif
     float* proj = proj_;
     float* z = z_;
     if (B.wqkv_gate.p) {
@@ -1445,6 +1461,10 @@ void Qwen4::gdn(Block& B, int n) {
         if (n == 1) {
             proj = qkv_gate_;
             z = qkv_gate_ + conv_dim_;
+        } else if (nosplit_qkv_gate) {
+            proj = qkv_gate_;
+            z = qkv_gate_ + conv_dim_;
+            qkv_gate_stride = conv_dim_ + d_inner_;
         } else {
             q4_split_2d(qkv_gate_, proj_, z_, conv_dim_, d_inner_, n, st_);
         }
@@ -1507,7 +1527,7 @@ void Qwen4::gdn(Block& B, int n) {
     }
 
     conv4_silu(proj, B.past, fp(B.conv), qkv_, conv_dim_, n, st_,
-               snap_bits_ ? snap_at_ + (B.past - state_) : nullptr, rec_n_, snap_bits_);
+               snap_bits_ ? snap_at_ + (B.past - state_) : nullptr, rec_n_, snap_bits_, qkv_gate_stride);
     bool wo_i8m_ready = false;
 #ifdef STRATA_POLY_GDN_MMA
     const bool fuse_gdn_out = !recording_ && (pf_m4_fuse_mask() & 8) && can_i8m_prompt(B.wo, n) &&
@@ -1516,13 +1536,20 @@ void Qwen4::gdn(Block& B, int n) {
     if (gdn_mma_.enabled() && !recording_ &&
         gdn_mma_step_sigmoid(qkv_, alpha, beta, fp(B.dt), fp(B.a), B.s, z, fp(B.o_norm), gated_,
                              s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, snap_bits_ != 0,
-                             fuse_gdn_out ? mqx_ : nullptr, !fuse_gdn_out || opt_.dump)) {
+                             fuse_gdn_out ? mqx_ : nullptr, !fuse_gdn_out || opt_.dump,
+                             qkv_gate_stride)) {
         wo_i8m_ready = fuse_gdn_out;
     } else
 #endif
-    gdn_step_sigmoid(qkv_, alpha, beta, fp(B.dt), fp(B.a), B.s, z, fp(B.o_norm), gated_,
-                     s_dim_, v_heads_, k_heads_, n, rms_eps_, st_,
-                     snap_bits_ ? snap_at_ + (B.s - state_) : nullptr, rec_n_, snap_bits_);
+    {
+        if (qkv_gate_stride > 0) {
+            q4_split_2d(qkv_gate_, proj_, z_, conv_dim_, d_inner_, n, st_);
+            z = z_;
+        }
+        gdn_step_sigmoid(qkv_, alpha, beta, fp(B.dt), fp(B.a), B.s, z, fp(B.o_norm), gated_,
+                         s_dim_, v_heads_, k_heads_, n, rms_eps_, st_,
+                         snap_bits_ ? snap_at_ + (B.s - state_) : nullptr, rec_n_, snap_bits_);
+    }
     if (wo_i8m_ready) lin_i8m(B.wo, gated_, ao_, n, mqx_);
     else lin(B.wo, gated_, ao_, n);
 }
