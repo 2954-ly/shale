@@ -615,6 +615,171 @@ q4_qsa_score_kernel(const float* __restrict__ idx_q, const float* __restrict__ i
 constexpr int kScT = 32, kScB = 64;
 __device__ __forceinline__ int sc_swz(int r, int l) { return ((l ^ r) & 31) * 4; }   // a row's quad l in shared memory
 
+static int q4_m9_opt_mask() {
+    static const int mask = [] {
+        const char* v = std::getenv("STRATA_PF_M9_OPT");
+        if (v == nullptr || v[0] == '\0') return 1;   // bit0=qsa_score_f16tc (4.65x, +57.6 ms, REG=72, STACK=0)
+        const int x = std::atoi(v);
+        return x <= 0 ? 0 : x;
+    }();
+    return mask;
+}
+
+// M9-A: Turing sm_75+ FP16 Tensor Core QSA Indexer Score kernel (2 CTAs/SM, 24 KiB Swizzled SMEM, REG<=56, STACK=0).
+// Replaces FP32 SIMT q4_qsa_score_tiled_kernel (49 KiB SMEM, 1 CTA/SM, 228 regs, 768 FFMA) with mma.m16n8k8.f32.f16.f16.f32.
+// Tile: kScT=32 query rows x kScB=64 pooled blocks, 256 threads (8 warps: 2 along T x 4 along B).
+__global__ void __launch_bounds__(256, 2)
+q4_qsa_score_f16tc_sm75_kernel(const float* __restrict__ idx_q, const float* __restrict__ idx_pool,
+                               float* __restrict__ score, int score_stride, int max_blocks, int rows,
+                               int idx_heads, int idx_dim, int idx_block, long long pos,
+                               const long long* __restrict__ at) {
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    __shared__ alignas(16) __half sk[kScB][128];   // 16,384 B (3-bit XOR swizzled on 8-half = 16B chunks)
+    __shared__ alignas(16) __half sq[kScT][128];   //  8,192 B -> Total 24,576 B <= 32 KiB (2 CTAs/SM)
+
+    const int tid    = (int) threadIdx.x;
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    const int warp_t = warp & 1;
+    const int warp_b = warp >> 1;
+    const int t_base = warp_t * 16;
+    const int b_base = warp_b * 16;
+    const int ld_r   = lane & 15;
+    const int ld_sub = lane >> 4;
+    const int g      = lane >> 2;
+    const int tg     = lane & 3;
+
+    const int b0 = (int) blockIdx.x * kScB;
+    const int t0 = (int) blockIdx.y * kScT;
+    const long long p0 = at ? at[0] : pos;
+    const long long nv_last = (p0 + min(t0 + kScT, rows)) / idx_block;
+
+    // 1. Load sk[64][128] ONCE as FP16 (reused across all idx_heads). 1024 8-half chunks / 256 threads = 4 iters.
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        const int i  = tid + it * 256;
+        const int r  = i >> 4;
+        const int c8 = i & 15;
+        uint4 packed = make_uint4(0u, 0u, 0u, 0u);
+        if (b0 + r < max_blocks && b0 + r < nv_last) {
+            const float4* const p4 = reinterpret_cast<const float4*>(idx_pool + (size_t) (b0 + r) * 128u + c8 * 8);
+            const float4 v0 = __ldg(p4);
+            const float4 v1 = __ldg(p4 + 1);
+            const __half2 h0 = __float22half2_rn(make_float2(v0.x, v0.y));
+            const __half2 h1 = __float22half2_rn(make_float2(v0.z, v0.w));
+            const __half2 h2 = __float22half2_rn(make_float2(v1.x, v1.y));
+            const __half2 h3 = __float22half2_rn(make_float2(v1.z, v1.w));
+            packed = make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                                *reinterpret_cast<const uint32_t*>(&h1),
+                                *reinterpret_cast<const uint32_t*>(&h2),
+                                *reinterpret_cast<const uint32_t*>(&h3));
+        }
+        const int c8_swz = c8 ^ (r & 7);
+        *reinterpret_cast<uint4*>(&sk[r][c8_swz * 8]) = packed;
+    }
+
+    float total[2][4];
+#pragma unroll
+    for (int nb = 0; nb < 2; ++nb)
+#pragma unroll
+        for (int k = 0; k < 4; ++k) total[nb][k] = 0.0f;
+
+    const int qr = t_base + ld_r;
+    const int kr = b_base + ld_r;
+    const int r7 = ld_r & 7;
+
+    // 2. Accumulate ReLU(Q_h * K^T) across idx_heads using FP16 Tensor Core HMMA.1688.F32.F16.
+#pragma unroll 1
+    for (int h = 0; h < idx_heads; ++h) {
+        if (h > 0) __syncthreads();
+#pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int i  = tid + it * 256;
+            const int r  = i >> 4;
+            const int c8 = i & 15;
+            uint4 packed = make_uint4(0u, 0u, 0u, 0u);
+            if (t0 + r < rows) {
+                const float4* const p4 = reinterpret_cast<const float4*>(
+                    idx_q + ((size_t) (t0 + r) * (size_t) idx_heads + (size_t) h) * 128u + c8 * 8);
+                const float4 v0 = __ldg(p4);
+                const float4 v1 = __ldg(p4 + 1);
+                const __half2 h0 = __float22half2_rn(make_float2(v0.x, v0.y));
+                const __half2 h1 = __float22half2_rn(make_float2(v0.z, v0.w));
+                const __half2 h2 = __float22half2_rn(make_float2(v1.x, v1.y));
+                const __half2 h3 = __float22half2_rn(make_float2(v1.z, v1.w));
+                packed = make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                                    *reinterpret_cast<const uint32_t*>(&h1),
+                                    *reinterpret_cast<const uint32_t*>(&h2),
+                                    *reinterpret_cast<const uint32_t*>(&h3));
+            }
+            const int c8_swz = c8 ^ (r & 7);
+            *reinterpret_cast<uint4*>(&sq[r][c8_swz * 8]) = packed;
+        }
+        __syncthreads();
+
+        float h_acc[2][4];
+#pragma unroll
+        for (int nb = 0; nb < 2; ++nb)
+#pragma unroll
+            for (int k = 0; k < 4; ++k) h_acc[nb][k] = 0.0f;
+
+#pragma unroll
+        for (int k16 = 0; k16 < 8; ++k16) {
+            const int c8_swz = (k16 * 2 + ld_sub) ^ r7;
+            uint32_t qa0, qa1, qb0, qb1;
+            uint32_t k00, k10, k01, k11;
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(qa0), "=r"(qa1), "=r"(qb0), "=r"(qb1)
+                         : "r"((uint32_t) __cvta_generic_to_shared(&sq[qr][c8_swz * 8])));
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(k00), "=r"(k10), "=r"(k01), "=r"(k11)
+                         : "r"((uint32_t) __cvta_generic_to_shared(&sk[kr][c8_swz * 8])));
+            asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                         : "+f"(h_acc[0][0]), "+f"(h_acc[0][1]), "+f"(h_acc[0][2]), "+f"(h_acc[0][3])
+                         : "r"(qa0), "r"(qa1), "r"(k00));
+            asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                         : "+f"(h_acc[1][0]), "+f"(h_acc[1][1]), "+f"(h_acc[1][2]), "+f"(h_acc[1][3])
+                         : "r"(qa0), "r"(qa1), "r"(k10));
+            asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                         : "+f"(h_acc[0][0]), "+f"(h_acc[0][1]), "+f"(h_acc[0][2]), "+f"(h_acc[0][3])
+                         : "r"(qb0), "r"(qb1), "r"(k01));
+            asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                         : "+f"(h_acc[1][0]), "+f"(h_acc[1][1]), "+f"(h_acc[1][2]), "+f"(h_acc[1][3])
+                         : "r"(qb0), "r"(qb1), "r"(k11));
+        }
+
+#pragma unroll
+        for (int nb = 0; nb < 2; ++nb)
+#pragma unroll
+            for (int k = 0; k < 4; ++k)
+                total[nb][k] += (h_acc[nb][k] > 0.0f ? h_acc[nb][k] : 0.0f);
+    }
+
+    const float inv_sqrt_d = rsqrtf(float(idx_dim));
+    const int r_hi = t0 + t_base + g;
+    const int r_lo = r_hi + 8;
+    const long long nv_hi = (p0 + r_hi + 1) / idx_block;
+    const long long nv_lo = (p0 + r_lo + 1) / idx_block;
+
+#pragma unroll
+    for (int nb = 0; nb < 2; ++nb) {
+        const int c0 = b0 + b_base + nb * 8 + 2 * tg;
+        const int c1 = c0 + 1;
+        if (r_hi < rows) {
+            if (c0 < max_blocks) score[(size_t) r_hi * score_stride + c0] = c0 >= nv_hi ? -INFINITY : total[nb][0] * inv_sqrt_d;
+            if (c1 < max_blocks) score[(size_t) r_hi * score_stride + c1] = c1 >= nv_hi ? -INFINITY : total[nb][1] * inv_sqrt_d;
+        }
+        if (r_lo < rows) {
+            if (c0 < max_blocks) score[(size_t) r_lo * score_stride + c0] = c0 >= nv_lo ? -INFINITY : total[nb][2] * inv_sqrt_d;
+            if (c1 < max_blocks) score[(size_t) r_lo * score_stride + c1] = c1 >= nv_lo ? -INFINITY : total[nb][3] * inv_sqrt_d;
+        }
+    }
+#else
+    (void) idx_q; (void) idx_pool; (void) score; (void) score_stride; (void) max_blocks;
+    (void) rows; (void) idx_heads; (void) idx_dim; (void) idx_block; (void) pos; (void) at;
+#endif
+}
+
 __global__ void __launch_bounds__(256)
 q4_qsa_score_tiled_kernel(const float* __restrict__ idx_q, const float* __restrict__ idx_pool,
                           float* __restrict__ score, int score_stride, int max_blocks, int rows, int idx_heads,
@@ -3435,8 +3600,13 @@ void q4_qsa_score(const float* idx_q, const float* idx_pool, float* score, int s
     if (rows <= 0 || max_blocks <= 0) return;
     if (g_qsa_score_tiled && idx_dim == 128 && rows >= 16) {
         const dim3 tiles(grid_div(max_blocks, kScB), grid_div(rows, kScT));
-        q4_qsa_score_tiled_kernel<<<tiles, 256, 0, cs(stream)>>>(
-            idx_q, idx_pool, score, score_stride, max_blocks, rows, idx_heads, idx_dim, idx_block, (long long) pos, at);
+        if ((q4_m9_opt_mask() & 1) && q4_gr_up_gate_mean_i8m_sm75_supported()) {
+            q4_qsa_score_f16tc_sm75_kernel<<<tiles, 256, 0, cs(stream)>>>(
+                idx_q, idx_pool, score, score_stride, max_blocks, rows, idx_heads, idx_dim, idx_block, (long long) pos, at);
+        } else {
+            q4_qsa_score_tiled_kernel<<<tiles, 256, 0, cs(stream)>>>(
+                idx_q, idx_pool, score, score_stride, max_blocks, rows, idx_heads, idx_dim, idx_block, (long long) pos, at);
+        }
         launched("q4_qsa_score");
         return;
     }
