@@ -15,19 +15,20 @@ namespace strata::poly {
 
 /// Per-stream RMSNorm over [rows, hc, n_embd] with weights w_norm [hc * n_embd].
 /// When xq != nullptr (requires n_embd % 32 == 0), also quantizes xn to Q8_1 blocks in the same launch.
+/// When i8m_xq != nullptr (requires xq == nullptr, n_embd == 2048), fuses 0-ULP i8m planar quantization directly.
 void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
-                      int n_embd, int hc, int rows, float eps, void* stream);
+                      int n_embd, int hc, int rows, float eps, void* stream, void* i8m_xq = nullptr);
 
 /// Residual scatter write in place on r [rows, hc * n_embd]:
 ///   r[t, c, d] += block_out[t, d] * (2.0f * sigmoid(inject[t, c] / hc)).
 void q4_gr_write(float* r, const float* block_out, const float* inject,
                  int n_embd, int hc, int rows, void* stream);
 
-/// Fused residual write of the previous sub-layer + per-stream RMSNorm of the next sub-layer + optional Q8_1 quant.
-/// Updates r in place, writes xn [rows, hc * n_embd], and (when xq != nullptr) Q8_1 blocks of xn into xq.
+/// Fused residual write of the previous sub-layer + per-stream RMSNorm of the next sub-layer + optional Q8_1/i8m quant.
+/// Updates r in place, writes xn [rows, hc * n_embd], and optionally quantizes xn into xq (Q8_1) or i8m_xq (i8m planar).
 void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_inject,
                             const float* w_norm, float* xn, void* xq,
-                            int n_embd, int hc, int rows, float eps, void* stream);
+                            int n_embd, int hc, int rows, float eps, void* stream, void* i8m_xq = nullptr);
 
 /// Splits merged down+inject projection output [rows, hc_lr + hc] into:
 ///   lo[t, k]     = silu(in[t, k] / hc),   k in [0, hc_lr)
@@ -42,8 +43,10 @@ void q4_gr_silu_quant(float* lo, void* lo_xq, int hc_lr, int hc, int rows, void*
 /// Gated stream mean over [rows, hc, n_embd]:
 ///   mixed[t, d] = (1 / hc) * sum_c xn[t, c, d] * sigmoid(gate[t, c, d]).
 /// When mixed_xq != nullptr (requires n_embd % 32 == 0), also quantizes mixed to Q8_1 blocks in the same launch.
+/// When mixed_i8m != nullptr (requires mixed_xq == nullptr, n_embd == 2048, hc == 4), fuses 0-ULP i8m quantization.
 void q4_gr_gate_mean_quant(const float* xn, const float* gate, float* mixed, void* mixed_xq,
-                           int n_embd, int hc, int rows, void* stream);
+                           int n_embd, int hc, int rows, void* stream, void* mixed_i8m = nullptr,
+                           bool vec4_sm75 = false);
 
 // ---- 2. PLE N-gram Engram (blk.1) ----
 

@@ -2599,14 +2599,15 @@ q4_mul_sigmoid_q8_1_kernel(const float* att, const float* qg, QB* q8, int head_d
 
 // ---- Host Launch Wrappers ----
 
-template<bool WRITE_PREV, bool QUANT = true>
+// QUANT_MODE: 0 = FP32 only, 1 = Q8_1 blocks (decode), 2 = planar i8m (prompt, 0-ULP identical to i8m_quantize4_kernel).
+template<bool WRITE_PREV, int QUANT_MODE = 1>
 __global__ void __launch_bounds__(256)
 q4_gr_norm_v4_sm75_kernel(float* r, const float* block_out,
                           const float* prev_inject, const float* __restrict__ w_norm,
-                          float* xn, QB* xq,
-                          int hc, float eps) {
+                          float* xn, void* xq,
+                          int hc, int rows, float eps) {
     // Specialized vectorized float4 path for n_embd == 2048 (256 threads * 2 float4 = 2048 floats).
-    // When QUANT == true, 8 consecutive lanes form one 32-element Q8_1 block (3-step sub-warp shuffle, 32-bit packed qs store).
+    // 8 consecutive lanes form one 32-element block (3-step sub-warp shuffle, 32-bit packed qs store).
     __shared__ float part[8];
     const int b = blockIdx.x;
     const int t = b / hc;
@@ -2641,8 +2642,17 @@ q4_gr_norm_v4_sm75_kernel(float* r, const float* block_out,
     const float total_ss = block_sum_256(ss, part);
     const float inv = rsqrtf(total_ss * (1.0f / 2048.0f) + eps);
     QB* q_base = nullptr;
-    if constexpr (QUANT) {
-        q_base = xq + ((size_t) t * hc + c) * 64u;
+    uint32_t* i8_q = nullptr;
+    float* i8_d = nullptr;
+    float* i8_ds = nullptr;
+    if constexpr (QUANT_MODE == 1) {
+        q_base = reinterpret_cast<QB*>(xq) + ((size_t) t * hc + c) * 64u;
+    } else if constexpr (QUANT_MODE == 2) {
+        const size_t total_elems = (size_t) rows * (size_t) hc * 2048u;
+        i8_q  = reinterpret_cast<uint32_t*>(xq) + (size_t) b * 512u;
+        float* d_all = reinterpret_cast<float*>(reinterpret_cast<char*>(xq) + total_elems);
+        i8_d  = d_all + (size_t) b * 64u;
+        i8_ds = d_all + (total_elems >> 5) + (size_t) b * 64u;
     }
     const int l8 = tid & 7;
 
@@ -2652,7 +2662,7 @@ q4_gr_norm_v4_sm75_kernel(float* r, const float* block_out,
         o.x = v.x * inv * w.x; o.y = v.y * inv * w.y;
         o.z = v.z * inv * w.z; o.w = v.w * inv * w.w;
         xn4[j4] = o;
-        if constexpr (QUANT) {
+        if constexpr (QUANT_MODE == 1) {
             float amx = fmaxf(fmaxf(fabsf(o.x), fabsf(o.y)), fmaxf(fabsf(o.z), fabsf(o.w)));
 #pragma unroll
             for (int off = 4; off > 0; off >>= 1) amx = fmaxf(amx, __shfl_xor_sync(0xffffffffu, amx, off, 8));
@@ -2672,10 +2682,95 @@ q4_gr_norm_v4_sm75_kernel(float* r, const float* block_out,
                                   | ((uint32_t)(uint8_t)(int8_t)q3 << 24);
             memcpy(blk.qs + l8 * 4, &packed, 4);
             if (l8 == 0) blk.ds = __halves2half2(__float2half(d), __float2half(d * (float) s));
+        } else if constexpr (QUANT_MODE == 2) {
+            float amax = fmaxf(fmaxf(fabsf(o.x), fabsf(o.y)), fmaxf(fabsf(o.z), fabsf(o.w)));
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+            const float d_inv = 127.0f / amax;
+            const int c0 = amax == 0.0f ? 0 : (int) roundf(o.x * d_inv);
+            const int c1 = amax == 0.0f ? 0 : (int) roundf(o.y * d_inv);
+            const int c2 = amax == 0.0f ? 0 : (int) roundf(o.z * d_inv);
+            const int c3 = amax == 0.0f ? 0 : (int) roundf(o.w * d_inv);
+            int sum = c0 + c1 + c2 + c3;
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+            i8_q[j4] = (uint32_t)(c0 & 255) | ((uint32_t)(c1 & 255) << 8) |
+                       ((uint32_t)(c2 & 255) << 16) | ((uint32_t)(c3 & 255) << 24);
+            if (l8 == 0) {
+                const float scale = amax == 0.0f ? 0.0f : 1.0f / d_inv;
+                i8_d[j4 >> 3]  = scale;
+                i8_ds[j4 >> 3] = scale * (float) sum;
+            }
         }
     };
     emit4(tid, v0);
     emit4(tid + 256, v1);
+}
+
+// Vectorized float4 gated stream mean for n_embd == 2048, hc == 4, with optional 0-ULP fused planar i8m quantization.
+template<bool QUANT_I8M>
+__global__ void __launch_bounds__(256)
+q4_gr_gate_mean_v4_sm75_kernel(const float* __restrict__ xn, const float* __restrict__ gate,
+                               float* __restrict__ mixed, void* __restrict__ mixed_i8m, int rows) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int l8 = tid & 7;
+    const float4* xn4   = reinterpret_cast<const float4*>(xn   + (size_t) t * 4u * 2048u);
+    const float4* gate4 = reinterpret_cast<const float4*>(gate + (size_t) t * 4u * 2048u);
+    float4* out4        = reinterpret_cast<float4*>(mixed      + (size_t) t * 2048u);
+
+    uint32_t* i8_q = nullptr;
+    float* i8_d = nullptr;
+    float* i8_ds = nullptr;
+    if constexpr (QUANT_I8M) {
+        const size_t total_elems = (size_t) rows * 2048u;
+        i8_q  = reinterpret_cast<uint32_t*>(mixed_i8m) + (size_t) t * 512u;
+        float* d_all = reinterpret_cast<float*>(reinterpret_cast<char*>(mixed_i8m) + total_elems);
+        i8_d  = d_all + (size_t) t * 64u;
+        i8_ds = d_all + (total_elems >> 5) + (size_t) t * 64u;
+    }
+
+    auto emit4 = [&](int j4) {
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const size_t idx4 = (size_t) c * 512u + (size_t) j4;
+            const float4 x = __ldg(xn4   + idx4);
+            const float4 g = __ldg(gate4 + idx4);
+            acc.x = fmaf(x.x, q4_sigmoid(g.x), acc.x);
+            acc.y = fmaf(x.y, q4_sigmoid(g.y), acc.y);
+            acc.z = fmaf(x.z, q4_sigmoid(g.z), acc.z);
+            acc.w = fmaf(x.w, q4_sigmoid(g.w), acc.w);
+        }
+        float4 o;
+        o.x = acc.x * 0.25f;
+        o.y = acc.y * 0.25f;
+        o.z = acc.z * 0.25f;
+        o.w = acc.w * 0.25f;
+        out4[j4] = o;
+        if constexpr (QUANT_I8M) {
+            float amax = fmaxf(fmaxf(fabsf(o.x), fabsf(o.y)), fmaxf(fabsf(o.z), fabsf(o.w)));
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+            const float d_inv = 127.0f / amax;
+            const int c0 = amax == 0.0f ? 0 : (int) roundf(o.x * d_inv);
+            const int c1 = amax == 0.0f ? 0 : (int) roundf(o.y * d_inv);
+            const int c2 = amax == 0.0f ? 0 : (int) roundf(o.z * d_inv);
+            const int c3 = amax == 0.0f ? 0 : (int) roundf(o.w * d_inv);
+            int sum = c0 + c1 + c2 + c3;
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+            i8_q[j4] = (uint32_t)(c0 & 255) | ((uint32_t)(c1 & 255) << 8) |
+                       ((uint32_t)(c2 & 255) << 16) | ((uint32_t)(c3 & 255) << 24);
+            if (l8 == 0) {
+                const float scale = amax == 0.0f ? 0.0f : 1.0f / d_inv;
+                i8_d[j4 >> 3]  = scale;
+                i8_ds[j4 >> 3] = scale * (float) sum;
+            }
+        }
+    };
+    emit4(tid);
+    emit4(tid + 256);
 }
 
 static bool q4_decode_v02_sm75_on() {
@@ -2692,25 +2787,28 @@ static bool q4_decode_v02_sm75_on() {
 }
 
 void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
-                      int n_embd, int hc, int rows, float eps, void* stream) {
+                      int n_embd, int hc, int rows, float eps, void* stream, void* i8m_xq) {
     if (rows <= 0) return;
     if (xq && (n_embd % 32 != 0))
         throw std::invalid_argument("q4_gr_norm_quant: quantized path requires n_embd % 32 == 0");
     if (xq) {
         const int min_r = strata::kernels::q8_dense_soa_enabled() ? 1 : 2;
         if (rows >= min_r && n_embd == 2048 && q4_decode_v02_sm75_on()) {
-            q4_gr_norm_v4_sm75_kernel<false, true><<<dim3(rows * hc), dim3(256), 0, cs(stream)>>>(
-                const_cast<float*>(r), nullptr, nullptr, w_norm, xn, (QB*) xq, hc, eps);
+            q4_gr_norm_v4_sm75_kernel<false, 1><<<dim3(rows * hc), dim3(256), 0, cs(stream)>>>(
+                const_cast<float*>(r), nullptr, nullptr, w_norm, xn, xq, hc, rows, eps);
         } else {
             launch_pdl(q4_gr_norm_kernel<false, true>, dim3(rows * hc), dim3(256), 0, cs(stream),
                        const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, (QB*) xq,
                        n_embd, hc, eps);
         }
+    } else if (i8m_xq && n_embd == 2048) {
+        q4_gr_norm_v4_sm75_kernel<false, 2><<<dim3(rows * hc), dim3(256), 0, cs(stream)>>>(
+            const_cast<float*>(r), nullptr, nullptr, w_norm, xn, i8m_xq, hc, rows, eps);
     } else {
         const int min_r = strata::kernels::q8_dense_soa_enabled() ? 1 : 2;
         if (rows >= min_r && n_embd == 2048 && q4_decode_v02_sm75_on() && fattn_q8_sm75_enabled()) {
-            q4_gr_norm_v4_sm75_kernel<false, false><<<dim3(rows * hc), dim3(256), 0, cs(stream)>>>(
-                const_cast<float*>(r), nullptr, nullptr, w_norm, xn, nullptr, hc, eps);
+            q4_gr_norm_v4_sm75_kernel<false, 0><<<dim3(rows * hc), dim3(256), 0, cs(stream)>>>(
+                const_cast<float*>(r), nullptr, nullptr, w_norm, xn, nullptr, hc, rows, eps);
         } else {
             launch_pdl(q4_gr_norm_kernel<false, false>, dim3(rows * hc), dim3(256), 0, cs(stream),
                        const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, (QB*) nullptr,
@@ -2729,24 +2827,27 @@ void q4_gr_write(float* r, const float* block_out, const float* inject,
 
 void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_inject,
                             const float* w_norm, float* xn, void* xq,
-                            int n_embd, int hc, int rows, float eps, void* stream) {
+                            int n_embd, int hc, int rows, float eps, void* stream, void* i8m_xq) {
     if (rows <= 0) return;
     if (xq && (n_embd % 32 != 0))
         throw std::invalid_argument("q4_gr_write_norm_quant: quantized path requires n_embd % 32 == 0");
     if (xq) {
         const int min_r = strata::kernels::q8_dense_soa_enabled() ? 1 : 2;
         if (rows >= min_r && n_embd == 2048 && q4_decode_v02_sm75_on()) {
-            q4_gr_norm_v4_sm75_kernel<true, true><<<dim3(rows * hc), dim3(256), 0, cs(stream)>>>(
-                r, block_out, prev_inject, w_norm, xn, (QB*) xq, hc, eps);
+            q4_gr_norm_v4_sm75_kernel<true, 1><<<dim3(rows * hc), dim3(256), 0, cs(stream)>>>(
+                r, block_out, prev_inject, w_norm, xn, xq, hc, rows, eps);
         } else {
             launch_pdl(q4_gr_norm_kernel<true, true>, dim3(rows * hc), dim3(256), 0, cs(stream),
                        r, block_out, prev_inject, w_norm, xn, (QB*) xq, n_embd, hc, eps);
         }
+    } else if (i8m_xq && n_embd == 2048) {
+        q4_gr_norm_v4_sm75_kernel<true, 2><<<dim3(rows * hc), dim3(256), 0, cs(stream)>>>(
+            r, block_out, prev_inject, w_norm, xn, i8m_xq, hc, rows, eps);
     } else {
         const int min_r = strata::kernels::q8_dense_soa_enabled() ? 1 : 2;
         if (rows >= min_r && n_embd == 2048 && q4_decode_v02_sm75_on() && fattn_q8_sm75_enabled()) {
-            q4_gr_norm_v4_sm75_kernel<true, false><<<dim3(rows * hc), dim3(256), 0, cs(stream)>>>(
-                r, block_out, prev_inject, w_norm, xn, nullptr, hc, eps);
+            q4_gr_norm_v4_sm75_kernel<true, 0><<<dim3(rows * hc), dim3(256), 0, cs(stream)>>>(
+                r, block_out, prev_inject, w_norm, xn, nullptr, hc, rows, eps);
         } else {
             launch_pdl(q4_gr_norm_kernel<true, false>, dim3(rows * hc), dim3(256), 0, cs(stream),
                        r, block_out, prev_inject, w_norm, xn, (QB*) nullptr, n_embd, hc, eps);
@@ -2779,7 +2880,7 @@ void q4_gr_silu_quant(float* lo, void* lo_xq, int hc_lr, int hc, int rows, void*
 }
 
 void q4_gr_gate_mean_quant(const float* xn, const float* gate, float* mixed, void* mixed_xq,
-                           int n_embd, int hc, int rows, void* stream) {
+                           int n_embd, int hc, int rows, void* stream, void* mixed_i8m, bool vec4_sm75) {
     if (rows <= 0) return;
     if (mixed_xq && (n_embd % 32 != 0))
         throw std::invalid_argument("q4_gr_gate_mean_quant: quantized path requires n_embd % 32 == 0");
@@ -2788,6 +2889,10 @@ void q4_gr_gate_mean_quant(const float* xn, const float* gate, float* mixed, voi
             q4_gr_gate_mean_kernel<true, 4><<<rows, 256, 0, cs(stream)>>>(xn, gate, mixed, (QB*) mixed_xq, n_embd, 4);
         else
             q4_gr_gate_mean_kernel<true, 0><<<rows, 256, 0, cs(stream)>>>(xn, gate, mixed, (QB*) mixed_xq, n_embd, hc);
+    } else if (mixed_i8m && n_embd == 2048 && hc == 4) {
+        q4_gr_gate_mean_v4_sm75_kernel<true><<<rows, 256, 0, cs(stream)>>>(xn, gate, mixed, mixed_i8m, rows);
+    } else if (vec4_sm75 && n_embd == 2048 && hc == 4) {
+        q4_gr_gate_mean_v4_sm75_kernel<false><<<rows, 256, 0, cs(stream)>>>(xn, gate, mixed, nullptr, rows);
     } else {
         if (hc == 4)
             q4_gr_gate_mean_kernel<false, 4><<<rows, 256, 0, cs(stream)>>>(xn, gate, mixed, nullptr, n_embd, 4);

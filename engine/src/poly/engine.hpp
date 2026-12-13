@@ -910,6 +910,12 @@ protected:
     void embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) const;
     void lin(const Dev& w, const float* x, float* y, int n, const void* xq = nullptr, int rows_per_x = 0);
     void lin_half(const Dev& w, const float* x, float* y, int n, const void* x_h, int rows_per_x = 0);
+    /// Prompt-path int8 linear product reusing an already quantized i8m buffer (0-ULP identical to Mmq::quantize+mul).
+    void lin_i8m(const Dev& w, const float* x, float* y, int n, const void* x_i8m, int rows_per_x = 0);
+    bool can_i8m_prompt(const Dev& w, int n) const;
+    void lin_xn_prompt(const Dev& w, float* y, int n);
+    void clear_mq_i8m() { mq_i8m_x_ = nullptr; mq_i8m_n_ = 0; mq_i8m_k_ = 0; }
+    static int pf_m4_fuse_mask();
     /// lin(w1 -> y1) and lin(w2 -> y2) of one input, in one launch where the two are Q8_0 of one shape.
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);
     void lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half = false);
@@ -1474,7 +1480,11 @@ protected:
     void *mq_ = nullptr, *mq2_ = nullptr;                   ///< the rows quantized for the two products
     void* mqu_ = nullptr;   ///< the rows quantized for up's product, in a layer whose up is not gate's type
     void* mqx_ = nullptr;                                   ///< lin()'s tokens quantized for a product
+    size_t mq_bytes_ = 0;
     size_t mqx_bytes_ = 0;
+    const float* mq_i8m_x_ = nullptr;   ///< FP32 source currently valid as planar i8m inside mq_ (prompt path only)
+    int mq_i8m_n_ = 0;
+    int mq_i8m_k_ = 0;
     int32_t *tab_ = nullptr, *h_tab_ = nullptr;   ///< a layer's row tables, in VRAM and pinned
     int32_t* iota_ = nullptr;                     ///< 0, 1, 2, ...
     int32_t *d_ex_ = nullptr, *h_ex_ = nullptr;   ///< a prompt batch's rows' experts (ExpertScales), in VRAM and pinned

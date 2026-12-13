@@ -3530,6 +3530,7 @@ void Engine::take_prompt() {
 // Between prompts, the expert cache has the VRAM of the buffers only a prompt's calls use (alloc()), the scratch's
 // layout for a prompt's batch among them: a call of a few tokens has its own.
 void Engine::lend_prompt() {
+    clear_mq_i8m();
     if (two_scratch_ && prompt_scratch_) use_scratch(false);
     if (prompt_lent_ || !prompt_lends_ || freeze_experts_ || !exp_ || all_cached()) return;
     ck(cudaStreamSynchronize(cs(st_)), "a prompt's buffers");
@@ -4907,6 +4908,7 @@ void Engine::shared_scratch() {
 }
 
 void Engine::use_scratch(bool batch) {
+    clear_mq_i8m();
     scratch_ = batch ? scratch_batch_ : scratch_few_;
     buf_rows_ = batch ? rows_ : kStageRows - 1;
     scratch_at_ = 0;
@@ -5124,6 +5126,7 @@ void Engine::alloc() {
         dx_ = (float*) (base + at[2]);
         hf_ = (float*) (base + at[3]);
         mq_ = base + at[4];
+        mq_bytes_ = sizes[4];
         mq2_ = base + at[5];
         if (mixed_tiles) mqu_ = base + at[6];
         mqx_ = base + at[7];
@@ -5907,6 +5910,62 @@ void Engine::dbg(const char* name, int il, const float* dev, int n) {
 
 // y = w x for n tokens.  xq is x already in Q8_1, when the caller has it.  rows_per_x below n_out gives each group
 // of rows its own input (see gemv_f32); only the float types take it.
+int Engine::pf_m4_fuse_mask() {
+#if defined(STRATA_GPU_METAL)
+    return 0;
+#else
+    static const int mask = [] {
+        const char* v = std::getenv("STRATA_PF_M4_FUSE");
+        if (v == nullptr || v[0] == '\0') return 15;   // default all ON: bit0=gr_norm, bit1=gr_gate_mean, bit2=xn_reuse, bit3=gdn_out
+        const int x = std::atoi(v);
+        return x <= 0 ? 0 : x;
+    }();
+    return mask;
+#endif
+}
+
+bool Engine::can_i8m_prompt(const Dev& w, int n) const {
+#if defined(STRATA_GPU_METAL)
+    (void) w, (void) n;
+    return false;
+#else
+    return mmq_ && n >= kStageRows && !prompt_lent_ && !work_lent_ && w.p &&
+           w.type != kTypeF32 && w.type != kTypeBF16 &&
+           Mmq::int8((int) w.type, w.n_in) && !(half_sum_guard_ && Mmq::half_sums((int) w.type));
+#endif
+}
+
+void Engine::lin_i8m(const Dev& w, const float* x, float* y, int n, const void* x_i8m, int rows_per_x) {
+#if !defined(STRATA_GPU_METAL)
+    if (x_i8m && can_i8m_prompt(w, n)) {
+        mmq_->mul(w.p, (int) w.type, w.n_out, w.n_in, 0, 1, x_i8m, nullptr, nullptr, n, n, y, w.n_out, st_, nullptr,
+                  w.soa == 1 ? 3 : w.soa == 2 ? 4 : 0);
+        if (w.scale != 1.0f) axpy(y, w.scale, y, n * w.n_out, false, st_);
+        return;
+    }
+#else
+    (void) x_i8m;
+#endif
+    lin(w, x, y, n, nullptr, rows_per_x);
+}
+
+void Engine::lin_xn_prompt(const Dev& w, float* y, int n) {
+#if !defined(STRATA_GPU_METAL)
+    if ((pf_m4_fuse_mask() & 4) && can_i8m_prompt(w, n) && mq_ && w.n_in == n_embd_ &&
+        Mmq::q8_bytes(n, n_embd_) <= mq_bytes_) {
+        if (mq_i8m_x_ != xn_ || mq_i8m_n_ != n || mq_i8m_k_ != n_embd_) {
+            Mmq::quantize(xn_, nullptr, mq_, (int) w.type, n_embd_, n_embd_, n, st_);
+            mq_i8m_x_ = xn_;
+            mq_i8m_n_ = n;
+            mq_i8m_k_ = n_embd_;
+        }
+        lin_i8m(w, xn_, y, n, mq_);
+        return;
+    }
+#endif
+    lin(w, xn_, y, n, n < kStageRows ? xq_ : nullptr);
+}
+
 void Engine::lin(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x) {
     lin_raw(w, x, y, n, xq, rows_per_x, false);
     if (w.scale != 1.0f) axpy(y, w.scale, y, n * w.n_out, false, st_);
@@ -9058,8 +9117,11 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // The card's part.  With the CPU's beside it, the rows of its experts' places are left at nothing.
     const auto card = [&] {
         if (n_cpu > 0) ck(cudaMemsetAsync(dx_, 0, (size_t) rr * n_embd_ * sizeof(float), cs(st_)), "expert rows");
-        if (rg > 0) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mq_, gt, n_embd_, n_embd_, q_rows, st_);
+        const bool reuse_mq = (pf_m4_fuse_mask() & 4) && tok_of != nullptr && Mmq::int8(gt, n_embd_) &&
+                              q_rows == n && mq_i8m_x_ == xn_ && mq_i8m_n_ == n && mq_i8m_k_ == n_embd_;
+        if (rg > 0 && !reuse_mq) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mq_, gt, n_embd_, n_embd_, q_rows, st_);
         if (rg > 0 && L.mixed()) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mqu_, ut, n_embd_, n_embd_, q_rows, st_);
+        clear_mq_i8m();
 
         // The cached experts whose slots lie one behind the other are the matrices of one launch, as the experts of
         // a staging round are; a launch for each class that has rows among them.  The cache is filled a layer's

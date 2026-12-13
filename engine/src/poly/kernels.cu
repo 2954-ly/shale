@@ -3436,16 +3436,48 @@ gdn_state_seqs_kernel(const float* __restrict__ qkv, const float* __restrict__ d
 }
 
 // One block a token and value head: the output's norm, its weights and the gate.
-template <bool SIGMOID = false>
+// When QUANT_I8M == true (requires dim % 32 == 0), fuses 0-ULP planar i8m quantization directly into out_i8m
+// (matching gemm_iq_i8_quantize / i8m_quantize4_kernel bit-for-bit) and optionally skips dead FP32 writeback.
+template <bool SIGMOID = false, bool QUANT_I8M = false>
 __global__ void gdn_out_kernel(float* __restrict__ out, const float* __restrict__ z,
-                               const float* __restrict__ o_norm, int dim, float norm_eps) {
+                               const float* __restrict__ o_norm, int dim, float norm_eps,
+                               void* __restrict__ out_i8m = nullptr, bool write_fp32 = true) {
     __shared__ float part[8];
-    const size_t at = size_t(blockIdx.x) * dim + threadIdx.x;
+    const int tid = threadIdx.x;
+    const size_t at = size_t(blockIdx.x) * dim + tid;
     const float o = out[at];
     const float os = block_sum(o * o, part);
     const float gate = z[at];
     const float g = SIGMOID ? sigmoid(gate) : (gate * sigmoid(gate));
-    out[at] = o / sqrtf(os / float(dim) + norm_eps) * o_norm[threadIdx.x] * g;
+    const float y = o / sqrtf(os / float(dim) + norm_eps) * o_norm[tid] * g;
+    if (!QUANT_I8M || write_fp32) out[at] = y;
+    if constexpr (QUANT_I8M) {
+        const int lane = tid & 31;
+        float amax = fabsf(y);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        const float d_inv = 127.0f / amax;
+        const int code = amax == 0.0f ? 0 : (int) roundf(y * d_inv);
+        int sum = code;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+        uint32_t w = (uint32_t) (code & 255) << (8 * (lane & 3));
+        w |= __shfl_xor_sync(0xffffffffu, w, 1);
+        w |= __shfl_xor_sync(0xffffffffu, w, 2);
+        if ((lane & 3) == 0) {
+            uint32_t* q_out = reinterpret_cast<uint32_t*>(out_i8m);
+            q_out[(size_t) blockIdx.x * (size_t) (dim >> 2) + (size_t) (tid >> 2)] = w;
+        }
+        if (lane == 0) {
+            const size_t total_elems = (size_t) gridDim.x * (size_t) dim;
+            float* d_base  = reinterpret_cast<float*>(reinterpret_cast<char*>(out_i8m) + total_elems);
+            float* ds_base = d_base + (total_elems >> 5);
+            const size_t blk_idx = (size_t) blockIdx.x * (size_t) (dim >> 5) + (size_t) (tid >> 5);
+            const float scale = amax == 0.0f ? 0.0f : 1.0f / d_inv;
+            d_base[blk_idx]  = scale;
+            ds_base[blk_idx] = scale * (float) sum;
+        }
+    }
 }
 
 // conv4_silu_kernel for a block of tokens that see each other (Clover): a token's sum adds its next three inputs
@@ -5938,7 +5970,8 @@ void shortconv(const float* bcx, float* state, const float* w, float* out, int c
 template <bool SIGMOID>
 static bool gdn_mma_step_impl(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
                               const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads,
-                              int rows, float norm_eps, void* stream, bool snapshots) {
+                              int rows, float norm_eps, void* stream, bool snapshots, void* out_i8m = nullptr,
+                              bool write_fp32_out = true) {
     if (!kernels::gdn_mma_shape(dim, n_head, k_heads, rows, snapshots)) return false;
     const size_t keys = size_t(k_heads) * dim, row = (2 * size_t(k_heads) + n_head) * dim;
     kernels::GdnMmaArgs args{};
@@ -5964,7 +5997,12 @@ static bool gdn_mma_step_impl(float* qkv, float* alpha, float* beta, const float
     // if device availability unexpectedly changes after the preflight above.
     if (!kernels::gdn_mma_try(args, stream))
         throw std::runtime_error("GDN MMA: prepared execution became unavailable");
-    gdn_out_kernel<SIGMOID><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
+    if (out_i8m && (dim % 32) == 0) {
+        gdn_out_kernel<SIGMOID, true><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps, out_i8m,
+                                                                             write_fp32_out);
+    } else {
+        gdn_out_kernel<SIGMOID, false><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
+    }
     return true;
 }
 
@@ -5977,9 +6015,9 @@ bool gdn_mma_step(float* qkv, float* alpha, float* beta, const float* dt, const 
 
 bool gdn_mma_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
                           const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
-                          float norm_eps, void* stream, bool snapshots) {
+                          float norm_eps, void* stream, bool snapshots, void* out_i8m, bool write_fp32_out) {
     return gdn_mma_step_impl<true>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps,
-                                   stream, snapshots);
+                                   stream, snapshots, out_i8m, write_fp32_out);
 }
 #endif
 
