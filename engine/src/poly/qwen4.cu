@@ -2975,7 +2975,8 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
     }
     if (is_q8 && rows > 16 &&
         fattn_q8_qsa_sm75(q, kq8, vq8, sel_ids, sel_cap, sel_count, out,
-                          dim, n_head, n_kv, rows, scale, ring, stream, pos, at, hot_margin)) {
+                          dim, n_head, n_kv, rows, scale, ring, stream, pos, at, hot_margin,
+                          part_buf, part_floats)) {
         launched("q4_qsa_attend_fattn_sm75");
         return;
     }
