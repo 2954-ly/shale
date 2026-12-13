@@ -6241,6 +6241,45 @@ void coreset_mask(float* logits, int n_expert, int n_used, int rows, float share
                                                                                          rows, share);
 }
 
+namespace {
+__global__ void __launch_bounds__(256)
+broadcast_streams_f32_v4_kernel(float* __restrict__ dst, const float* __restrict__ src,
+                                int n4_embd, int streams) {
+    const size_t t = (size_t) blockIdx.x;
+    const float4* const s4 = reinterpret_cast<const float4*>(src) + t * (size_t) n4_embd;
+    float4* const d4_base = reinterpret_cast<float4*>(dst) + t * (size_t) streams * (size_t) n4_embd;
+    for (int j4 = (int) threadIdx.x; j4 < n4_embd; j4 += 256) {
+        const float4 v = __ldg(s4 + j4);
+        for (int c = 0; c < streams; ++c) {
+            d4_base[(size_t) c * (size_t) n4_embd + (size_t) j4] = v;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+broadcast_streams_f32_scalar_kernel(float* __restrict__ dst, const float* __restrict__ src,
+                                    int n_embd, int streams) {
+    const size_t t = (size_t) blockIdx.x;
+    const float* const s = src + t * (size_t) n_embd;
+    float* const d_base = dst + t * (size_t) streams * (size_t) n_embd;
+    for (int j = (int) threadIdx.x; j < n_embd; j += 256) {
+        const float v = __ldg(s + j);
+        for (int c = 0; c < streams; ++c) {
+            d_base[(size_t) c * (size_t) n_embd + (size_t) j] = v;
+        }
+    }
+}
+}  // namespace
+
+void broadcast_streams_f32(float* dst, const float* src, int n_embd, int streams, int rows, void* stream) {
+    if (rows <= 0 || streams <= 0 || n_embd <= 0) return;
+    if ((n_embd & 3) == 0) {
+        broadcast_streams_f32_v4_kernel<<<rows, 256, 0, cs(stream)>>>(dst, src, n_embd >> 2, streams);
+    } else {
+        broadcast_streams_f32_scalar_kernel<<<rows, 256, 0, cs(stream)>>>(dst, src, n_embd, streams);
+    }
+}
+
 }  // namespace strata::poly
 
 #include "draft_head_q4.cuh"

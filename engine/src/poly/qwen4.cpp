@@ -1091,13 +1091,30 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
             if (down_done) lo_xq_buf = dst_lo_q8;
         }
     }
+#if !defined(STRATA_GPU_METAL)
+    const int m6_mask = pf_m6_opt_mask();
+    const bool can_lo_i8m = !q_up && !down_done && n >= kStageRows && (hc_lr_ % 32 == 0) &&
+                            can_i8m_prompt(w.up, n) && w.up.n_in == hc_lr_ &&
+                            mqx_ && Mmq::q8_bytes(n, hc_lr_) <= mqx_bytes_;
+    const bool want_fused_up = (m6_mask & 1) && !out_xq && !q_up && n >= kStageRows &&
+                               w.up.p && (int) w.up.type == 8 && w.up.soa == 2 && w.up.scale == 1.0f &&
+                               hc_ == 4 && hc_lr_ == 256 && (n_embd_ % 32 == 0) &&
+                               w.up.n_in == hc_lr_ && w.up.n_out == hc_dim_ &&
+                               can_i8m_prompt(w.up, n) && mqx_ && Mmq::q8_bytes(n, hc_lr_) <= mqx_bytes_ &&
+                               q4_gr_up_gate_mean_i8m_sm75_supported();
+    const bool fuse_silu_i8m = (m6_mask & 2) && can_lo_i8m;
+#else
+    const bool want_fused_up = false;
+    const bool fuse_silu_i8m = false;
+#endif
     if (!down_done)
 #endif
     {
         if (w.down_inject.p) {
             if (first_i8m && !q_first) lin_i8m(w.down_inject, gr_xn_, gr_lo_inj_, n, first_i8m);
             else lin(w.down_inject, gr_xn_, gr_lo_inj_, n, q_first ? q8_ : nullptr);
-            q4_gr_split_silu_quant(gr_lo_inj_, gr_lo_, lo_xq_buf, out_inj, hc_lr_, hc_, n, st_);
+            q4_gr_split_silu_quant(gr_lo_inj_, (fuse_silu_i8m && want_fused_up) ? nullptr : gr_lo_, lo_xq_buf, out_inj,
+                                   hc_lr_, hc_, n, st_, fuse_silu_i8m ? mqx_ : nullptr);
         } else {
             if (first_i8m && !q_first) lin_i8m(w.down, gr_xn_, gr_lo_, n, first_i8m);
             else lin(w.down, gr_xn_, gr_lo_, n, q_first ? q8_ : nullptr);
@@ -1107,7 +1124,7 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
                 else
                     lin(w.inject, gr_xn_, out_inj, n, (q_first && needs_q8(w.inject)) ? q8_ : nullptr);
             }
-            q4_gr_silu_quant(gr_lo_, lo_xq_buf, hc_lr_, hc_, n, st_);
+            q4_gr_silu_quant(gr_lo_, lo_xq_buf, hc_lr_, hc_, n, st_, fuse_silu_i8m ? mqx_ : nullptr);
         }
     }
 
@@ -1117,13 +1134,34 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
                                  n_embd_, hc_, hc_lr_, n, st_, w.up.soa == 2)) {
         return;
     }
+    if (want_fused_up) {
+        void* const lo_i8m = mqx_;
+        if (!fuse_silu_i8m) {
+            Mmq::quantize(gr_lo_, nullptr, lo_i8m, (int) w.up.type, hc_lr_, hc_lr_, n, st_);
+        }
+        if (out_mixed == xn_) clear_mq_i8m();
+        const int m4_mask = pf_m4_fuse_mask();
+        const bool fuse_gm_i8m = (m4_mask & 2) && (m4_mask & 4) && out_mixed == xn_ &&
+                                 mmq_ && !prompt_lent_ && !work_lent_ && mq_ &&
+                                 Mmq::q8_bytes(n, n_embd_) <= mq_bytes_;
+        if (q4_gr_up_gate_mean_i8m_sm75(w.up.p, lo_i8m, gr_xn_, out_mixed, fuse_gm_i8m ? mq_ : nullptr,
+                                        n_embd_, hc_, hc_lr_, n, st_)) {
+            if (fuse_gm_i8m) {
+                mq_i8m_x_ = xn_;
+                mq_i8m_n_ = n;
+                mq_i8m_k_ = n_embd_;
+            }
+            return;
+        }
+    }
 #else
     if (q_up && w.up.scale == 1.0f && opt_.metal_optimize &&
         q4_gr_up_gate_mean_quant(w.up.p, (int) w.up.type, lo_xq_buf, gr_xn_, out_mixed, out_xq, n_embd_, hc_, hc_lr_, n, st_)) {
         return;
     }
 #endif
-    lin(w.up, gr_lo_, gr_gate_, n, lo_xq_buf);
+    if (fuse_silu_i8m) lin_i8m(w.up, gr_lo_, gr_gate_, n, mqx_);
+    else lin(w.up, gr_lo_, gr_gate_, n, lo_xq_buf);
     if (out_mixed == xn_) clear_mq_i8m();
     const int m4_mask = pf_m4_fuse_mask();
     const bool use_vec4_gm = (m4_mask & 2) && !out_xq && n >= kStageRows && n_embd_ == 2048 && hc_ == 4;
@@ -1457,7 +1495,8 @@ void Qwen4::gdn(Block& B, int n) {
     float* proj = proj_;
     float* z = z_;
     if (B.wqkv_gate.p) {
-        lin(B.wqkv_gate, xn_, qkv_gate_, n, xq_);
+        if (n >= kStageRows && (pf_m6_opt_mask() & 4)) lin_xn_prompt(B.wqkv_gate, qkv_gate_, n);
+        else lin(B.wqkv_gate, xn_, qkv_gate_, n, xq_);
         if (n == 1) {
             proj = qkv_gate_;
             z = qkv_gate_ + conv_dim_;
@@ -1469,7 +1508,12 @@ void Qwen4::gdn(Block& B, int n) {
             q4_split_2d(qkv_gate_, proj_, z_, conv_dim_, d_inner_, n, st_);
         }
     } else {
-        lin_pair(B.wqkv, B.wz, xn_, proj_, z_, n, xq_);
+        if (n >= kStageRows && (pf_m6_opt_mask() & 4)) {
+            lin_xn_prompt(B.wqkv, proj_, n);
+            lin_xn_prompt(B.wz, z_, n);
+        } else {
+            lin_pair(B.wqkv, B.wz, xn_, proj_, z_, n, xq_);
+        }
     }
 
     float* alpha = alpha_;

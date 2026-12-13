@@ -5877,6 +5877,8 @@ bool Engine::input(int32_t token, int64_t row, float* dst) const {
 // What the model reads at rows [pos, pos + n): input()'s, scaled as the model scales token embeddings, and copied to
 // every residual stream.  A row is a dequantized row of the embeddings: on one thread a 2,048-token call's rows
 // took 5-9 ms of Qwen3.6's, which the card waited out, so the CPU threads take a row each (0.4-0.7 ms).
+void broadcast_streams_f32(float* dst, const float* src, int n_embd, int streams, int rows, void* stream);
+
 void Engine::embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) const {
     for (int t = 0; t < n; ++t)
         if ((tokens[t] < 0 || tokens[t] >= n_vocab_) && !image_at(pos + t))
@@ -5888,6 +5890,22 @@ void Engine::embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) 
         if (!input(tokens[t], pos + t, r) && scale != 1.f)
             for (size_t i = 0; i < e_row; ++i) r[i] *= scale;
         for (int h = 1; h < streams(); ++h) std::memcpy(r + (size_t) h * e_row, r, e_row * sizeof(float));
+    };
+    if (n >= 64 && workers_) workers_->run(n, one);
+    else
+        for (int t = 0; t < n; ++t) one(t);
+}
+
+void Engine::embed_rows_1stream(const int32_t* tokens, int64_t pos, int n, float* rows) const {
+    for (int t = 0; t < n; ++t)
+        if ((tokens[t] < 0 || tokens[t] >= n_vocab_) && !image_at(pos + t))
+            throw std::runtime_error("a token id is outside the vocabulary");
+    const size_t e_row = (size_t) n_embd_;
+    const float scale = embed_scale();
+    const auto one = [&](int t) {
+        float* r = rows + (size_t) t * e_row;
+        if (!input(tokens[t], pos + t, r) && scale != 1.f)
+            for (size_t i = 0; i < e_row; ++i) r[i] *= scale;
     };
     if (n >= 64 && workers_) workers_->run(n, one);
     else
@@ -5917,6 +5935,20 @@ int Engine::pf_m4_fuse_mask() {
     static const int mask = [] {
         const char* v = std::getenv("STRATA_PF_M4_FUSE");
         if (v == nullptr || v[0] == '\0') return 15;   // default all ON: bit0=gr_norm, bit1=gr_gate_mean, bit2=xn_reuse, bit3=gdn_out
+        const int x = std::atoi(v);
+        return x <= 0 ? 0 : x;
+    }();
+    return mask;
+#endif
+}
+
+int Engine::pf_m6_opt_mask() {
+#if defined(STRATA_GPU_METAL)
+    return 0;
+#else
+    static const int mask = [] {
+        const char* v = std::getenv("STRATA_PF_M6_OPT");
+        if (v == nullptr || v[0] == '\0') return 15;   // default all ON: bit0=gr_up_gm_i8m, bit1=gr_silu_i8m, bit2=gdn_xn_reuse, bit3=embed_1stream_h2d
         const int x = std::atoi(v);
         return x <= 0 ? 0 : x;
     }();
@@ -9716,12 +9748,18 @@ void Engine::run(const int32_t* tokens, int n) {
     }
     tok_ = tokens;
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row;
-    if (pass_)   // a later card: the card before it left the rows
-        std::memcpy(h_r_, pass_ + (size_t) (pos_ - pass_at_) * r_row, (size_t) n * r_row * sizeof(float));
-    else
-        embed_rows(tokens, pos_, n, h_r_);
-    if (n < kStageRows) copy2(h_r_, r_, n * (int) r_row, nullptr, nullptr, 0, st_);
-    else ck(cudaMemcpyAsync(r_, h_r_, (size_t) n * r_row * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
+    if (!pass_ && streams() > 1 && n >= kStageRows && (pf_m6_opt_mask() & 8)) {
+        embed_rows_1stream(tokens, pos_, n, h_r_);
+        ck(cudaMemcpyAsync(xn_, h_r_, (size_t) n * e_row * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
+        broadcast_streams_f32(r_, xn_, n_embd_, streams(), n, st_);
+    } else {
+        if (pass_)   // a later card: the card before it left the rows
+            std::memcpy(h_r_, pass_ + (size_t) (pos_ - pass_at_) * r_row, (size_t) n * r_row * sizeof(float));
+        else
+            embed_rows(tokens, pos_, n, h_r_);
+        if (n < kStageRows) copy2(h_r_, r_, n * (int) r_row, nullptr, nullptr, 0, st_);
+        else ck(cudaMemcpyAsync(r_, h_r_, (size_t) n * r_row * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
+    }
     carry_in(pos_ - pass_at_, n);
     begin_step(tokens, n);
 

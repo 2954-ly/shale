@@ -34,11 +34,23 @@ void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_
 ///   lo[t, k]     = silu(in[t, k] / hc),   k in [0, hc_lr)
 ///   inject[t, c] = in[t, hc_lr + c],      c in [0, hc)
 /// When lo_xq != nullptr (requires hc_lr % 32 == 0), also quantizes lo to Q8_1 blocks in the same launch.
+/// When lo_i8m != nullptr (requires lo_xq == nullptr, hc_lr % 32 == 0), also quantizes lo to planar i8m (0-ULP).
+/// When lo_i8m != nullptr, lo may be nullptr to skip writing unused FP32 lo.
 void q4_gr_split_silu_quant(const float* lo_inj, float* lo, void* lo_xq, float* inject,
-                            int hc_lr, int hc, int rows, void* stream);
+                            int hc_lr, int hc, int rows, void* stream, void* lo_i8m = nullptr);
 
-/// In-place silu(lo / hc) over [rows, hc_lr], with optional fused Q8_1 quantization into lo_xq.
-void q4_gr_silu_quant(float* lo, void* lo_xq, int hc_lr, int hc, int rows, void* stream);
+/// In-place silu(lo / hc) over [rows, hc_lr], with optional fused Q8_1 (lo_xq) or planar i8m (lo_i8m) quantization.
+void q4_gr_silu_quant(float* lo, void* lo_xq, int hc_lr, int hc, int rows, void* stream, void* lo_i8m = nullptr);
+
+/// Returns true if the active CUDA device supports sm_75+ fused GR up + gate_mean + i8m kernel.
+bool q4_gr_up_gate_mean_i8m_sm75_supported();
+
+/// Turing sm_75+ fused prompt-path GR up (Q8_0 dual-plane SOA=2, K=256) + gated stream mean (hc=4) + optional 0-ULP
+/// planar i8m quantization of mixed. Eliminates the entire [rows, hc * n_embd] FP32 gr_gate_ DRAM round-trip.
+/// Returns true if launched, false otherwise.
+bool q4_gr_up_gate_mean_i8m_sm75(const void* w_up, const void* lo_i8m, const float* xn,
+                                 float* mixed, void* mixed_i8m,
+                                 int n_embd, int hc, int hc_lr, int rows, void* stream);
 
 /// Gated stream mean over [rows, hc, n_embd]:
 ///   mixed[t, d] = (1 / hc) * sum_c xn[t, c, d] * sigmoid(gate[t, c, d]).
