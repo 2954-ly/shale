@@ -1020,7 +1020,8 @@ Engine::~Engine() {
     vpool_.clear();
     for (void* p : host_allocs_) cudaFreeHost(p);
     for (void* e : {ev_stage_[0], ev_stage_[1], ev_ahead_, ev_free_, ev_slot_free_[0], ev_slot_free_[1], ev_slot_ready_[0],
-                    ev_slot_ready_[1], ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1], ev_hr_, ev_saved_, ev_bell_, ev_dr_})
+                    ev_slot_ready_[1], ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1], ev_hr_, ev_saved_, ev_state_snap_,
+                    ev_bell_, ev_dr_})
         if (e) cudaEventDestroy((cudaEvent_t) e);
     for (void* e : swap_pin_ev_)
         if (e) cudaEventDestroy((cudaEvent_t) e);
@@ -5972,6 +5973,20 @@ int Engine::pf_m7_opt_mask() {
 #endif
 }
 
+int Engine::pf_m8_opt_mask() {
+#if defined(STRATA_GPU_METAL)
+    return 0;
+#else
+    static const int mask = [] {
+        const char* v = std::getenv("STRATA_PF_M8_OPT");
+        if (v == nullptr || v[0] == '\0') return 7;   // default all ON: bit0=conv4+gdn_norm, bit1=mul_sigmoid_v4+i8m, bit2=async_state_d2h
+        const int x = std::atoi(v);
+        return x <= 0 ? 0 : x;
+    }();
+    return mask;
+#endif
+}
+
 bool Engine::can_i8m_prompt(const Dev& w, int n) const {
 #if defined(STRATA_GPU_METAL)
     (void) w, (void) n;
@@ -9762,7 +9777,14 @@ void Engine::run(const int32_t* tokens, int n) {
     graph_room();
 
     // h_r_ and h_cpu_ may still be the source of the previous call's copies
-    ck(cudaStreamSynchronize(cs(st_)), "eval");
+    const bool fast_embed_sync = (pf_m8_opt_mask() & 4) && hr_ev_valid_ && ev_hr_ && !pass_ && !next_ &&
+                                 n >= kStageRows && all_cached() && n_swap_ == 0 && !opt_.dump && !block_pass_;
+    if (fast_embed_sync) {
+        ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), "eval hr");
+    } else {
+        ck(cudaStreamSynchronize(cs(st_)), "eval");
+    }
+    hr_ev_valid_ = false;
     moe_left_ = false;
     moe_left_scale_ = nullptr;
     reset_call();
@@ -9787,6 +9809,15 @@ void Engine::run(const int32_t* tokens, int n) {
         clear_mq_i8m();
         embed_rows_1stream(tokens, pos_, n, h_r_);
         ck(cudaMemcpyAsync(xn_, h_r_, (size_t) n * e_row * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
+        if ((pf_m8_opt_mask() & 4) && !next_ && all_cached() && n_swap_ == 0 && !opt_.dump && !block_pass_) {
+            if (!ev_hr_) {
+                cudaEvent_t ev = nullptr;
+                ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+                ev_hr_ = ev;
+            }
+            ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed hr");
+            hr_ev_valid_ = true;
+        }
         broadcast_streams_f32(r_, xn_, n_embd_, streams(), n, st_);
     } else {
         if (pass_)   // a later card: the card before it left the rows
@@ -11203,10 +11234,44 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             if (call.mark >= 0 && marks[call.mark].state && behind_states) {
                 settle.now();   // the copy before is done: h_state_ is free
                 stage_to = marks[call.mark].state;
-                for (int il = 0; il < (int) layers_.size(); ++il)
-                    if (runs(il)) save_layer(il, pos_, stage);
-                save_last(stage);
-                ck(cudaEventRecord((cudaEvent_t) ev_saved_, cs(st_)), "read");
+                bool async_snap_ok = false;
+#if !defined(STRATA_GPU_METAL)
+                if ((pf_m8_opt_mask() & 4) && can_async_state_snap() && rs_ && state_ && state_n_ > 0) {
+                    const size_t sb = state_n_ * sizeof(float);
+                    if (d_state_snap_bytes_ < sb) {
+                        void* p = nullptr;
+                        if (cudaMalloc(&p, sb) == cudaSuccess) {
+                            dev_allocs_.push_back(p);
+                            d_state_snap_ = p;
+                            d_state_snap_bytes_ = sb;
+                        } else {
+                            (void) cudaGetLastError();
+                        }
+                    }
+                    if (d_state_snap_ && d_state_snap_bytes_ >= sb) {
+                        if (!ev_state_snap_) {
+                            cudaEvent_t ev = nullptr;
+                            ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+                            ev_state_snap_ = ev;
+                        }
+                        // 0.24 ms D2D snapshot on st_ frees st_ immediately; 66 MB D2H runs concurrently on DMA engine (rs_).
+                        ck(cudaMemcpyAsync(d_state_snap_, state_, sb, cudaMemcpyDeviceToDevice, cs(st_)), "snap state d2d");
+                        for (int il = 0; il < (int) layers_.size(); ++il)
+                            if (runs(il)) save_extra_layer(il, pos_, stage);
+                        ck(cudaEventRecord((cudaEvent_t) ev_state_snap_, cs(st_)), "snap state ev");
+                        ck(cudaStreamWaitEvent(cs(rs_), (cudaEvent_t) ev_state_snap_, 0), "snap state wait");
+                        ck(cudaMemcpyAsync(stage, d_state_snap_, sb, cudaMemcpyDeviceToHost, cs(rs_)), "snap state d2h");
+                        ck(cudaEventRecord((cudaEvent_t) ev_saved_, cs(rs_)), "read");
+                        async_snap_ok = true;
+                    }
+                }
+#endif
+                if (!async_snap_ok) {
+                    for (int il = 0; il < (int) layers_.size(); ++il)
+                        if (runs(il)) save_layer(il, pos_, stage);
+                    save_last(stage);
+                    ck(cudaEventRecord((cudaEvent_t) ev_saved_, cs(st_)), "read");
+                }
                 aside_->start(state_copy);
                 settle.on = true;
             } else if (call.mark >= 0 && marks[call.mark].state) {

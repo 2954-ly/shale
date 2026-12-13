@@ -2599,6 +2599,60 @@ q4_mul_sigmoid_q8_1_kernel(const float* att, const float* qg, QB* q8, int head_d
 
 // ---- Host Launch Wrappers ----
 
+// M8 bit1: Fused 128-bit float4 attention output gate + 0-ULP planar i8m quantization.
+// Grid=(n_head, rows), Block=256 (or head_dim/4 when <=256); 8 consecutive lanes = 1 32-elem i8m block.
+template <bool WRITE_ATT>
+__global__ void __launch_bounds__(256)
+q4_mul_sigmoid_i8m_v4_kernel(float* __restrict__ att, const float* __restrict__ qg,
+                             void* __restrict__ out_i8m, int head_dim, int n_head, int rows) {
+    const int h   = (int) blockIdx.x;
+    const int t   = (int) blockIdx.y;
+    const int tid = (int) threadIdx.x;
+    const int l8  = tid & 7;
+    const int d_inner = n_head * head_dim;
+    const int h4 = head_dim >> 2;
+    const size_t att_base4 = ((size_t) t * (size_t) d_inner + (size_t) h * (size_t) head_dim) >> 2;
+    const size_t qg_base4  = (((size_t) t * (size_t) n_head + (size_t) h) * (size_t) (2 * head_dim) + (size_t) head_dim) >> 2;
+    const size_t total_elems = (size_t) rows * (size_t) d_inner;
+    uint32_t* const i8_q  = reinterpret_cast<uint32_t*>(out_i8m) + att_base4;
+    float* const    d_all = reinterpret_cast<float*>(reinterpret_cast<char*>(out_i8m) + total_elems);
+    const size_t    blk_base = ((size_t) t * (size_t) d_inner + (size_t) h * (size_t) head_dim) >> 5;
+    float* const    i8_d  = d_all + blk_base;
+    float* const    i8_ds = d_all + (total_elems >> 5) + blk_base;
+
+    float4* const a4       = reinterpret_cast<float4*>(att) + att_base4;
+    const float4* const g4 = reinterpret_cast<const float4*>(qg) + qg_base4;
+
+    for (int j4 = tid; j4 < h4; j4 += (int) blockDim.x) {
+        const float4 av = __ldg(a4 + j4);
+        const float4 gv = __ldg(g4 + j4);
+        float4 o;
+        o.x = av.x * q4_sigmoid(gv.x);
+        o.y = av.y * q4_sigmoid(gv.y);
+        o.z = av.z * q4_sigmoid(gv.z);
+        o.w = av.w * q4_sigmoid(gv.w);
+        if constexpr (WRITE_ATT) a4[j4] = o;
+        float amax = fmaxf(fmaxf(fabsf(o.x), fabsf(o.y)), fmaxf(fabsf(o.z), fabsf(o.w)));
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        const float d_inv = 127.0f / amax;
+        const int c0 = amax == 0.0f ? 0 : (int) roundf(o.x * d_inv);
+        const int c1 = amax == 0.0f ? 0 : (int) roundf(o.y * d_inv);
+        const int c2 = amax == 0.0f ? 0 : (int) roundf(o.z * d_inv);
+        const int c3 = amax == 0.0f ? 0 : (int) roundf(o.w * d_inv);
+        int sum = c0 + c1 + c2 + c3;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+        i8_q[j4] = (uint32_t) (c0 & 255) | ((uint32_t) (c1 & 255) << 8)
+                 | ((uint32_t) (c2 & 255) << 16) | ((uint32_t) (c3 & 255) << 24);
+        if (l8 == 0) {
+            const float scale = amax == 0.0f ? 0.0f : 1.0f / d_inv;
+            i8_d[j4 >> 3]  = scale;
+            i8_ds[j4 >> 3] = scale * (float) sum;
+        }
+    }
+}
+
 // QUANT_MODE: 0 = FP32 only, 1 = Q8_1 blocks (decode), 2 = planar i8m (prompt, 0-ULP identical to i8m_quantize4_kernel).
 template<bool WRITE_PREV, int QUANT_MODE = 1>
 __global__ void __launch_bounds__(256)
@@ -4649,6 +4703,21 @@ void q4_mul_sigmoid_q8_1(const float* att, const float* qg, void* q8, int head_d
     launch_pdl(q4_mul_sigmoid_q8_1_kernel, dim3(grid_div(d_inner, 256), rows), dim3(256), 0, cs(stream),
                att, qg, (QB*) q8, head_dim, n_head);
     launched("q4_mul_sigmoid_q8_1");
+}
+
+void q4_mul_sigmoid_i8m(float* att, const float* qg, void* out_i8m, int head_dim, int n_head, int rows,
+                        bool write_att, void* stream) {
+    if (rows <= 0) return;
+    if ((head_dim % 32) != 0) throw std::invalid_argument("q4_mul_sigmoid_i8m: requires head_dim % 32 == 0");
+    const int h4 = head_dim >> 2;
+    const int threads = (h4 <= 256 && (h4 % 8) == 0) ? h4 : 256;
+    const dim3 grid((unsigned) n_head, (unsigned) rows, 1u);
+    if (write_att) {
+        q4_mul_sigmoid_i8m_v4_kernel<true><<<grid, threads, 0, cs(stream)>>>(att, qg, out_i8m, head_dim, n_head, rows);
+    } else {
+        q4_mul_sigmoid_i8m_v4_kernel<false><<<grid, threads, 0, cs(stream)>>>(att, qg, out_i8m, head_dim, n_head, rows);
+    }
+    launched("q4_mul_sigmoid_i8m");
 }
 
 }  // namespace strata::poly

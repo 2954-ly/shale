@@ -76,6 +76,8 @@ protected:
     int guess_vocab() const override { return 131072; }
     size_t extra_bytes() const override;
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
+    bool can_async_state_snap() const override { return true; }
+    void save_extra_layer(int il, int64_t pos, uint8_t* dst) override;
     void load_extra(const uint8_t* src, int64_t pos) override;
     void alloc_caches() override;
     void assign_scratch() override;

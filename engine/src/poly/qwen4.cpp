@@ -1580,10 +1580,15 @@ void Qwen4::gdn(Block& B, int n) {
         return;
     }
 
-    conv4_silu(proj, B.past, fp(B.conv), qkv_, conv_dim_, n, st_,
-               snap_bits_ ? snap_at_ + (B.past - state_) : nullptr, rec_n_, snap_bits_, qkv_gate_stride);
+    bool conv_fused = false;
     bool wo_i8m_ready = false;
 #ifdef STRATA_POLY_GDN_MMA
+    const bool want_conv_fuse = !recording_ && !snap_bits_ && n >= 64 && s_dim_ == 128 &&
+                                gdn_mma_.enabled() && (pf_m8_opt_mask() & 1);
+    if (!want_conv_fuse) {
+        conv4_silu(proj, B.past, fp(B.conv), qkv_, conv_dim_, n, st_,
+                   snap_bits_ ? snap_at_ + (B.past - state_) : nullptr, rec_n_, snap_bits_, qkv_gate_stride);
+    }
     const bool fuse_gdn_out = !recording_ && (pf_m4_fuse_mask() & 8) && can_i8m_prompt(B.wo, n) &&
                               B.wo.n_in == d_inner_ && (s_dim_ % 32 == 0) && mqx_ &&
                               Mmq::q8_bytes(n, d_inner_) <= mqx_bytes_;
@@ -1591,11 +1596,23 @@ void Qwen4::gdn(Block& B, int n) {
         gdn_mma_step_sigmoid(qkv_, alpha, beta, fp(B.dt), fp(B.a), B.s, z, fp(B.o_norm), gated_,
                              s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, snap_bits_ != 0,
                              fuse_gdn_out ? mqx_ : nullptr, !fuse_gdn_out || opt_.dump,
-                             qkv_gate_stride)) {
+                             qkv_gate_stride,
+                             want_conv_fuse ? proj : nullptr,
+                             want_conv_fuse ? B.past : nullptr,
+                             want_conv_fuse ? fp(B.conv) : nullptr,
+                             want_conv_fuse ? qkv_gate_stride : 0)) {
+        conv_fused = want_conv_fuse;
         wo_i8m_ready = fuse_gdn_out;
     } else
 #endif
     {
+        if (!conv_fused) {
+#ifdef STRATA_POLY_GDN_MMA
+            if (want_conv_fuse)
+#endif
+            conv4_silu(proj, B.past, fp(B.conv), qkv_, conv_dim_, n, st_,
+                       snap_bits_ ? snap_at_ + (B.past - state_) : nullptr, rec_n_, snap_bits_, qkv_gate_stride);
+        }
         if (qkv_gate_stride > 0) {
             q4_split_2d(qkv_gate_, proj_, z_, conv_dim_, d_inner_, n, st_);
             z = z_;
@@ -2288,6 +2305,11 @@ void Qwen4::attn_run_stream(Block& B, int il, int64_t pos, int n) {
     if (q_wo) {
         q4_mul_sigmoid_q8_1(att_, qg_, q8_, head_dim_, n_head_, n, st_);
         lin(B.wo, att_, ao_, n, q8_);
+    } else if ((pf_m8_opt_mask() & 2) && !recording_ && (head_dim_ % 32 == 0) &&
+               can_i8m_prompt(B.wo, n) && B.wo.n_in == n_head_ * head_dim_ && mqx_ &&
+               Mmq::q8_bytes(n, B.wo.n_in) <= mqx_bytes_) {
+        q4_mul_sigmoid_i8m(att_, qg_, mqx_, head_dim_, n_head_, n, opt_.dump, st_);
+        lin_i8m(B.wo, att_, ao_, n, mqx_);
     } else
 #endif
     {
@@ -2532,6 +2554,11 @@ void Qwen4::attn_basinkv(Block& B, int, int64_t pos, int n) {
     if (q_wo) {
         q4_mul_sigmoid_q8_1(att_, qg_, q8_, head_dim_, n_head_, n, st_);
         lin(B.wo, att_, ao_, n, q8_);
+    } else if ((pf_m8_opt_mask() & 2) && !recording_ && (head_dim_ % 32 == 0) &&
+               can_i8m_prompt(B.wo, n) && B.wo.n_in == n_head_ * head_dim_ && mqx_ &&
+               Mmq::q8_bytes(n, B.wo.n_in) <= mqx_bytes_) {
+        q4_mul_sigmoid_i8m(att_, qg_, mqx_, head_dim_, n_head_, n, opt_.dump, st_);
+        lin_i8m(B.wo, att_, ao_, n, mqx_);
     } else
 #endif
     {
@@ -2664,6 +2691,11 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
     if (q_wo) {
         q4_mul_sigmoid_q8_1(att_, qg_, q8_, head_dim_, n_head_, n, st_);
         lin(B.wo, att_, ao_, n, q8_);
+    } else if ((pf_m8_opt_mask() & 2) && !recording_ && (head_dim_ % 32 == 0) &&
+               can_i8m_prompt(B.wo, n) && B.wo.n_in == n_head_ * head_dim_ && mqx_ &&
+               Mmq::q8_bytes(n, B.wo.n_in) <= mqx_bytes_) {
+        q4_mul_sigmoid_i8m(att_, qg_, mqx_, head_dim_, n_head_, n, opt_.dump, st_);
+        lin_i8m(B.wo, att_, ao_, n, mqx_);
     } else
 #endif
     {
@@ -2817,6 +2849,11 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
     if (q_wo) {
         q4_mul_sigmoid_q8_1(att_, qg_, q8_, head_dim_, n_head_, n, st_);
         lin(B.wo, att_, ao_, n, q8_);
+    } else if ((pf_m8_opt_mask() & 2) && !recording_ && (head_dim_ % 32 == 0) &&
+               can_i8m_prompt(B.wo, n) && B.wo.n_in == n_head_ * head_dim_ && mqx_ &&
+               Mmq::q8_bytes(n, B.wo.n_in) <= mqx_bytes_) {
+        q4_mul_sigmoid_i8m(att_, qg_, mqx_, head_dim_, n_head_, n, opt_.dump, st_);
+        lin_i8m(B.wo, att_, ao_, n, mqx_);
     } else
 #endif
     {
@@ -3353,6 +3390,30 @@ void Qwen4::save_layer(int il, int64_t pos, uint8_t* dst) {
         const size_t n = size_t(3) * conv_dim_ + size_t(v_heads_) * s_dim_ * s_dim_;
         ck(cudaMemcpyAsync(dst + (size_t) (B.past - state_) * sizeof(float), B.past, n * sizeof(float),
                            cudaMemcpyDeviceToHost, cs(st_)), "save gdn state");
+    }
+    if (!B.gdn && B.idx_block > 0 && B.idx_raw_ring) {
+        uint8_t* edst = dst + state_n_ * sizeof(float) + B.extra_off;
+        const size_t row_b = (size_t) idx_dim_ * sizeof(float);
+        const int tail = (int) (pos % B.idx_block);
+        std::memset(edst, 0, (size_t) (B.idx_block - 1) * row_b);
+        for (int k = 0; k < tail; ++k) {
+            const int64_t p = pos - tail + k;
+            const int slot = (int) (p & (kIdxRawRing - 1));
+            ck(cudaMemcpyAsync(edst + (size_t) k * row_b, B.idx_raw_ring + (size_t) slot * idx_dim_, row_b,
+                               cudaMemcpyDeviceToHost, cs(st_)), "save idx raw tail");
+        }
+    }
+}
+
+void Qwen4::save_extra_layer(int il, int64_t pos, uint8_t* dst) {
+    const Block& B = blocks_[(size_t) il];
+    if (B.has_ple && B.ple_hist) {
+        const int n_prev = ple_ngram_ - 1;
+        int32_t prev[8];
+        const auto& rg = ple_ring_[(size_t) bound_];
+        for (int s = 0; s < n_prev; ++s)
+            prev[s] = (pos >= s + 1) ? rg[(size_t) ((pos - (s + 1)) & (kPleRing - 1))] : ple_eos_;
+        std::memcpy(dst + state_n_ * sizeof(float) + ple_extra_off_, prev, (size_t) n_prev * sizeof(int32_t));
     }
     if (!B.gdn && B.idx_block > 0 && B.idx_raw_ring) {
         uint8_t* edst = dst + state_n_ * sizeof(float) + B.extra_off;

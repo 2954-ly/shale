@@ -789,6 +789,12 @@ protected:
     /// done with the layer when this is called.  save_state() is this for every layer; read() calls it for a
     /// layer when the layer gets to a checkpoint, which is before the layers after it do.
     virtual void save_layer(int il, int64_t pos, uint8_t* dst) = 0;
+    /// True if all state_n_ floats live in state_ and only extra_bytes() needs per-layer saving (enables async D2D->D2H).
+    virtual bool can_async_state_snap() const { return false; }
+    /// Non-state_ extra portion of save_layer() (used when state_ was snapshotted asynchronously).
+    virtual void save_extra_layer(int il, int64_t pos, uint8_t* dst) {
+        (void) il; (void) pos; (void) dst;
+    }
     /// The draft block's attention for n tokens from position `pos`.  xn_ and xq_ hold its normed input; ao_ gets
     /// its output, and the tokens leave their rows in its caches.  block_rows() only leaves the rows.
     virtual void block_attend(int64_t pos, int n) { (void) pos, (void) n; }
@@ -927,6 +933,7 @@ protected:
     static int pf_m4_fuse_mask();
     static int pf_m6_opt_mask();
     static int pf_m7_opt_mask();
+    static int pf_m8_opt_mask();
     /// lin(w1 -> y1) and lin(w2 -> y2) of one input, in one launch where the two are Q8_0 of one shape.
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);
     void lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half = false);
@@ -1456,6 +1463,10 @@ protected:
     int wlogits_rows_ = 0;
     uint8_t* h_state_ = nullptr;   ///< pinned: save_state()'s way to its caller's memory, and read()'s checkpoints'
     void* ev_saved_ = nullptr;     ///< marks read()'s copy of a checkpoint's state into one of them
+    void* d_state_snap_ = nullptr; ///< device snapshot buffer for async D2D->D2H overlap on rs_
+    size_t d_state_snap_bytes_ = 0;
+    void* ev_state_snap_ = nullptr; ///< marks completion of D2D state snapshot on st_
+    bool hr_ev_valid_ = false;      ///< true when ev_hr_ accurately tracks the last read of h_r_ on st_
     size_t h_state_bytes_ = 0;
     std::vector<uint8_t*> h_marks_;   ///< pinned: read()'s checkpoints' states after the first (mark_buffers())
     size_t h_mark_bytes_ = 0;         ///< the size of each of them

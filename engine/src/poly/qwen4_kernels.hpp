@@ -218,6 +218,11 @@ void q4_moe_persistent_gr_write(float* r, const float* fo, const float* sg, cons
 /// Bitwise identical to mul_sigmoid(att, qg + head_dim, head_dim, rows * n_head, 2 * head_dim, false) followed by
 /// native_quantize_q8_1(att, q8, n_head * head_dim, rows).
 void q4_mul_sigmoid_q8_1(const float* att, const float* qg, void* q8, int head_dim, int n_head, int rows, void* stream);
+
+/// Fused prompt-path attention output gate (att * sigmoid(qg + head_dim)) + 0-ULP planar i8m quantization (128-bit float4).
+/// Bitwise identical to mul_sigmoid + i8m_quantize4_kernel; optionally skips writing unused FP32 att when write_att == false.
+void q4_mul_sigmoid_i8m(float* att, const float* qg, void* out_i8m, int head_dim, int n_head, int rows,
+                        bool write_att, void* stream);
 #endif
 
 }  // namespace strata::poly
