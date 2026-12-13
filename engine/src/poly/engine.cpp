@@ -5897,6 +5897,24 @@ bool gemm_bf16_f16tc_sm75(void* blas, const uint16_t* w_bf16, const float* x_f32
 bool gemm_f16w_f16tc_sm75(void* blas, const void* w_f16_buf, const float* x_f32, float* y_f32,
                           void* x_f16_buf, bool x_cached, int n_in, int n_out, int rows,
                           bool y_is_f16 = false);
+void swiglu_clamp_i8_rows_f16(const void* gate_up_f16, void* xq, int n, int rows, float limit, void* stream,
+                              const ExpertScales* scales);
+void moe_sum_f16(const void* x_f16, const float* w, float* acc, int n, int n_used, int rows, void* stream,
+                 const float* acc_gate);
+
+static int pf_m14_opt_mask_local() {
+#if defined(STRATA_GPU_METAL)
+    return 0;
+#else
+    static const int mask = [] {
+        const char* v = std::getenv("STRATA_PF_M14_OPT");
+        if (v == nullptr || v[0] == '\0') return 7;   // bit0=moe_dx_f16, bit1=moe_gu_f16, bit2=qsa_union_m14_dual_kv
+        const int x = std::atoi(v);
+        return x <= 0 ? 0 : x;
+    }();
+    return mask;
+#endif
+}
 
 void Engine::embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) const {
     for (int t = 0; t < n; ++t)
@@ -9359,6 +9377,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             g0 = g1;
         }
     };
+    bool dx_is_f16 = false;
     int holds = -1;   // the round in the buffer when this call is done
     // The card's part.  With the CPU's beside it, the rows of its experts' places are left at nothing.
     const auto card = [&] {
@@ -9402,19 +9421,35 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         }
         const int gu_soa_mode = L.gu_soa ? 1 : 0;
         const int d_soa_mode  = L.d_soa  ? 2 : 0;
+        const int m14 = pf_m14_opt_mask_local();
+        auto k128_moe_ok = [](int ty, int soa, int K) -> bool {
+            if ((K % 256) != 0) return false;
+            if (soa == 1 || soa == 2) return ty == 16 || ty == 17 || ty == 18 || ty == 21 || ty == 22;
+            if (soa == 0) return ty == 29;
+            return false;
+        };
+        const bool gu_f16 = (m14 & 2) && n_cpu == 0 && n_round == 0 && !guard && !opt_.dump &&
+                            fused && !L.mixed() && rc > 0 && k128_moe_ok(gt, gu_soa_mode, n_embd_);
+        const bool dx_f16 = (m14 & 1) && n_cpu == 0 && n_round == 0 && !guard && !opt_.dump &&
+                            n >= 16 && (n_embd_ % 4) == 0 && rc > 0 && k128_moe_ok(dt, d_soa_mode, ff);
+        dx_is_f16 = dx_f16;
+        const int gu_soa_eff = gu_f16 ? (gu_soa_mode | 8) : gu_soa_mode;
+        const int d_soa_eff  = dx_f16 ? (d_soa_mode  | 8) : d_soa_mode;
         if (by_at) {
             each_class_at([&](int g0, int m, int most) {
-                mul_at(slot0, g0, gt, gu_rows, n_embd_, m, mq_, iota_, q_rows, most, gu_, ff2, tok_of, gu_soa_mode);
+                mul_at(slot0, g0, gt, gu_rows, n_embd_, m, mq_, iota_, q_rows, most, gu_, ff2, tok_of, gu_soa_eff);
             });
         } else {
             for (const Run& r : runs_) {
                 mmq_->mul(slot_of(r.j), gt, gu_rows, n_embd_, L.slot_bytes, r.m, mq_, d_cb + (size_t) r.c * cb_row + r.j,
-                          iota_, q_rows, r.most, gu_, ff2, st_, tok_of, gu_soa_mode);
+                          iota_, q_rows, r.most, gu_, ff2, st_, tok_of, gu_soa_eff);
                 up_mul(slot_of(r.j), L.slot_bytes, r.m, d_cb + (size_t) r.c * cb_row + r.j, r.most);
             }
         }
         if (rc > 0) {
-            if (fused) {
+            if (gu_f16) {
+                swiglu_clamp_i8_rows_f16(gu_, mq2_, n_ff_exp_, rc, limit, st_, &es);
+            } else if (fused) {
                 swiglu_clamp_i8_rows(gu_, mq2_, n_ff_exp_, rc, limit, st_, &es);
             } else {
                 bool act_half = false;
@@ -9434,12 +9469,12 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         }
         if (by_at) {
             each_class_at([&](int g0, int m, int most) {
-                mul_at(slot0 + gu2, g0, dt, n_embd_, ff, m, mq2_, d_place, rc, most, dx_, n_embd_, nullptr, d_soa_mode);
+                mul_at(slot0 + gu2, g0, dt, n_embd_, ff, m, mq2_, d_place, rc, most, dx_, n_embd_, nullptr, d_soa_eff);
             });
         } else {
             for (const Run& r : runs_)
                 mmq_->mul(slot_of(r.j) + gu2, dt, n_embd_, ff, L.slot_bytes, r.m, mq2_,
-                          d_cb + (size_t) r.c * cb_row + r.j, d_place, rc, r.most, dx_, n_embd_, st_, nullptr, d_soa_mode);
+                          d_cb + (size_t) r.c * cb_row + r.j, d_place, rc, r.most, dx_, n_embd_, st_, nullptr, d_soa_eff);
         }
         if (guard && rc > 0) scale_rows(dx_, n_embd_, n_embd_, rc, d_place, hf_, false, st_);
 
@@ -9589,7 +9624,10 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             share_[size] = std::clamp(0.5 * share_[size] + 0.5 * g / (c + g), 0.05, 0.95);
         }
     }
-    moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_, std::exchange(moe_shared_gate_, nullptr));
+    if (dx_is_f16)
+        moe_sum_f16(dx_, d_w, fo_, n_embd_, n_used_, n, st_, std::exchange(moe_shared_gate_, nullptr));
+    else
+        moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_, std::exchange(moe_shared_gate_, nullptr));
     if (n_cpu > 0) moe_add(n);
     if (ahead && holds >= 0) {
         staged_.assign(group_.begin() + round_[(size_t) holds], group_.begin() + round_[(size_t) holds + 1]);

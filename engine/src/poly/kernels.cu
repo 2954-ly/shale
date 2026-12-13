@@ -1533,6 +1533,39 @@ __global__ void swiglu_clamp_i8_rows_kernel(const float* __restrict__ gate_up, u
     }
 }
 
+// M14 bit1: FP16 gate_up input variant of swiglu_clamp_i8_rows_kernel (halves gate_up DRAM read traffic: 21.5 -> 10.7 GB).
+__global__ void __launch_bounds__(256)
+swiglu_clamp_i8_rows_f16_kernel(const __half* __restrict__ gate_up, uint32_t* __restrict__ q, float* __restrict__ d,
+                                float* __restrict__ ds, int n, float limit, ExpertScales s) {
+    const size_t row = blockIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nb = n >> 5;
+    const __half* src = gate_up + row * (size_t) (2 * n);
+    const float2 sc = row_scales(s, (int) row);
+    for (int b = warp; b < nb; b += 8) {
+        const int i = (b << 5) + lane;
+        const float g = fminf(__half2float(__ldg(src + i)) * sc.x, limit);
+        const float u = fminf(fmaxf(__half2float(__ldg(src + n + i)) * sc.y, -limit), limit);
+        const float v = g / (1.0f + __expf(-g)) * u;
+        float amax = fabsf(v);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float d_inv = 127.0f / amax;
+        const int code = amax == 0.0f ? 0 : (int) roundf(v * d_inv);
+        int sum = code;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        uint32_t w = (uint32_t) (code & 255) << (8 * (lane & 3));
+        w |= __shfl_xor_sync(0xffffffffu, w, 1);
+        w |= __shfl_xor_sync(0xffffffffu, w, 2);
+        if ((lane & 3) == 0) q[(row * (size_t) n + (size_t) i) >> 2] = w;
+        if (lane == 0) {
+            const float scale = amax == 0.0f ? 0.0f : 1.0f / d_inv;
+            d[row * (size_t) nb + (size_t) b] = scale;
+            ds[row * (size_t) nb + (size_t) b] = scale * (float) sum;
+        }
+    }
+}
+
 __global__ void expert_weights_kernel(float* __restrict__ w, const float* __restrict__ scale,
                                       const int32_t* __restrict__ ids, int rows) {
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1653,17 +1686,28 @@ __global__ void moe_sum_kernel(const float* __restrict__ x, const float* __restr
     acc[size_t(blockIdx.y) * n + i] += s;
 }
 
-// M5 bit3 / M11 bit0: 128-bit float4 vectorized moe_sum with optional 0-ULP fused sigmoid(acc_gate[row]) pre-scale.
-template <int FIXED_USED = 0, bool ACC_GATE = false>
+// M5 bit3 / M11 bit0 / M14 bit0: 128-bit float4 (or 64-bit FP16x4) vectorized moe_sum with optional 0-ULP fused sigmoid(acc_gate[row]).
+template <int FIXED_USED = 0, bool ACC_GATE = false, bool IN_F16 = false>
 __global__ void __launch_bounds__(256)
-moe_sum_v4_sm75_kernel(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ acc,
+moe_sum_v4_sm75_kernel(const void* __restrict__ x_raw, const float* __restrict__ w, float* __restrict__ acc,
                        int n4, int n_used, const float* __restrict__ acc_gate) {
     const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
     if (i4 >= n4) return;
     const int K = FIXED_USED > 0 ? FIXED_USED : n_used;
     const size_t first = (size_t) blockIdx.y * (size_t) K;
-    const float4* x4 = reinterpret_cast<const float4*>(x);
+    const float4* x4 = reinterpret_cast<const float4*>(x_raw);
+    const uint2*  xh4 = reinterpret_cast<const uint2*>(x_raw);
     float4* acc4 = reinterpret_cast<float4*>(acc) + (size_t) blockIdx.y * (size_t) n4;
+    auto load_x4 = [&](size_t idx) -> float4 {
+        if constexpr (IN_F16) {
+            const uint2 h = __ldg(xh4 + idx);
+            const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&h.x));
+            const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&h.y));
+            return make_float4(f01.x, f01.y, f23.x, f23.y);
+        } else {
+            return __ldg(x4 + idx);
+        }
+    };
     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
     if constexpr (FIXED_USED > 0) {
         float ws[FIXED_USED];
@@ -1671,7 +1715,7 @@ moe_sum_v4_sm75_kernel(const float* __restrict__ x, const float* __restrict__ w,
         for (int k = 0; k < FIXED_USED; ++k) ws[k] = __ldg(w + first + k);
 #pragma unroll
         for (int k = 0; k < FIXED_USED; ++k) {
-            const float4 xv = __ldg(x4 + (first + k) * (size_t) n4 + i4);
+            const float4 xv = load_x4((first + k) * (size_t) n4 + i4);
             const float wk = ws[k];
             s0 += wk * xv.x;
             s1 += wk * xv.y;
@@ -1680,7 +1724,7 @@ moe_sum_v4_sm75_kernel(const float* __restrict__ x, const float* __restrict__ w,
         }
     } else {
         for (int k = 0; k < K; ++k) {
-            const float4 xv = __ldg(x4 + (first + k) * (size_t) n4 + i4);
+            const float4 xv = load_x4((first + k) * (size_t) n4 + i4);
             const float wk = __ldg(w + first + k);
             s0 += wk * xv.x;
             s1 += wk * xv.y;
@@ -4694,6 +4738,15 @@ void swiglu_clamp_i8_rows(const float* gate_up, void* xq, int n, int rows, float
                                                               scales ? *scales : ExpertScales{});
 }
 
+void swiglu_clamp_i8_rows_f16(const void* gate_up_f16, void* xq, int n, int rows, float limit, void* stream,
+                              const ExpertScales* scales) {
+    if (rows <= 0) return;
+    float* d = (float*) ((char*) xq + (size_t) rows * n);
+    swiglu_clamp_i8_rows_f16_kernel<<<rows, 256, 0, cs(stream)>>>(
+        reinterpret_cast<const __half*>(gate_up_f16), (uint32_t*) xq, d, d + (size_t) rows * (n / 32), n, limit,
+        scales ? *scales : ExpertScales{});
+}
+
 void expert_weights(float* w, const float* scale, const int32_t* ids, int rows, void* stream) {
     if (rows > 0) expert_weights_kernel<<<grid(rows, 256), 256, 0, cs(stream)>>>(w, scale, ids, rows);
 }
@@ -5016,6 +5069,28 @@ void route_rows(const float* logits, int n_expert, int n_used, int rows, int gat
     else if (n_expert <= 4 * WARP) launch(route_kernel<4>);
     else if (n_expert <= 8 * WARP) launch(route_kernel<8>);
     else launch(route_kernel<ROUTE_PER>);
+}
+
+void moe_sum_f16(const void* x_f16, const float* w, float* acc, int n, int n_used, int rows, void* stream,
+                 const float* acc_gate) {
+    const int n4 = n >> 2;
+    if (acc_gate) {
+        if (n_used == 8) {
+            moe_sum_v4_sm75_kernel<8, true, true><<<dim3(grid(n4, 256), rows), 256, 0, cs(stream)>>>(
+                x_f16, w, acc, n4, 8, acc_gate);
+        } else {
+            moe_sum_v4_sm75_kernel<0, true, true><<<dim3(grid(n4, 256), rows), 256, 0, cs(stream)>>>(
+                x_f16, w, acc, n4, n_used, acc_gate);
+        }
+    } else {
+        if (n_used == 8) {
+            moe_sum_v4_sm75_kernel<8, false, true><<<dim3(grid(n4, 256), rows), 256, 0, cs(stream)>>>(
+                x_f16, w, acc, n4, 8, nullptr);
+        } else {
+            moe_sum_v4_sm75_kernel<0, false, true><<<dim3(grid(n4, 256), rows), 256, 0, cs(stream)>>>(
+                x_f16, w, acc, n4, n_used, nullptr);
+        }
+    }
 }
 
 void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream,
