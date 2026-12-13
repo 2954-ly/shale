@@ -5895,7 +5895,8 @@ void broadcast_streams_f32(float* dst, const float* src, int n_embd, int streams
 bool gemm_bf16_f16tc_sm75(void* blas, const uint16_t* w_bf16, const float* x_f32, float* y_f32,
                           void* w_f16_buf, void* x_f16_buf, bool x_cached, int n_in, int n_out, int rows);
 bool gemm_f16w_f16tc_sm75(void* blas, const void* w_f16_buf, const float* x_f32, float* y_f32,
-                          void* x_f16_buf, bool x_cached, int n_in, int n_out, int rows);
+                          void* x_f16_buf, bool x_cached, int n_in, int n_out, int rows,
+                          bool y_is_f16 = false);
 
 void Engine::embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) const {
     for (int t = 0; t < n; ++t)
@@ -6030,6 +6031,20 @@ int Engine::pf_m11_opt_mask() {
 #endif
 }
 
+int Engine::pf_m13_opt_mask() {
+#if defined(STRATA_GPU_METAL)
+    return 0;
+#else
+    static const int mask = [] {
+        const char* v = std::getenv("STRATA_PF_M13_OPT");
+        if (v == nullptr || v[0] == '\0') return 15;   // bit0=skip_attn_mixed_f32, bit1=gdn_fast_exp_io, bit2=gdn_single_f16, bit3=gdn_wqkv_f16+v4_out
+        const int x = std::atoi(v);
+        return x <= 0 ? 0 : x;
+    }();
+    return mask;
+#endif
+}
+
 bool Engine::can_fp16tc_prompt(const Dev& w, int n) const {
 #if defined(STRATA_GPU_METAL)
     (void) w; (void) n;
@@ -6047,12 +6062,13 @@ bool Engine::can_fp16tc_prompt(const Dev& w, int n) const {
 #endif
 }
 
-bool Engine::try_lin_fp16tc(const Dev& w, const float* x, float* y, int n) {
+bool Engine::try_lin_fp16tc(const Dev& w, const float* x, float* y, int n, bool y_is_f16) {
 #if defined(STRATA_GPU_METAL)
-    (void) w; (void) x; (void) y; (void) n;
+    (void) w; (void) x; (void) y; (void) n; (void) y_is_f16;
     return false;
 #else
     if (!can_fp16tc_prompt(w, n)) return false;
+    if (y_is_f16 && w.scale != 1.0f) return false;
     const size_t w_bytes = (size_t) w.n_out * (size_t) w.n_in * 2u;
     const size_t x_bytes = (size_t) n * (size_t) w.n_in * 2u;
     size_t x_off = 0;
@@ -6072,7 +6088,7 @@ bool Engine::try_lin_fp16tc(const Dev& w, const float* x, float* y, int n) {
         clear_xh_f16();
         return false;
     }
-    if (!gemm_f16w_f16tc_sm75(blas_, w_f16, x, y, x_buf, hit, w.n_in, w.n_out, n)) {
+    if (!gemm_f16w_f16tc_sm75(blas_, w_f16, x, y, x_buf, hit, w.n_in, w.n_out, n, y_is_f16)) {
         clear_xh_f16();
         return false;
     }

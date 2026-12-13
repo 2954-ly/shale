@@ -937,13 +937,14 @@ protected:
         return static_cast<uint8_t*>(static_cast<void*>(wf_)) + off;
     }
     bool can_fp16tc_prompt(const Dev& w, int n) const;
-    bool try_lin_fp16tc(const Dev& w, const float* x, float* y, int n);
+    bool try_lin_fp16tc(const Dev& w, const float* x, float* y, int n, bool y_is_f16 = false);
     static int pf_m4_fuse_mask();
     static int pf_m6_opt_mask();
     static int pf_m7_opt_mask();
     static int pf_m8_opt_mask();
     static int pf_m10_fp16tc_mask();
     static int pf_m11_opt_mask();
+    static int pf_m13_opt_mask();
     /// lin(w1 -> y1) and lin(w2 -> y2) of one input, in one launch where the two are Q8_0 of one shape.
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);
     void lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half = false);

@@ -66,7 +66,8 @@ void q4_gr_silu_i8m_inj4(const float* lo, const float* inj_part, void* lo_i8m, f
 bool q4_gr_up_gate_mean_i8m_sm75(const void* w_up, const void* lo_i8m, const void* xn,
                                  float* mixed, void* mixed_i8m,
                                  int n_embd, int hc, int hc_lr, int rows, void* stream,
-                                 void* mixed_f16 = nullptr, bool xn_is_f16 = false);
+                                 void* mixed_f16 = nullptr, bool xn_is_f16 = false,
+                                 bool write_f32 = true);
 
 /// Gated stream mean over [rows, hc, n_embd]:
 ///   mixed[t, d] = (1 / hc) * sum_c xn[t, c, d] * sigmoid(gate[t, c, d]).

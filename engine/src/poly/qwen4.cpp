@@ -1063,10 +1063,11 @@ void Qwen4::begin_step(const int32_t* tokens, int n) {
 // ---- Fused Gated Residual ----
 
 bool gemm_f16w_f16tc_sm75(void* blas, const void* w_f16_buf, const float* x_f32, float* y_f32,
-                          void* x_f16_buf, bool x_cached, int n_in, int n_out, int rows);
+                          void* x_f16_buf, bool x_cached, int n_in, int n_out, int rows,
+                          bool y_is_f16 = false);
 
 void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
-                      const void* first_i8m, bool xn_is_f16, bool need_mixed_i8m) {
+                      const void* first_i8m, bool xn_is_f16, bool need_mixed_i8m, bool skip_mixed_f32) {
     auto needs_q8 = [&](const Dev& d) {
         return d.p && d.type != kTypeF32 && d.type != kTypeBF16 &&
                !(mmq_ && n >= kStageRows && Mmq::fits((int) d.type, d.n_out, d.n_in));
@@ -1162,8 +1163,9 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
         void* const mixed_f16 = (((m7_mask & 1) && (m7_mask & 2)) || (pf_m10_fp16tc_mask() & 3)) && out_mixed == xn_
                                     ? xh_f16_buf((size_t) n * (size_t) n_embd_ * 2u, 0, &mf16_off)
                                     : nullptr;
+        const bool write_f32 = !(skip_mixed_f32 && !fuse_gm_i8m && mixed_f16 != nullptr && !opt_.dump);
         if (q4_gr_up_gate_mean_i8m_sm75(w.up.p, lo_i8m, gr_xn_, out_mixed, fuse_gm_i8m ? mq_ : nullptr,
-                                        n_embd_, hc_, hc_lr_, n, st_, mixed_f16, xn_is_f16)) {
+                                        n_embd_, hc_, hc_lr_, n, st_, mixed_f16, xn_is_f16, write_f32)) {
             if (fuse_gm_i8m) {
                 mq_i8m_x_ = xn_;
                 mq_i8m_n_ = n;
@@ -1181,6 +1183,7 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
 #else
     (void) xn_is_f16;
     (void) need_mixed_i8m;
+    (void) skip_mixed_f32;
     if (q_up && w.up.scale == 1.0f && opt_.metal_optimize &&
         q4_gr_up_gate_mean_quant(w.up.p, (int) w.up.type, lo_xq_buf, gr_xn_, out_mixed, out_xq, n_embd_, hc_, hc_lr_, n, st_)) {
         return;
@@ -1204,7 +1207,7 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
 }
 
 void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n,
-                    bool need_mixed_i8m) {
+                    bool need_mixed_i8m, bool skip_mixed_f32) {
     auto needs_q8 = [&](const Dev& d) {
         return d.p && d.type != kTypeF32 && d.type != kTypeBF16 &&
                !(mmq_ && n >= kStageRows && Mmq::fits((int) d.type, d.n_out, d.n_in));
@@ -1227,7 +1230,7 @@ void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, voi
         q4_gr_norm_f16_inj4(const_cast<float*>(r_in), nullptr, nullptr, fp(w.norm), gr_xn_,
                             w.down_inject.p, w.down_inject.n_out, hc_lr_, gr_lo_inj_,
                             n_embd_, hc_, n, rms_eps_, st_);
-        gr_finish(w, false, out_mixed, out_xq, out_inj, n, nullptr, true, need_mixed_i8m);
+        gr_finish(w, false, out_mixed, out_xq, out_inj, n, nullptr, true, need_mixed_i8m, skip_mixed_f32);
         return;
     }
 #endif
@@ -1236,11 +1239,13 @@ void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, voi
                           mqx_ && Mmq::q8_bytes(n, hc_dim_) <= mqx_bytes_;
     q4_gr_norm_quant(r_in, fp(w.norm), gr_xn_, q_first ? q8_ : nullptr, n_embd_, hc_, n, rms_eps_, st_,
                      fuse_i8m ? mqx_ : nullptr);
-    gr_finish(w, q_first, out_mixed, out_xq, out_inj, n, fuse_i8m ? mqx_ : nullptr, false, need_mixed_i8m);
+    gr_finish(w, q_first, out_mixed, out_xq, out_inj, n, fuse_i8m ? mqx_ : nullptr, false, need_mixed_i8m,
+              skip_mixed_f32);
 }
 
 void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
-                                float* out_mixed, void* out_xq, float* out_inj, int n, bool need_mixed_i8m) {
+                                float* out_mixed, void* out_xq, float* out_inj, int n, bool need_mixed_i8m,
+                                bool skip_mixed_f32) {
     auto needs_q8 = [&](const Dev& d) {
         return d.p && d.type != kTypeF32 && d.type != kTypeBF16 &&
                !(mmq_ && n >= kStageRows && Mmq::fits((int) d.type, d.n_out, d.n_in));
@@ -1263,7 +1268,7 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
         q4_gr_norm_f16_inj4(r_io, block_out, prev_inj, fp(w.norm), gr_xn_,
                             w.down_inject.p, w.down_inject.n_out, hc_lr_, gr_lo_inj_,
                             n_embd_, hc_, n, rms_eps_, st_);
-        gr_finish(w, false, out_mixed, out_xq, out_inj, n, nullptr, true, need_mixed_i8m);
+        gr_finish(w, false, out_mixed, out_xq, out_inj, n, nullptr, true, need_mixed_i8m, skip_mixed_f32);
         return;
     }
 #endif
@@ -1272,7 +1277,8 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
                           mqx_ && Mmq::q8_bytes(n, hc_dim_) <= mqx_bytes_;
     q4_gr_write_norm_quant(r_io, block_out, prev_inj, fp(w.norm), gr_xn_, q_first ? q8_ : nullptr,
                            n_embd_, hc_, n, rms_eps_, st_, fuse_i8m ? mqx_ : nullptr);
-    gr_finish(w, q_first, out_mixed, out_xq, out_inj, n, fuse_i8m ? mqx_ : nullptr, false, need_mixed_i8m);
+    gr_finish(w, q_first, out_mixed, out_xq, out_inj, n, fuse_i8m ? mqx_ : nullptr, false, need_mixed_i8m,
+              skip_mixed_f32);
 }
 
 // ---- PLE N-gram Engram (blk.1) ----
@@ -1555,25 +1561,39 @@ void Qwen4::gdn(Block& B, int n) {
     }
 
     bool nosplit_qkv_gate = false;
+    bool qkv_gate_is_f16 = false;
     int qkv_gate_stride = 0;
 #ifdef STRATA_POLY_GDN_MMA
     nosplit_qkv_gate = !rows_of_ && !recording_ && !snap_bits_ && B.wqkv_gate.p && n >= 64 &&
                        gdn_mma_.enabled() && (qwen4_pf_m5_opt_mask() & 4);
+    const bool want_qkv_gate_f16 = nosplit_qkv_gate && !opt_.dump && (pf_m13_opt_mask() & 8) &&
+                                   (pf_m8_opt_mask() & 1) && s_dim_ == 128 && n >= 256 &&
+                                   B.wqkv_gate.scale == 1.0f && can_fp16tc_prompt(B.wqkv_gate, n) &&
+                                   gdn_mma_available(s_dim_, v_heads_, k_heads_);
+#else
+    const bool want_qkv_gate_f16 = false;
 #endif
     float* proj = proj_;
     float* z = z_;
     if (B.wqkv_gate.p) {
-        if (n >= kStageRows && (pf_m6_opt_mask() & 4)) lin_xn_prompt(B.wqkv_gate, qkv_gate_, n);
-        else lin(B.wqkv_gate, xn_, qkv_gate_, n, xq_);
-        if (n == 1) {
+        if (want_qkv_gate_f16 && try_lin_fp16tc(B.wqkv_gate, xn_, qkv_gate_, n, true)) {
+            qkv_gate_is_f16 = true;
             proj = qkv_gate_;
-            z = qkv_gate_ + conv_dim_;
-        } else if (nosplit_qkv_gate) {
-            proj = qkv_gate_;
-            z = qkv_gate_ + conv_dim_;
+            z = reinterpret_cast<float*>(reinterpret_cast<uint16_t*>(qkv_gate_) + conv_dim_);
             qkv_gate_stride = conv_dim_ + d_inner_;
         } else {
-            q4_split_2d(qkv_gate_, proj_, z_, conv_dim_, d_inner_, n, st_);
+            if (n >= kStageRows && (pf_m6_opt_mask() & 4)) lin_xn_prompt(B.wqkv_gate, qkv_gate_, n);
+            else lin(B.wqkv_gate, xn_, qkv_gate_, n, xq_);
+            if (n == 1) {
+                proj = qkv_gate_;
+                z = qkv_gate_ + conv_dim_;
+            } else if (nosplit_qkv_gate) {
+                proj = qkv_gate_;
+                z = qkv_gate_ + conv_dim_;
+                qkv_gate_stride = conv_dim_ + d_inner_;
+            } else {
+                q4_split_2d(qkv_gate_, proj_, z_, conv_dim_, d_inner_, n, st_);
+            }
         }
     } else {
         if (n >= kStageRows && (pf_m6_opt_mask() & 4)) {
@@ -1666,7 +1686,9 @@ void Qwen4::gdn(Block& B, int n) {
                              want_conv_fuse ? B.past : nullptr,
                              want_conv_fuse ? fp(B.conv) : nullptr,
                              want_conv_fuse ? qkv_gate_stride : 0,
-                             gdn_f16_buf)) {
+                             gdn_f16_buf,
+                             qkv_gate_is_f16,
+                             (pf_m13_opt_mask() & 8) != 0)) {
         conv_fused = want_conv_fuse;
         wo_i8m_ready = fuse_gdn_out;
         wo_f16_ready = (gdn_f16_buf != nullptr);
@@ -3008,8 +3030,33 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
         dbg("ple", il, r_, hc_dim_);
     }
     void* const eff_xq = (mmq_ && n >= kStageRows && (pf_m4_fuse_mask() & 2)) ? nullptr : xq_;
-    if (deferred) gr_read_after_write(B.hc_attn, r_, fo_, gr_inj_ffn_, xn_, eff_xq, gr_inj_attn_, n, false);
-    else gr_read(B.hc_attn, r_, xn_, eff_xq, gr_inj_attn_, n, false);
+    bool skip_attn_f32 = false;
+#if !defined(STRATA_GPU_METAL)
+    if (!opt_.dump && !rows_of_ && !recording_ && !basinkv_on() && n >= 256 && (pf_m13_opt_mask() & 1)) {
+        auto uses_f16tc = [&](const Dev& d) -> bool {
+            if (!d.p || d.n_in != n_embd_) return false;
+            if (d.type == kTypeBF16) {
+                const size_t cnt = (size_t) d.n_in * (size_t) d.n_out;
+                return (pf_m7_opt_mask() & 1) && wf_ && cnt <= bf16_max_ &&
+                       xh_f16_buf((size_t) n * (size_t) d.n_in * 2u, cnt * 2u) != nullptr;
+            }
+            return can_fp16tc_prompt(d, n);
+        };
+        if (B.gdn) {
+            const bool qkv_ok = B.wqkv_gate.p ? uses_f16tc(B.wqkv_gate)
+                                              : (uses_f16tc(B.wqkv) && uses_f16tc(B.wz));
+            const bool ba_ok  = B.beta_alpha.p ? uses_f16tc(B.beta_alpha)
+                                               : (uses_f16tc(B.alpha) && uses_f16tc(B.beta));
+            skip_attn_f32 = qkv_ok && ba_ok;
+        } else {
+            const bool qkv_ok = uses_f16tc(B.wq) && uses_f16tc(B.wk) && uses_f16tc(B.wv);
+            const bool idx_ok = B.idx_block <= 0 || (uses_f16tc(B.idx_q_proj) && uses_f16tc(B.idx_k_proj));
+            skip_attn_f32 = qkv_ok && idx_ok;
+        }
+    }
+#endif
+    if (deferred) gr_read_after_write(B.hc_attn, r_, fo_, gr_inj_ffn_, xn_, eff_xq, gr_inj_attn_, n, false, skip_attn_f32);
+    else gr_read(B.hc_attn, r_, xn_, eff_xq, gr_inj_attn_, n, false, skip_attn_f32);
     dbg("attn_in", il, xn_, n_embd_);
     if (B.gdn) gdn(B, n);
     else attn(B, il, pos_, n);

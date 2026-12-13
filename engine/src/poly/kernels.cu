@@ -3385,9 +3385,9 @@ __global__ void gdn_norm_kernel(float* __restrict__ qkv, int dim, int k_heads, s
 // M8 bit0: Sliding-window fused conv4_silu + conv4_state + gdn_norm (Q/K L2-norm in registers).
 // 1 CTA = 1 head (dim threads = 128) x TILE_R=64 consecutive rows: cuts x reads 4x, w reads 64x,
 // eliminates standalone gdn_norm_kernel + conv4_state_kernel and 15.4 GB Q/K DRAM round-trip (0-ULP exact).
-template <int TILE_R>
+template <int TILE_R, bool IN_F16 = false>
 __global__ void __launch_bounds__(128)
-conv4_silu_gdn_norm_fused_kernel(const float* __restrict__ x, float* __restrict__ state,
+conv4_silu_gdn_norm_fused_kernel(const void* __restrict__ x_raw, float* __restrict__ state,
                                  const float* __restrict__ w, float* __restrict__ qkv,
                                  int dim, int k_heads, int channels, int rows,
                                  int in_stride, float norm_eps) {
@@ -3405,8 +3405,13 @@ conv4_silu_gdn_norm_fused_kernel(const float* __restrict__ x, float* __restrict_
     const size_t x_ld = (size_t) in_stride;
     const size_t q_ld = (size_t) channels;
 
+    auto load_x = [&](int r) -> float {
+        const size_t idx = size_t(r) * x_ld + c;
+        if constexpr (IN_F16) return __half2float(__ldg(reinterpret_cast<const __half*>(x_raw) + idx));
+        else return __ldg(reinterpret_cast<const float*>(x_raw) + idx);
+    };
     auto load_in = [&](int r) -> float {
-        return r >= 0 ? __ldg(x + size_t(r) * x_ld + c) : __ldg(st + (3 + r));
+        return r >= 0 ? load_x(r) : __ldg(st + (3 + r));
     };
     float s0 = load_in(r0 - 3);
     float s1 = load_in(r0 - 2);
@@ -3417,7 +3422,7 @@ conv4_silu_gdn_norm_fused_kernel(const float* __restrict__ x, float* __restrict_
     const float q_scale = 1.0f / sqrtf(float(dim));
 
     for (int r = r0; r < r1; ++r) {
-        const float v = __ldg(x + size_t(r) * x_ld + c);
+        const float v = load_x(r);
         const float y = s0 * w0 + s1 * w1 + s2 * w2 + v * w3;
         float act = y * sigmoid(y);
         s0 = s1;
@@ -3659,6 +3664,54 @@ __global__ void gdn_out_kernel(float* __restrict__ out, const float* __restrict_
     }
 }
 
+// M13 bit3: Vectorized 1-warp-per-head (dim=128) GDN output norm + gate -> direct FP16 write.
+// Zero SMEM, zero __syncthreads(), 128-bit float4 out load + 64-bit/128-bit coalesced z load + 64-bit uint2 FP16 store.
+template <bool SIGMOID, bool Z_F16>
+__global__ void __launch_bounds__(128)
+gdn_out_v4_f16_sm75_kernel(const float* __restrict__ out, const void* __restrict__ z_raw,
+                           const float* __restrict__ o_norm, __half* __restrict__ out_f16,
+                           float norm_eps, int z_row_stride, int n_head, int total_heads) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int hb   = ((int) blockIdx.x << 2) + warp;
+    if (hb >= total_heads) return;
+
+    const size_t head_off = (size_t) hb * 128u;
+    const float4 o = reinterpret_cast<const float4*>(out + head_off)[lane];
+    const float ss = warp_sum(fmaf(o.x, o.x, fmaf(o.y, o.y, fmaf(o.z, o.z, o.w * o.w))));
+    const float denom = sqrtf(ss * (1.0f / 128.0f) + norm_eps);
+    const float4 w = __ldg(reinterpret_cast<const float4*>(o_norm) + lane);
+
+    size_t z_off = head_off;
+    if (z_row_stride > 0) {
+        const int tok = hb / n_head;
+        const int h   = hb - tok * n_head;
+        z_off = (size_t) tok * (size_t) z_row_stride + (size_t) h * 128u;
+    }
+    float4 zf;
+    if constexpr (Z_F16) {
+        const uint2 zh = __ldg(reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(z_raw) + z_off) + lane);
+        const float2 z01 = __half22float2(*reinterpret_cast<const __half2*>(&zh.x));
+        const float2 z23 = __half22float2(*reinterpret_cast<const __half2*>(&zh.y));
+        zf = make_float4(z01.x, z01.y, z23.x, z23.y);
+    } else {
+        zf = __ldg(reinterpret_cast<const float4*>(reinterpret_cast<const float*>(z_raw) + z_off) + lane);
+    }
+    auto act_g = [&](float g) -> float {
+        return SIGMOID ? sigmoid(g) : (g * sigmoid(g));
+    };
+    const float y0 = (o.x / denom) * w.x * act_g(zf.x);
+    const float y1 = (o.y / denom) * w.y * act_g(zf.y);
+    const float y2 = (o.z / denom) * w.z * act_g(zf.z);
+    const float y3 = (o.w / denom) * w.w * act_g(zf.w);
+    const __half2 h01 = __float22half2_rn(make_float2(y0, y1));
+    const __half2 h23 = __float22half2_rn(make_float2(y2, y3));
+    uint2 h4;
+    h4.x = *reinterpret_cast<const uint32_t*>(&h01);
+    h4.y = *reinterpret_cast<const uint32_t*>(&h23);
+    reinterpret_cast<uint2*>(out_f16 + head_off)[lane] = h4;
+}
+
 // conv4_silu_kernel for a block of tokens that see each other (Clover): a token's sum adds its next three inputs
 // in the block, input t + d times right[d - 1], to the causal one.  The state is read and left as it was.
 __global__ void conv4_block_silu_kernel(const float* __restrict__ x, const float* __restrict__ state,
@@ -3823,6 +3876,11 @@ void* blas_create(void* stream) {
     cublasGemmStridedBatchedEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n, n, n, &one, a, CUDA_R_16F, n, n * n, a + n * n,
                                CUDA_R_16F, n, n * n, &zero, (float*) (a + 2 * n * n), CUDA_R_32F, n, n * n, 1,
                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+#if !defined(STRATA_USE_HIP)
+    // M13: Warm up F16-output FP16TC kernel library during load (0 B extra VRAM) to avoid 82 ms cuLibraryLoadData stall in batch 0.
+    cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n, n, n, &one, a, CUDA_R_16F, n, a + n * n, CUDA_R_16F, n, &zero,
+                 (half*) (a + 2 * n * n), CUDA_R_16F, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+#endif
 #if defined(STRATA_USE_HIP)
     // hipBLASLt loads a product type's kernels at its first call: on Windows the first single-precision product took
     // 4 s with the card idle (an RX 9070 XT, ROCm 10.2), inside the first prompt.  A prompt's two other kinds of
@@ -6197,7 +6255,8 @@ static bool gdn_mma_step_impl(float* qkv, float* alpha, float* beta, const float
                               int rows, float norm_eps, void* stream, bool snapshots, void* out_i8m = nullptr,
                               bool write_fp32_out = true, int z_row_stride = 0,
                               const float* conv_x = nullptr, float* conv_state = nullptr,
-                              const float* conv_w = nullptr, int conv_in_stride = 0, void* out_f16 = nullptr) {
+                              const float* conv_w = nullptr, int conv_in_stride = 0, void* out_f16 = nullptr,
+                              bool qkv_gate_is_f16 = false, bool out_v4_f16 = false) {
     if (!kernels::gdn_mma_shape(dim, n_head, k_heads, rows, snapshots)) return false;
     const size_t keys = size_t(k_heads) * dim, row = (2 * size_t(k_heads) + n_head) * dim;
     kernels::GdnMmaArgs args{};
@@ -6221,8 +6280,13 @@ static bool gdn_mma_step_impl(float* qkv, float* alpha, float* beta, const float
         constexpr int kTileR = 64;
         const int total_heads = 2 * k_heads + n_head;
         const int x_ld = conv_in_stride > 0 ? conv_in_stride : (int) row;
-        conv4_silu_gdn_norm_fused_kernel<kTileR><<<dim3(total_heads, (rows + kTileR - 1) / kTileR), 128, 0, cs(stream)>>>(
-            conv_x, conv_state, conv_w, qkv, dim, k_heads, (int) row, rows, x_ld, norm_eps);
+        if (qkv_gate_is_f16) {
+            conv4_silu_gdn_norm_fused_kernel<kTileR, true><<<dim3(total_heads, (rows + kTileR - 1) / kTileR), 128, 0, cs(stream)>>>(
+                conv_x, conv_state, conv_w, qkv, dim, k_heads, (int) row, rows, x_ld, norm_eps);
+        } else {
+            conv4_silu_gdn_norm_fused_kernel<kTileR, false><<<dim3(total_heads, (rows + kTileR - 1) / kTileR), 128, 0, cs(stream)>>>(
+                conv_x, conv_state, conv_w, qkv, dim, k_heads, (int) row, rows, x_ld, norm_eps);
+        }
     } else {
         if (conv_x && conv_state && conv_w) {
             conv4_silu(conv_x, conv_state, conv_w, qkv, (int) row, rows, stream, nullptr, 0, 0, conv_in_stride);
@@ -6234,7 +6298,17 @@ static bool gdn_mma_step_impl(float* qkv, float* alpha, float* beta, const float
     // if device availability unexpectedly changes after the preflight above.
     if (!kernels::gdn_mma_try(args, stream))
         throw std::runtime_error("GDN MMA: prepared execution became unavailable");
-    if (out_f16 && (dim % 2) == 0) {
+    if (out_f16 && dim == 128 && !write_fp32_out && (out_v4_f16 || qkv_gate_is_f16)) {
+        const int total_heads = rows * n_head;
+        const unsigned grid_v4 = (unsigned) ((total_heads + 3) >> 2);
+        if (qkv_gate_is_f16) {
+            gdn_out_v4_f16_sm75_kernel<SIGMOID, true><<<grid_v4, 128, 0, cs(stream)>>>(
+                out, z, o_norm, reinterpret_cast<__half*>(out_f16), norm_eps, z_row_stride, n_head, total_heads);
+        } else {
+            gdn_out_v4_f16_sm75_kernel<SIGMOID, false><<<grid_v4, 128, 0, cs(stream)>>>(
+                out, z, o_norm, reinterpret_cast<__half*>(out_f16), norm_eps, z_row_stride, n_head, total_heads);
+        }
+    } else if (out_f16 && (dim % 2) == 0) {
         gdn_out_kernel<SIGMOID, false, true><<<rows * n_head, dim, 0, cs(stream)>>>(
             out, z, o_norm, dim, norm_eps, nullptr, write_fp32_out, z_row_stride, n_head,
             reinterpret_cast<__half*>(out_f16));
@@ -6259,10 +6333,11 @@ bool gdn_mma_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt
                           const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
                           float norm_eps, void* stream, bool snapshots, void* out_i8m, bool write_fp32_out,
                           int z_row_stride, const float* conv_x, float* conv_state, const float* conv_w,
-                          int conv_in_stride, void* out_f16) {
+                          int conv_in_stride, void* out_f16, bool qkv_gate_is_f16, bool out_v4_f16) {
     return gdn_mma_step_impl<true>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps,
                                    stream, snapshots, out_i8m, write_fp32_out, z_row_stride,
-                                   conv_x, conv_state, conv_w, conv_in_stride, out_f16);
+                                   conv_x, conv_state, conv_w, conv_in_stride, out_f16,
+                                   qkv_gate_is_f16, out_v4_f16);
 }
 #endif
 
@@ -6494,10 +6569,11 @@ bool gemm_bf16_f16tc_sm75(void* blas, const uint16_t* w_bf16, const float* x_f32
 }
 
 bool gemm_f16w_f16tc_sm75(void* blas, const void* w_f16_buf, const float* x_f32, float* y_f32,
-                          void* x_f16_buf, bool x_cached, int n_in, int n_out, int rows) {
+                          void* x_f16_buf, bool x_cached, int n_in, int n_out, int rows,
+                          bool y_is_f16 = false) {
 #if defined(STRATA_USE_HIP)
     (void) blas; (void) w_f16_buf; (void) x_f32; (void) y_f32;
-    (void) x_f16_buf; (void) x_cached; (void) n_in; (void) n_out; (void) rows;
+    (void) x_f16_buf; (void) x_cached; (void) n_in; (void) n_out; (void) rows; (void) y_is_f16;
     return false;
 #else
     if (!blas || !w_f16_buf || !x_f32 || !y_f32 || !x_f16_buf) return false;
@@ -6515,7 +6591,8 @@ bool gemm_f16w_f16tc_sm75(void* blas, const void* w_f16_buf, const float* x_f32,
     const float one = 1.0f, zero = 0.0f;
     blas_ck(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n_out, rows, n_in, &one,
                          w_h, CUDA_R_16F, n_in, x_h, CUDA_R_16F, n_in, &zero,
-                         y_f32, CUDA_R_32F, n_out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                         y_f32, y_is_f16 ? CUDA_R_16F : CUDA_R_32F, n_out,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
             "dequant f16tc gemm");
     return true;
 #endif

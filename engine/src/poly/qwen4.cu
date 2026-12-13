@@ -3358,7 +3358,7 @@ q4_gr_silu_i8m_inj4_kernel(const float* __restrict__ lo, const float* __restrict
 // Eliminates the entire [rows, 4 * n_embd] FP32 gr_gate_ DRAM write+read round-trip (82 GB at 16K prefill) with 0-ULP exactness.
 // Grid uses 2D CTA swizzle (4 d-tiles x all m-tiles per group) + ld.global.cs / st.global.cs on streaming xn/mixed so w_up & lo_q
 // stay 100% resident in the 5.5 MB L2 cache, and prefetches xn before the 64-IMMA loop to hide HBM latency behind Tensor Cores.
-template <bool QUANT_I8M, bool WRITE_F16 = false, bool XN_F16 = false>
+template <bool QUANT_I8M, bool WRITE_F16 = false, bool XN_F16 = false, bool WRITE_F32 = true>
 __global__ void __launch_bounds__(256, 2)
 q4_gr_up_gate_mean_i8m_sm75_kernel(const uint8_t* __restrict__ w_up_qs,
                                    const uint16_t* __restrict__ w_up_d,
@@ -3578,7 +3578,9 @@ q4_gr_up_gate_mean_i8m_sm75_kernel(const uint8_t* __restrict__ w_up_qs,
         o.w = acc4.w * 0.25f;
         const int tok_g = t0 + r_idx;
         if (valid) {
-            q4_st_cs_f4(reinterpret_cast<float4*>(mixed + (size_t) tok_g * (size_t) n_embd) + d4_col, o);
+            if constexpr (WRITE_F32) {
+                q4_st_cs_f4(reinterpret_cast<float4*>(mixed + (size_t) tok_g * (size_t) n_embd) + d4_col, o);
+            }
             if constexpr (WRITE_F16) {
                 const __half2 h01 = __float22half2_rn(make_float2(o.x, o.y));
                 const __half2 h23 = __float22half2_rn(make_float2(o.z, o.w));
@@ -3707,9 +3709,9 @@ void q4_gr_silu_i8m_inj4(const float* lo, const float* inj_part, void* lo_i8m, f
 bool q4_gr_up_gate_mean_i8m_sm75(const void* w_up, const void* lo_i8m, const void* xn,
                                  float* mixed, void* mixed_i8m,
                                  int n_embd, int hc, int hc_lr, int rows, void* stream,
-                                 void* mixed_f16, bool xn_is_f16) {
+                                 void* mixed_f16, bool xn_is_f16, bool write_f32) {
     if (!q4_gr_up_gate_mean_i8m_sm75_supported()) return false;
-    if (!w_up || !lo_i8m || !xn || !mixed || rows <= 0) return false;
+    if (!w_up || !lo_i8m || !xn || (!mixed && write_f32) || rows <= 0) return false;
     if (hc != 4 || hc_lr != 256 || (n_embd & 31) != 0) return false;
     const size_t n_out = (size_t) hc * (size_t) n_embd;
     const uint8_t* const  w_qs = reinterpret_cast<const uint8_t*>(w_up);
@@ -3722,18 +3724,23 @@ bool q4_gr_up_gate_mean_i8m_sm75(const void* w_up, const void* lo_i8m, const voi
         constexpr bool kXnF16 = decltype(xn_tag)::value;
         if (mixed_i8m) {
             if (mf16) {
-                q4_gr_up_gate_mean_i8m_sm75_kernel<true, true, kXnF16><<<grid, 256, 0, cs(stream)>>>(
+                q4_gr_up_gate_mean_i8m_sm75_kernel<true, true, kXnF16, true><<<grid, 256, 0, cs(stream)>>>(
                     w_qs, w_d, lo_q, lo_d, xn, mixed, mixed_i8m, mf16, n_embd, rows);
             } else {
-                q4_gr_up_gate_mean_i8m_sm75_kernel<true, false, kXnF16><<<grid, 256, 0, cs(stream)>>>(
+                q4_gr_up_gate_mean_i8m_sm75_kernel<true, false, kXnF16, true><<<grid, 256, 0, cs(stream)>>>(
                     w_qs, w_d, lo_q, lo_d, xn, mixed, mixed_i8m, nullptr, n_embd, rows);
             }
         } else {
             if (mf16) {
-                q4_gr_up_gate_mean_i8m_sm75_kernel<false, true, kXnF16><<<grid, 256, 0, cs(stream)>>>(
-                    w_qs, w_d, lo_q, lo_d, xn, mixed, nullptr, mf16, n_embd, rows);
+                if (!write_f32) {
+                    q4_gr_up_gate_mean_i8m_sm75_kernel<false, true, kXnF16, false><<<grid, 256, 0, cs(stream)>>>(
+                        w_qs, w_d, lo_q, lo_d, xn, mixed, nullptr, mf16, n_embd, rows);
+                } else {
+                    q4_gr_up_gate_mean_i8m_sm75_kernel<false, true, kXnF16, true><<<grid, 256, 0, cs(stream)>>>(
+                        w_qs, w_d, lo_q, lo_d, xn, mixed, nullptr, mf16, n_embd, rows);
+                }
             } else {
-                q4_gr_up_gate_mean_i8m_sm75_kernel<false, false, kXnF16><<<grid, 256, 0, cs(stream)>>>(
+                q4_gr_up_gate_mean_i8m_sm75_kernel<false, false, kXnF16, true><<<grid, 256, 0, cs(stream)>>>(
                     w_qs, w_d, lo_q, lo_d, xn, mixed, nullptr, nullptr, n_embd, rows);
             }
         }
