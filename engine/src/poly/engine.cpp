@@ -6003,6 +6003,20 @@ int Engine::pf_m10_fp16tc_mask() {
 #endif
 }
 
+int Engine::pf_m11_opt_mask() {
+#if defined(STRATA_GPU_METAL)
+    return 0;
+#else
+    static const int mask = [] {
+        const char* v = std::getenv("STRATA_PF_M11_OPT");
+        if (v == nullptr || v[0] == '\0') return 7;   // bit0=moe_sum+mul_sigmoid, bit1=gr_norm_f16+down_inject_256/4, bit2=skip_attn_mq
+        const int x = std::atoi(v);
+        return x <= 0 ? 0 : x;
+    }();
+    return mask;
+#endif
+}
+
 bool Engine::can_fp16tc_prompt(const Dev& w, int n) const {
 #if defined(STRATA_GPU_METAL)
     (void) w; (void) n;
@@ -8986,7 +9000,10 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     }
     ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
 
+    moe_shared_gate_ = nullptr;
+    moe_batch_gate_fuse_ = (pf_m11_opt_mask() & 1) != 0;
     moe_shared(L, il, n);
+    moe_batch_gate_fuse_ = false;
 
     // read() takes a layer's calls one after the other, so the buffer may hold this layer's experts from the
     // call before (staged_).  The ones copied ahead do not depend on the routing and are this call's too.  A
@@ -9510,7 +9527,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             share_[size] = std::clamp(0.5 * share_[size] + 0.5 * g / (c + g), 0.05, 0.95);
         }
     }
-    moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
+    moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_, std::exchange(moe_shared_gate_, nullptr));
     if (n_cpu > 0) moe_add(n);
     if (ahead && holds >= 0) {
         staged_.assign(group_.begin() + round_[(size_t) holds], group_.begin() + round_[(size_t) holds + 1]);

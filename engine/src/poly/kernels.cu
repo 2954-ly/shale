@@ -1653,11 +1653,11 @@ __global__ void moe_sum_kernel(const float* __restrict__ x, const float* __restr
     acc[size_t(blockIdx.y) * n + i] += s;
 }
 
-// M5 bit3: 128-bit float4 vectorized moe_sum (0-ULP identical accumulation order to moe_sum_kernel).
-template <int FIXED_USED = 0>
+// M5 bit3 / M11 bit0: 128-bit float4 vectorized moe_sum with optional 0-ULP fused sigmoid(acc_gate[row]) pre-scale.
+template <int FIXED_USED = 0, bool ACC_GATE = false>
 __global__ void __launch_bounds__(256)
 moe_sum_v4_sm75_kernel(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ acc,
-                       int n4, int n_used) {
+                       int n4, int n_used, const float* __restrict__ acc_gate) {
     const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
     if (i4 >= n4) return;
     const int K = FIXED_USED > 0 ? FIXED_USED : n_used;
@@ -1689,7 +1689,15 @@ moe_sum_v4_sm75_kernel(const float* __restrict__ x, const float* __restrict__ w,
         }
     }
     float4 a = acc4[i4];
-    a.x += s0; a.y += s1; a.z += s2; a.w += s3;
+    if constexpr (ACC_GATE) {
+        const float g = sigmoid(__ldg(acc_gate + (size_t) blockIdx.y));
+        a.x = __fadd_rn(__fmul_rn(a.x, g), s0);
+        a.y = __fadd_rn(__fmul_rn(a.y, g), s1);
+        a.z = __fadd_rn(__fmul_rn(a.z, g), s2);
+        a.w = __fadd_rn(__fmul_rn(a.w, g), s3);
+    } else {
+        a.x += s0; a.y += s1; a.z += s2; a.w += s3;
+    }
     acc4[i4] = a;
 }
 
@@ -4952,16 +4960,30 @@ void route_rows(const float* logits, int n_expert, int n_used, int rows, int gat
     else launch(route_kernel<ROUTE_PER>);
 }
 
-void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream) {
+void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream,
+             const float* acc_gate) {
     if ((pf_m5_opt_mask() & 8) && (n % 4) == 0 && rows >= 16) {
         const int n4 = n >> 2;
-        if (n_used == 8) {
-            moe_sum_v4_sm75_kernel<8><<<dim3(grid(n4, 256), rows), 256, 0, cs(stream)>>>(x, w, acc, n4, 8);
+        if (acc_gate) {
+            if (n_used == 8) {
+                moe_sum_v4_sm75_kernel<8, true><<<dim3(grid(n4, 256), rows), 256, 0, cs(stream)>>>(
+                    x, w, acc, n4, 8, acc_gate);
+            } else {
+                moe_sum_v4_sm75_kernel<0, true><<<dim3(grid(n4, 256), rows), 256, 0, cs(stream)>>>(
+                    x, w, acc, n4, n_used, acc_gate);
+            }
         } else {
-            moe_sum_v4_sm75_kernel<0><<<dim3(grid(n4, 256), rows), 256, 0, cs(stream)>>>(x, w, acc, n4, n_used);
+            if (n_used == 8) {
+                moe_sum_v4_sm75_kernel<8, false><<<dim3(grid(n4, 256), rows), 256, 0, cs(stream)>>>(
+                    x, w, acc, n4, 8, nullptr);
+            } else {
+                moe_sum_v4_sm75_kernel<0, false><<<dim3(grid(n4, 256), rows), 256, 0, cs(stream)>>>(
+                    x, w, acc, n4, n_used, nullptr);
+            }
         }
         return;
     }
+    if (acc_gate) mul_sigmoid(acc, acc_gate, n, rows, 1, true, stream);
     moe_sum_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(x, w, acc, n, n_used);
 }
 

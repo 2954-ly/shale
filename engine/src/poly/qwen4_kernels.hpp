@@ -45,13 +45,28 @@ void q4_gr_silu_quant(float* lo, void* lo_xq, int hc_lr, int hc, int rows, void*
 /// Returns true if the active CUDA device supports sm_75+ fused GR up + gate_mean + i8m kernel.
 bool q4_gr_up_gate_mean_i8m_sm75_supported();
 
+/// M11: Fused optional residual write + per-stream RMSNorm writing FP16 xn_f16 [rows, 4, 2048] directly (half DRAM
+/// write, zero i8m quant) + L1-resident 4-row inject dot product partials [rows, 4, 4] from Q8_0 dual-plane SoA.
+void q4_gr_norm_f16_inj4(float* r, const float* block_out, const float* prev_inject,
+                         const float* w_norm, void* xn_f16,
+                         const void* w_down_inject_q8_soa, int total_n_out, int hc_lr,
+                         float* inj_part, int n_embd, int hc, int rows, float eps, void* stream);
+
+/// M11: Coalesced FP16 dequantization of rows [row_start, row_start + n_rows) from a Q8_0 Dual-Plane SoA matrix.
+void q4_q8_soa_dequant_rows_f16(const void* w_soa, int n_in, int total_n_out, int row_start, int n_rows,
+                                uint16_t* dst_f16, void* stream);
+
+/// M11: SiLU(lo / hc) -> planar i8m (no FP32 write-back) + deterministic 4-stream reduction of inj_part -> inject.
+void q4_gr_silu_i8m_inj4(const float* lo, const float* inj_part, void* lo_i8m, float* inject,
+                         int hc_lr, int hc, int rows, void* stream);
+
 /// Turing sm_75+ fused prompt-path GR up (Q8_0 dual-plane SOA=2, K=256) + gated stream mean (hc=4) + optional 0-ULP
 /// planar i8m quantization of mixed + optional FP16 copy of mixed (for BF16->FP16 Tensor Core cache).
-/// Eliminates the entire [rows, hc * n_embd] FP32 gr_gate_ DRAM round-trip. Returns true if launched, false otherwise.
-bool q4_gr_up_gate_mean_i8m_sm75(const void* w_up, const void* lo_i8m, const float* xn,
+/// Eliminates the entire [rows, hc * n_embd] FP32 gr_gate_ DRAM round-trip. When xn_is_f16 is true, reads FP16 xn.
+bool q4_gr_up_gate_mean_i8m_sm75(const void* w_up, const void* lo_i8m, const void* xn,
                                  float* mixed, void* mixed_i8m,
                                  int n_embd, int hc, int hc_lr, int rows, void* stream,
-                                 void* mixed_f16 = nullptr);
+                                 void* mixed_f16 = nullptr, bool xn_is_f16 = false);
 
 /// Gated stream mean over [rows, hc, n_embd]:
 ///   mixed[t, d] = (1 / hc) * sum_c xn[t, c, d] * sigmoid(gate[t, c, d]).

@@ -301,8 +301,9 @@ bool route_rows_and_group_lpt_sm75(const float* logits, int n_expert, int n_used
                                    int32_t* ids, float* w, void* group_buf, void* zero_out, int n_embd,
                                    void* stream);
 /// acc[t] += sum over k < n_used of w[t * n_used + k] * x[t * n_used + k], for rows of n values: a token's
-/// weighted experts added to its row.
-void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream);
+/// weighted experts added to its row. When acc_gate != nullptr, scales acc[t] by sigmoid(acc_gate[t]) first (0-ULP).
+void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream,
+             const float* acc_gate = nullptr);
 /// acc = x * a, or acc += x * a when `add`.
 void axpy(const float* x, float a, float* acc, int n, bool add, void* stream);
 /// y = x for two runs of 4-byte words, n0 and n1 of them, in one launch.  Pinned host memory is the card's to read

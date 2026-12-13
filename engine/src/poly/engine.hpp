@@ -760,6 +760,8 @@ protected:
     bool moe_left_persistent_ = false;
     bool moe_left_det_ = false;
     const float* moe_left_scale_ = nullptr;
+    bool moe_batch_gate_fuse_ = false;
+    const float* moe_shared_gate_ = nullptr;
     /// False: nothing on the host reads this call's router scores and experts' input (h_rl_, h_x_), so moe_router()
     /// leaves them on the card.
     virtual bool router_rows_to_host(int n) const {
@@ -941,6 +943,7 @@ protected:
     static int pf_m7_opt_mask();
     static int pf_m8_opt_mask();
     static int pf_m10_fp16tc_mask();
+    static int pf_m11_opt_mask();
     /// lin(w1 -> y1) and lin(w2 -> y2) of one input, in one launch where the two are Q8_0 of one shape.
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);
     void lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half = false);

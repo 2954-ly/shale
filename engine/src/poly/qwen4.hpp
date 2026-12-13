@@ -214,11 +214,12 @@ private:
 
     GrWeights load_gr(int il, const char* prefix, bool need_inject);
     Dev load_hc_norm(const TensorInfo* t, const std::string& name);
-    void gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n);
+    void gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n,
+                 bool need_mixed_i8m = true);
     void gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
-                             float* out_mixed, void* out_xq, float* out_inj, int n);
+                             float* out_mixed, void* out_xq, float* out_inj, int n, bool need_mixed_i8m = true);
     void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
-                   const void* first_i8m = nullptr);
+                   const void* first_i8m = nullptr, bool xn_is_f16 = false, bool need_mixed_i8m = true);
 
     void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false);
     void ple(Block& B, int n);
