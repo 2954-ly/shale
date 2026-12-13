@@ -117,10 +117,23 @@ constexpr int kTile[] = {32, 128};
 constexpr int kClasses = (int) (sizeof(kTile) / sizeof(kTile[0])) + 1;
 constexpr int kMaxStagedTiles = 8;   // the most size classes STRATA_POLY_STAGED_TILES makes of the staged experts
 
+int pf_m12_opt_mask_local() {
+#if defined(STRATA_GPU_METAL)
+    return 0;
+#else
+    static const int mask = [] {
+        const char* v = std::getenv("STRATA_PF_M12_OPT");
+        if (v == nullptr || v[0] == '\0') return 15;
+        const int x = std::atoi(v);
+        return x <= 0 ? 0 : x;
+    }();
+    return mask;
+#endif
+}
+
 int tile_class(int rows) {
-    int c = 0;
-    while (c < kClasses - 1 && rows > kTile[c]) ++c;
-    return c;
+    const int t1 = (pf_m12_opt_mask_local() & 1) ? 64 : kTile[1];
+    return rows <= kTile[0] ? 0 : rows <= t1 ? 1 : 2;
 }
 
 // A container's CPU quota is not in the affinity mask: a 25-CPU pod on a 208-thread host shows 208.
@@ -9209,16 +9222,52 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     for (int r = 0; n_tile == 1 && r < n_round; ++r)
         for (int g = round_[(size_t) r]; g <= round_[(size_t) r + 1]; ++g)
             rel[g - n_cached + r] = bounds[g] - bounds[round_[(size_t) r]];
+    const float limit = clamp_exp_[(size_t) il];
+    const int gt = (int) L.gu_type, ut = (int) L.u_type, dt = (int) L.d_type;
+    const bool guard = half_sum_guard_ && Mmq::half_sums(dt);   // the down rows keep their sums in halves
+    const int64_t ff = n_ff_exp_, ff2 = 2 * ff;
+
+    // M12 bit1: zero-VRAM compact active-expert by_at dispatch piggybacked inside unused cb/d_cb of tab_.
+    const uint8_t* slot0 = nullptr;
+    const int64_t* d_at_ptr = d_slot_at_;
+    bool by_at = false;
+    bool by_at_in_cb = false;
+#if !defined(STRATA_GPU_METAL)
+    if (!d_slot_at_ && (pf_m12_opt_mask_local() & 2) && n_cached > 0 && !L.mixed() &&
+        Mmq::int8(gt, n_embd_) && Mmq::int8(dt, ff) &&
+        kClasses * cb_row >= 2 * (size_t) n_cached + 2) {
+        for (int g = 0; g < n_cached; ++g) {
+            const uint8_t* p = L.slot[(size_t) group_[(size_t) g]];
+            if (!slot0 || p < slot0) slot0 = p;
+        }
+        bool ok = slot0 != nullptr;
+        const size_t cb_pad = (size_t) (cb - h_tab_) & 1u;
+        int64_t* const h_at_cb = reinterpret_cast<int64_t*>(cb + cb_pad);
+        for (int g = 0; g < n_cached && ok; ++g) {
+            h_at_cb[g] = L.slot[(size_t) group_[(size_t) g]] - slot0;
+            ok = (h_at_cb[g] % 16 == 0);
+        }
+        if (ok) {
+            by_at = true;
+            by_at_in_cb = true;
+            d_at_ptr = reinterpret_cast<const int64_t*>(d_cb + cb_pad);
+        } else {
+            slot0 = nullptr;
+        }
+    }
+#endif
     // A class's launch runs over every cached expert of a run of slots, and the others must have no rows in it:
     // cb has, for each class, where an expert's rows start when only that class's experts have any.
-    for (int c = 0, at = 0; c < kClasses; ++c) {
-        int32_t* b = cb + (size_t) c * cb_row;
-        for (int j = 0; j < n_chan; ++j) {
-            b[j] = at;
-            const int rows = count_[(size_t) chan_[(size_t) j]];
-            if (rows > 0 && tile_class(rows) == c) at += rows;
+    if (!by_at_in_cb) {
+        for (int c = 0, at = 0; c < kClasses; ++c) {
+            int32_t* b = cb + (size_t) c * cb_row;
+            for (int j = 0; j < n_chan; ++j) {
+                b[j] = at;
+                const int rows = count_[(size_t) chan_[(size_t) j]];
+                if (rows > 0 && tile_class(rows) == c) at += rows;
+            }
+            b[n_chan] = at;
         }
-        b[n_chan] = at;
     }
     const size_t n_tab =
         3 * cap + 3 * (size_t) n_expert_ + 3 + kClasses * cb_row + 2 * n_tile * tile_row * (n_tile > 1);
@@ -9238,10 +9287,6 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     stats_.batch_cached += rc;
     stats_.batch_staged += rg - rc;
 
-    const float limit = clamp_exp_[(size_t) il];
-    const int gt = (int) L.gu_type, ut = (int) L.u_type, dt = (int) L.d_type;
-    const bool guard = half_sum_guard_ && Mmq::half_sums(dt);   // the down rows keep their sums in halves
-    const int64_t ff = n_ff_exp_, ff2 = 2 * ff;
     // swiglu's rows quantized for down as they are made, where down takes them as int8 (the same numbers, and
     // neither the floats between the two kernels nor a launch: a 2,048-token batch of LFM2.5 writes and reads 50 MB)
     const bool fused = !gelu_ && situ_beta_ <= 0 && !guard && Mmq::int8(dt, ff);
@@ -9260,20 +9305,21 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                       tok_of);
     };
     // expert_tiles_: the cached experts' slots as offsets from the lowest one, for a launch a class (Mmq::mul_at())
-    const uint8_t* slot0 = nullptr;
-    bool by_at = d_slot_at_ && n_cached > 0 && !L.mixed() && Mmq::int8(gt, n_embd_) && Mmq::int8(dt, ff);
-    if (by_at) {
-        for (int g = 0; g < n_cached; ++g) {
-            const uint8_t* p = L.slot[(size_t) group_[(size_t) g]];
-            if (!slot0 || p < slot0) slot0 = p;
+    if (!by_at_in_cb) {
+        by_at = d_slot_at_ && n_cached > 0 && !L.mixed() && Mmq::int8(gt, n_embd_) && Mmq::int8(dt, ff);
+        if (by_at) {
+            for (int g = 0; g < n_cached; ++g) {
+                const uint8_t* p = L.slot[(size_t) group_[(size_t) g]];
+                if (!slot0 || p < slot0) slot0 = p;
+            }
+            for (int g = 0; g < n_cached; ++g) {
+                h_slot_at_[g] = L.slot[(size_t) group_[(size_t) g]] - slot0;
+                by_at = by_at && h_slot_at_[g] % 16 == 0;
+            }
+            // by a kernel that reads them from pinned memory, as the tables: a copy would wait behind the experts the
+            // copy engine is taking to the card, and the cached experts' launches behind it
+            if (by_at) copy2(h_slot_at_, d_slot_at_, 2 * n_cached, nullptr, nullptr, 0, st_);
         }
-        for (int g = 0; g < n_cached; ++g) {
-            h_slot_at_[g] = L.slot[(size_t) group_[(size_t) g]] - slot0;
-            by_at = by_at && h_slot_at_[g] % 16 == 0;
-        }
-        // by a kernel that reads them from pinned memory, as the tables: a copy would wait behind the experts the
-        // copy engine is taking to the card, and the cached experts' launches behind it
-        if (by_at) copy2(h_slot_at_, d_slot_at_, 2 * n_cached, nullptr, nullptr, 0, st_);
     }
     // the cached experts lie class after class in group_: a launch for each class with rows, over all of its experts
     // (Metal's Mmq has no mul_at(): by_at is never set there)
@@ -9281,7 +9327,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                             const int32_t* ids, int64_t total, int most, float* dst, int64_t ld, const int32_t* from,
                             int soa_mode = 0) {
 #if !defined(STRATA_GPU_METAL)
-        mmq_->mul_at(w, d_slot_at_ + g0, t, w_rows, w_cols, m, xq, d_bounds + g0, ids, total, most, dst, ld, st_, from,
+        mmq_->mul_at(w, d_at_ptr + g0, t, w_rows, w_cols, m, xq, d_bounds + g0, ids, total, most, dst, ld, st_, from,
                      soa_mode);
 #else
         (void) w, (void) g0, (void) t, (void) w_rows, (void) w_cols, (void) m, (void) xq, (void) ids, (void) total,

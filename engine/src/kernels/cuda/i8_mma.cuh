@@ -1681,13 +1681,29 @@ int i8m_k128_mask() {
     return mask;
 }
 
-template <int T, int NJ>
+// Shale v0.4 M12 bitmask (default 15):
+//   bit 0 (1): MoE NJ=4 (MT=64) tile + {32, 64} bucketing (merges >64 into single NJ=8 launch)
+//   bit 1 (2): Zero-VRAM compact active-expert by_at dispatch (reuses cb in tab_)
+//   bit 2 (4): SMEM big-grid table for IQ2_XS (NJ=2/4), IQ2_S (NJ=4), IQ1_M (NJ=4) with zero occupancy loss
+//   bit 3 (8): Upgrade IQ1_M (T=29, SOA_MODE=0) from legacy 61 KiB 1-CTA/SM i8m_kernel to 2/3-CTA/SM i8m_k128_kernel
+int i8m_m12_opt_mask() {
+    static const int mask = [] {
+        const char* v = std::getenv("STRATA_PF_M12_OPT");
+        if (v == nullptr || v[0] == '\0') return 15;
+        const int x = std::atoi(v);
+        return x <= 0 ? 0 : x;
+    }();
+    return mask;
+}
+
+template <int T, int NJ, bool SMEM_BIG_GRID = false>
 struct I8mSmem128 {
     static_assert(NJ == 2 || NJ == 4 || NJ == 8);
     static constexpr int WR   = 64;
     static constexpr int MT   = 16 * NJ;
     static constexpr int LD   = 32;   // 128 bytes/row, 0 padding, 3-bit XOR swizzled on 16B chunks
-    static constexpr int GW   = (!i8_gg_type(T) && i8_grid_words(T) > 4) ? ((i8_grid_words(T) + 3) / 4 * 4) : 0;
+    static constexpr bool kBigGrid = SMEM_BIG_GRID && i8_gg_type(T) && ((NJ == 4) || (NJ == 2 && i8_grid_words(T) <= 1024));
+    static constexpr int GW   = ((!i8_gg_type(T) || kBigGrid) && i8_grid_words(T) > 4) ? ((i8_grid_words(T) + 3) / 4 * 4) : 0;
     static constexpr int SG   = i8_sign_type(T) ? 512 : 0;
     static constexpr bool TWO = i8m_two(T);
     static constexpr bool MN  = i8_min_type(T);
@@ -1706,7 +1722,7 @@ struct I8mSmem128 {
     static constexpr size_t bytes = (size_t) total * 4;
 };
 
-template <int T, int NJ, int SOA_MODE>
+template <int T, int NJ, int SOA_MODE, bool SMEM_BIG_GRID = false>
 __global__ void __launch_bounds__(256, (NJ == 2 ? 3 : 2))
 i8m_k128_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_bytes,
                 int n_out, int K,
@@ -1716,7 +1732,7 @@ i8m_k128_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_byte
                 const long long* __restrict__ at, float* __restrict__ Y, long long ldy,
                 const uint32_t* __restrict__ tasks = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-    using SM = I8mSmem128<T, NJ>;
+    using SM = I8mSmem128<T, NJ, SMEM_BIG_GRID>;
     static_assert(SM::bytes <= 32768, "I8mSmem128 must fit <= 32 KiB for 2 CTAs/SM on sm_75");
     static_assert(!i8m_min16(T), "Q2_K MIN16 uses K_STAGE=256 fallback");
     constexpr int WR   = 64;
@@ -2055,20 +2071,20 @@ i8m_k128_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_byte
 #endif
 }
 
-template <int T, int NJ, int SOA_MODE>
+template <int T, int NJ, int SOA_MODE, bool SMEM_BIG_GRID = false>
 bool i8m_k128_launch(int dev, dim3 grid, cudaStream_t s, const uint8_t* W, size_t mat_bytes, size_t row_bytes,
                      int n_out, int K, const uint8_t* X, const float* XD, const float* XS, const int32_t* bounds,
                      int ch, const int32_t* ids, const int32_t* from, const long long* at, float* Y, long long ldy,
                      const uint32_t* tasks = nullptr) {
-    constexpr size_t bytes = I8mSmem128<T, NJ>::bytes;
+    constexpr size_t bytes = I8mSmem128<T, NJ, SMEM_BIG_GRID>::bytes;
     static bool attr[64];
     if (!attr[dev]) {
-        (void) cudaFuncSetAttribute(i8m_k128_kernel<T, NJ, SOA_MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
-        (void) cudaFuncSetAttribute(i8m_k128_kernel<T, NJ, SOA_MODE>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void) cudaFuncSetAttribute(i8m_k128_kernel<T, NJ, SOA_MODE, SMEM_BIG_GRID>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
+        (void) cudaFuncSetAttribute(i8m_k128_kernel<T, NJ, SOA_MODE, SMEM_BIG_GRID>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         attr[dev] = true;
     }
-    i8m_k128_kernel<T, NJ, SOA_MODE><<<grid, 256, bytes, s>>>(W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, ch,
-                                                              ids, from, at, Y, ldy, tasks);
+    i8m_k128_kernel<T, NJ, SOA_MODE, SMEM_BIG_GRID><<<grid, 256, bytes, s>>>(W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, ch,
+                                                                             ids, from, at, Y, ldy, tasks);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -2146,17 +2162,20 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
     }();
 #if !defined(__HIPCC__)
     const int m2a = (card.arch == 750) ? i8m_m2a_mask() : 0;
+    const int m12 = (card.arch == 750) ? i8m_m12_opt_mask() : 0;
     const int k128 = (card.arch == 750 && (K % 256) == 0 && wr == 64) ? i8m_k128_mask() : 0;
-    if (k128 != 0 && (nj == 8 || nj == 2)) {
-        auto launch_k128_with_tasks = [&](auto nj_tag) -> bool {
+    if (k128 != 0 && (nj == 8 || nj == 4 || nj == 2)) {
+        auto launch_k128_with_tasks = [&](auto nj_tag, auto bg_tag) -> bool {
             constexpr int KNJ = decltype(nj_tag)::value;
+            constexpr bool KBG = decltype(bg_tag)::value;
             constexpr int KMT = 16 * KNJ;
             const long long kch = (max_rows + KMT - 1) / KMT;
             long long kgy = (long long) n_mats * kch;
             const uint32_t* ktasks = nullptr;
             if ((m2a & 4) && n_mats > 1 && kch > 1 && total_rows > 0 && n_mats <= 16384 && kch <= 16383) {
-                const long long upper_tiles = (total_rows / KMT) + n_mats;
-                if (upper_tiles < kgy && upper_tiles <= 65535) {
+                const long long upper_tiles = (from != nullptr && (m12 & 2)) ? kgy : ((total_rows / KMT) + n_mats);
+                const bool want_tasks = (upper_tiles < kgy) || (from != nullptr && (m12 & 2));
+                if (want_tasks && upper_tiles <= 65535) {
                     uint32_t* d_tasks = i8m_task_buf(dev, (size_t) (upper_tiles + 1), s);
                     if (d_tasks != nullptr) {
                         i8m_build_tasks_kernel<<<1, 256, 0, s>>>(bounds, n_mats, KMT, d_tasks, (int) upper_tiles);
@@ -2167,26 +2186,44 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
             }
             if (kgy > 65535) return false;
             const dim3 kgrid((unsigned) ((n_out + 63) / 64), (unsigned) kgy);
-            return i8m_k128_launch<T, KNJ, SOA_MODE>(dev, kgrid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS,
-                                                     bounds, (int) kch, ids, from, at, Y, ldy, ktasks);
+            return i8m_k128_launch<T, KNJ, SOA_MODE, KBG>(dev, kgrid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS,
+                                                          bounds, (int) kch, ids, from, at, Y, ldy, ktasks);
         };
         constexpr bool kK128DenseK = (SOA_MODE == 3 || SOA_MODE == 0) && (T == 12 || T == 13 || T == 14 || T == 23);
         constexpr bool kK128Q8     = (SOA_MODE == 4 || SOA_MODE == 0) && T == 8;
         constexpr bool kK128Moe8   = (SOA_MODE == 1 || SOA_MODE == 2) && (T == 16 || T == 18 || T == 21);
         constexpr bool kK128MoeGG  = (SOA_MODE == 1 || SOA_MODE == 2) && (T == 17 || T == 22);
+        constexpr bool kK128Iq1m   = (SOA_MODE == 0) && (T == 29);
         if constexpr (kK128DenseK) {
-            if (nj == 8 && (k128 & 1) && launch_k128_with_tasks(std::integral_constant<int, 8>{})) return true;
+            if (nj == 8 && (k128 & 1) && launch_k128_with_tasks(std::integral_constant<int, 8>{}, std::false_type{})) return true;
         } else if constexpr (kK128Q8) {
             if (nj == 8 && (k128 & 8) && n_mats == 1 && n_out <= 512 && max_rows >= 256) {
-                if (launch_k128_with_tasks(std::integral_constant<int, 4>{})) return true;
+                if (launch_k128_with_tasks(std::integral_constant<int, 4>{}, std::false_type{})) return true;
             }
-            if (nj == 8 && (k128 & 2) && launch_k128_with_tasks(std::integral_constant<int, 8>{})) return true;
+            if (nj == 8 && (k128 & 2) && launch_k128_with_tasks(std::integral_constant<int, 8>{}, std::false_type{})) return true;
         } else if constexpr (kK128Moe8) {
-            if (nj == 8 && (k128 & 4) && launch_k128_with_tasks(std::integral_constant<int, 8>{})) return true;
-            if (nj == 2 && (k128 & 32) && launch_k128_with_tasks(std::integral_constant<int, 2>{})) return true;
+            if (nj == 8 && (k128 & 4) && launch_k128_with_tasks(std::integral_constant<int, 8>{}, std::false_type{})) return true;
+            if (nj == 4 && (m12 & 1) && (k128 & 4) && launch_k128_with_tasks(std::integral_constant<int, 4>{}, std::false_type{})) return true;
+            if (nj == 2 && (k128 & 32) && launch_k128_with_tasks(std::integral_constant<int, 2>{}, std::false_type{})) return true;
         } else if constexpr (kK128MoeGG) {
-            if (nj == 8 && (k128 & 16) && launch_k128_with_tasks(std::integral_constant<int, 8>{})) return true;
-            if (nj == 2 && (k128 & 32) && launch_k128_with_tasks(std::integral_constant<int, 2>{})) return true;
+            if (nj == 8 && (k128 & 16) && launch_k128_with_tasks(std::integral_constant<int, 8>{}, std::false_type{})) return true;
+            if (nj == 4 && (m12 & 1) && (k128 & 16)) {
+                if ((m12 & 4) ? launch_k128_with_tasks(std::integral_constant<int, 4>{}, std::true_type{})
+                              : launch_k128_with_tasks(std::integral_constant<int, 4>{}, std::false_type{})) return true;
+            }
+            if (nj == 2 && (k128 & 32)) {
+                if (((m12 & 4) && T == 17) ? launch_k128_with_tasks(std::integral_constant<int, 2>{}, std::true_type{})
+                                           : launch_k128_with_tasks(std::integral_constant<int, 2>{}, std::false_type{})) return true;
+            }
+        } else if constexpr (kK128Iq1m) {
+            if (m12 & 8) {
+                if (nj == 8 && launch_k128_with_tasks(std::integral_constant<int, 8>{}, std::false_type{})) return true;
+                if (nj == 4 && (m12 & 1)) {
+                    if ((m12 & 4) ? launch_k128_with_tasks(std::integral_constant<int, 4>{}, std::true_type{})
+                                  : launch_k128_with_tasks(std::integral_constant<int, 4>{}, std::false_type{})) return true;
+                }
+                if (nj == 2 && launch_k128_with_tasks(std::integral_constant<int, 2>{}, std::false_type{})) return true;
+            }
         }
     }
     // Shale v0.4 M2-A (bit 0): Break Turing sm_75 small-N wave-tail stalls (e.g., Q8_0 grid=(5,16)=80 CTAs leaving
