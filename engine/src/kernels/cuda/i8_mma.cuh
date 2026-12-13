@@ -1658,21 +1658,23 @@ int i8m_m2a_mask() {
     return mask;
 }
 
-// Shale v0.4 Milestone 2-B v2: Turing sm_75 dedicated K_STAGE=128 (4 sub-blocks) 2-CTA/SM zero-spill tensor-core kernel.
+// Shale v0.4 Milestone 2-B/2-C: Turing sm_75 dedicated K_STAGE=128 (4 sub-blocks) 2/3-CTA/SM zero-spill tensor-core kernel.
 // Eliminates the 64 KiB SMEM 1-CTA/SM bottleneck by halving K_STAGE (256 -> 128) and replacing +4-word row padding
 // with 0-padding 3-bit XOR swizzling (I8M128_LD = 32 words = 128 B, 0 bank conflict for STS.128 and ldmatrix.x4/.x2).
 // Single-kb multiply() with ldmatrix.x2 for B + SMEM s_from cuts peak live registers by ~20 regs -> STACK=0, LDL=0, STL=0
-// across all NJ=8/NJ=4 types while preserving exact 0-ULP accumulation order and true 2 CTAs/SM on sm_75!
+// across all NJ=8/NJ=4/NJ=2 types while preserving exact 0-ULP accumulation order and 2-3 CTAs/SM on sm_75!
 //
-// STRATA_PF_I8M_K128 bitmask (default 13 = bit0|bit2|bit3; set =0 to revert to K_STAGE=256 i8m_kernel):
-//   bit 0 (1): Dense K-quants SOA=3 & generic AoS SOA=0 (Q4_K/Q5_K/Q6_K/IQ4_XS, NJ=8)
-//   bit 1 (2): Dense Q8_0 big-N (opt-in; off by default as K256 already saturates 68 SMs)
-//   bit 2 (4): MoE IQ3/IQ2 NJ=8 SOA=1/2 (IQ3_S/IQ3_XXS/IQ2_XXS) + compact task table
-//   bit 3 (8): Dense Q8_0 SOA=4 small-N wave-tail breaker (n_mats==1 && n_out<=512 -> NJ=4 MT=64, 18.8 KiB SMEM)
+// STRATA_PF_I8M_K128 bitmask (default 61 = bit0|bit2|bit3|bit4|bit5; set =0 to revert to K_STAGE=256 i8m_kernel):
+//   bit 0 (1):  Dense K-quants SOA=3 & generic AoS SOA=0 (Q4_K/Q5_K/Q6_K/IQ4_XS, NJ=8)
+//   bit 1 (2):  Dense Q8_0 big-N (opt-in; off by default as K256 already saturates 68 SMs)
+//   bit 2 (4):  MoE IQ3/IQ2 NJ=8 SOA=1/2 (IQ3_S/IQ3_XXS/IQ2_XXS) + compact task table
+//   bit 3 (8):  Dense Q8_0 SOA=4 small-N wave-tail breaker (n_mats==1 && n_out<=512 -> NJ=4 MT=64, 18.8 KiB SMEM)
+//   bit 4 (16): MoE IQ2_XS/IQ2_S NJ=8 SOA=1/2 (T=17/22, GW=0 -> 31,552 B <= 32 KiB, 2 CTAs/SM)
+//   bit 5 (32): MoE small-expert NJ=2 SOA=1/2 (T=16/17/18/21/22 -> 17.1-18.1 KiB with s_sg in SMEM, 3 CTAs/SM)
 int i8m_k128_mask() {
     static const int mask = [] {
         const char* v = std::getenv("STRATA_PF_I8M_K128");
-        if (v == nullptr || v[0] == '\0') return 13;
+        if (v == nullptr || v[0] == '\0') return 61;
         const int x = std::atoi(v);
         return x <= 0 ? 0 : x;
     }();
@@ -1681,7 +1683,7 @@ int i8m_k128_mask() {
 
 template <int T, int NJ>
 struct I8mSmem128 {
-    static_assert(NJ == 4 || NJ == 8);
+    static_assert(NJ == 2 || NJ == 4 || NJ == 8);
     static constexpr int WR   = 64;
     static constexpr int MT   = 16 * NJ;
     static constexpr int LD   = 32;   // 128 bytes/row, 0 padding, 3-bit XOR swizzled on 16B chunks
@@ -1705,7 +1707,7 @@ struct I8mSmem128 {
 };
 
 template <int T, int NJ, int SOA_MODE>
-__global__ void __launch_bounds__(256, 2)
+__global__ void __launch_bounds__(256, (NJ == 2 ? 3 : 2))
 i8m_k128_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_bytes,
                 int n_out, int K,
                 const uint8_t* __restrict__ X, const float* __restrict__ XD,
@@ -1726,9 +1728,9 @@ i8m_k128_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_byte
     constexpr int NT   = 256;
     constexpr int NA   = 2;
     constexpr int CG   = 4;               // (NT / 32) / RG = 8 / 2 (RG = WR / (16 * NA) = 2)
-    constexpr int NJW  = (2 * NJ) / CG;   // 4 (NJ=8) or 2 (NJ=4)
-    constexpr int NX   = MT / 32;         // 4 (NJ=8) or 2 (NJ=4) uint4 loads/thread
-    constexpr int NSC  = MT / 64;         // 2 (NJ=8) or 1 (NJ=4) scale loads/thread
+    constexpr int NJW  = (2 * NJ) / CG;   // 4 (NJ=8), 2 (NJ=4), or 1 (NJ=2)
+    constexpr int NX   = MT / 32;         // 4 (NJ=8), 2 (NJ=4), or 1 (NJ=2) uint4 loads/thread
+    constexpr int NSC  = (MT * 4 + NT - 1) / NT;   // 2 (NJ=8) or 1 (NJ=4, NJ=2) scale loads/thread
     constexpr bool TWO     = SM::TWO;
     constexpr bool HAS_MIN = SM::MN;
     constexpr bool PK      = SM::PK;
@@ -1908,11 +1910,13 @@ i8m_k128_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_byte
 #pragma unroll
         for (int c = 0; c < NSC; ++c) {
             const int i = tid + c * NT;
-            const int tok = i >> 2;
-            const int kb_loc = i & 3;
-            float* const p = s_xq + kb_loc * XSTR + (tok >> 1) * XQ + (tok & 1);
-            p[0] = xdr[c];
-            if constexpr (HAS_MIN) p[2] = xsr[c];
+            if (i < MT * 4) {
+                const int tok = i >> 2;
+                const int kb_loc = i & 3;
+                float* const p = s_xq + kb_loc * XSTR + (tok >> 1) * XQ + (tok & 1);
+                p[0] = xdr[c];
+                if constexpr (HAS_MIN) p[2] = xsr[c];
+            }
         }
     };
 
@@ -2143,7 +2147,7 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
 #if !defined(__HIPCC__)
     const int m2a = (card.arch == 750) ? i8m_m2a_mask() : 0;
     const int k128 = (card.arch == 750 && (K % 256) == 0 && wr == 64) ? i8m_k128_mask() : 0;
-    if (k128 != 0 && nj == 8) {
+    if (k128 != 0 && (nj == 8 || nj == 2)) {
         auto launch_k128_with_tasks = [&](auto nj_tag) -> bool {
             constexpr int KNJ = decltype(nj_tag)::value;
             constexpr int KMT = 16 * KNJ;
@@ -2169,15 +2173,20 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
         constexpr bool kK128DenseK = (SOA_MODE == 3 || SOA_MODE == 0) && (T == 12 || T == 13 || T == 14 || T == 23);
         constexpr bool kK128Q8     = (SOA_MODE == 4 || SOA_MODE == 0) && T == 8;
         constexpr bool kK128Moe8   = (SOA_MODE == 1 || SOA_MODE == 2) && (T == 16 || T == 18 || T == 21);
+        constexpr bool kK128MoeGG  = (SOA_MODE == 1 || SOA_MODE == 2) && (T == 17 || T == 22);
         if constexpr (kK128DenseK) {
-            if ((k128 & 1) && launch_k128_with_tasks(std::integral_constant<int, 8>{})) return true;
+            if (nj == 8 && (k128 & 1) && launch_k128_with_tasks(std::integral_constant<int, 8>{})) return true;
         } else if constexpr (kK128Q8) {
-            if ((k128 & 8) && n_mats == 1 && n_out <= 512 && max_rows >= 256) {
+            if (nj == 8 && (k128 & 8) && n_mats == 1 && n_out <= 512 && max_rows >= 256) {
                 if (launch_k128_with_tasks(std::integral_constant<int, 4>{})) return true;
             }
-            if ((k128 & 2) && launch_k128_with_tasks(std::integral_constant<int, 8>{})) return true;
+            if (nj == 8 && (k128 & 2) && launch_k128_with_tasks(std::integral_constant<int, 8>{})) return true;
         } else if constexpr (kK128Moe8) {
-            if ((k128 & 4) && launch_k128_with_tasks(std::integral_constant<int, 8>{})) return true;
+            if (nj == 8 && (k128 & 4) && launch_k128_with_tasks(std::integral_constant<int, 8>{})) return true;
+            if (nj == 2 && (k128 & 32) && launch_k128_with_tasks(std::integral_constant<int, 2>{})) return true;
+        } else if constexpr (kK128MoeGG) {
+            if (nj == 8 && (k128 & 16) && launch_k128_with_tasks(std::integral_constant<int, 8>{})) return true;
+            if (nj == 2 && (k128 & 32) && launch_k128_with_tasks(std::integral_constant<int, 2>{})) return true;
         }
     }
     // Shale v0.4 M2-A (bit 0): Break Turing sm_75 small-N wave-tail stalls (e.g., Q8_0 grid=(5,16)=80 CTAs leaving
