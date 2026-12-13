@@ -1145,8 +1145,9 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
         const bool fuse_gm_i8m = (m4_mask & 2) && (m4_mask & 4) && out_mixed == xn_ &&
                                  mmq_ && !prompt_lent_ && !work_lent_ && mq_ &&
                                  Mmq::q8_bytes(n, n_embd_) <= mq_bytes_;
-        void* const mixed_f16 = ((m7_mask & 1) && (m7_mask & 2) && out_mixed == xn_)
-                                    ? xh_f16_buf((size_t) n * (size_t) n_embd_ * 2u)
+        size_t mf16_off = 0;
+        void* const mixed_f16 = (((m7_mask & 1) && (m7_mask & 2)) || (pf_m10_fp16tc_mask() & 3)) && out_mixed == xn_
+                                    ? xh_f16_buf((size_t) n * (size_t) n_embd_ * 2u, 0, &mf16_off)
                                     : nullptr;
         if (q4_gr_up_gate_mean_i8m_sm75(w.up.p, lo_i8m, gr_xn_, out_mixed, fuse_gm_i8m ? mq_ : nullptr,
                                         n_embd_, hc_, hc_lr_, n, st_, mixed_f16)) {
@@ -1159,6 +1160,7 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
                 xh_f16_x_ = xn_;
                 xh_f16_n_ = n;
                 xh_f16_k_ = n_embd_;
+                xh_f16_off_ = mf16_off;
             }
             return;
         }
@@ -1582,6 +1584,7 @@ void Qwen4::gdn(Block& B, int n) {
 
     bool conv_fused = false;
     bool wo_i8m_ready = false;
+    bool wo_f16_ready = false;
 #ifdef STRATA_POLY_GDN_MMA
     const bool want_conv_fuse = !recording_ && !snap_bits_ && n >= 64 && s_dim_ == 128 &&
                                 gdn_mma_.enabled() && (pf_m8_opt_mask() & 1);
@@ -1589,20 +1592,34 @@ void Qwen4::gdn(Block& B, int n) {
         conv4_silu(proj, B.past, fp(B.conv), qkv_, conv_dim_, n, st_,
                    snap_bits_ ? snap_at_ + (B.past - state_) : nullptr, rec_n_, snap_bits_, qkv_gate_stride);
     }
-    const bool fuse_gdn_out = !recording_ && (pf_m4_fuse_mask() & 8) && can_i8m_prompt(B.wo, n) &&
+    size_t gdn_f16_off = 0;
+    void* const gdn_f16_buf = (!recording_ && (pf_m10_fp16tc_mask() & 4) && can_fp16tc_prompt(B.wo, n) &&
+                               B.wo.n_in == d_inner_ && (s_dim_ % 2 == 0))
+                                  ? xh_f16_buf((size_t) n * (size_t) d_inner_ * 2u,
+                                               (size_t) B.wo.n_out * (size_t) B.wo.n_in * 2u, &gdn_f16_off)
+                                  : nullptr;
+    const bool fuse_gdn_out = !gdn_f16_buf && !recording_ && (pf_m4_fuse_mask() & 8) && can_i8m_prompt(B.wo, n) &&
                               B.wo.n_in == d_inner_ && (s_dim_ % 32 == 0) && mqx_ &&
                               Mmq::q8_bytes(n, d_inner_) <= mqx_bytes_;
     if (gdn_mma_.enabled() && !recording_ &&
         gdn_mma_step_sigmoid(qkv_, alpha, beta, fp(B.dt), fp(B.a), B.s, z, fp(B.o_norm), gated_,
                              s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, snap_bits_ != 0,
-                             fuse_gdn_out ? mqx_ : nullptr, !fuse_gdn_out || opt_.dump,
+                             fuse_gdn_out ? mqx_ : nullptr, (!fuse_gdn_out && !gdn_f16_buf) || opt_.dump,
                              qkv_gate_stride,
                              want_conv_fuse ? proj : nullptr,
                              want_conv_fuse ? B.past : nullptr,
                              want_conv_fuse ? fp(B.conv) : nullptr,
-                             want_conv_fuse ? qkv_gate_stride : 0)) {
+                             want_conv_fuse ? qkv_gate_stride : 0,
+                             gdn_f16_buf)) {
         conv_fused = want_conv_fuse;
         wo_i8m_ready = fuse_gdn_out;
+        wo_f16_ready = (gdn_f16_buf != nullptr);
+        if (wo_f16_ready) {
+            xh_f16_x_ = gated_;
+            xh_f16_n_ = n;
+            xh_f16_k_ = d_inner_;
+            xh_f16_off_ = gdn_f16_off;
+        }
     } else
 #endif
     {
@@ -1622,6 +1639,7 @@ void Qwen4::gdn(Block& B, int n) {
                          snap_bits_ ? snap_at_ + (B.s - state_) : nullptr, rec_n_, snap_bits_);
     }
     if (wo_i8m_ready) lin_i8m(B.wo, gated_, ao_, n, mqx_);
+    else if (wo_f16_ready) lin(B.wo, gated_, ao_, n);
     else lin(B.wo, gated_, ao_, n);
 }
 
@@ -2305,6 +2323,21 @@ void Qwen4::attn_run_stream(Block& B, int il, int64_t pos, int n) {
     if (q_wo) {
         q4_mul_sigmoid_q8_1(att_, qg_, q8_, head_dim_, n_head_, n, st_);
         lin(B.wo, att_, ao_, n, q8_);
+    } else if ((pf_m10_fp16tc_mask() & 4) && !recording_ && (head_dim_ % 4 == 0) &&
+               can_fp16tc_prompt(B.wo, n) && B.wo.n_in == n_head_ * head_dim_) {
+        size_t att_f16_off = 0;
+        if (void* const af16 = xh_f16_buf((size_t) n * (size_t) B.wo.n_in * 2u,
+                                          (size_t) B.wo.n_out * (size_t) B.wo.n_in * 2u, &att_f16_off)) {
+            q4_mul_sigmoid_f16(att_, qg_, af16, head_dim_, n_head_, n, opt_.dump, st_);
+            xh_f16_x_ = att_;
+            xh_f16_n_ = n;
+            xh_f16_k_ = B.wo.n_in;
+            xh_f16_off_ = att_f16_off;
+            lin(B.wo, att_, ao_, n);
+        } else {
+            mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
+            lin(B.wo, att_, ao_, n);
+        }
     } else if ((pf_m8_opt_mask() & 2) && !recording_ && (head_dim_ % 32 == 0) &&
                can_i8m_prompt(B.wo, n) && B.wo.n_in == n_head_ * head_dim_ && mqx_ &&
                Mmq::q8_bytes(n, B.wo.n_in) <= mqx_bytes_) {
@@ -2554,6 +2587,21 @@ void Qwen4::attn_basinkv(Block& B, int, int64_t pos, int n) {
     if (q_wo) {
         q4_mul_sigmoid_q8_1(att_, qg_, q8_, head_dim_, n_head_, n, st_);
         lin(B.wo, att_, ao_, n, q8_);
+    } else if ((pf_m10_fp16tc_mask() & 4) && !recording_ && (head_dim_ % 4 == 0) &&
+               can_fp16tc_prompt(B.wo, n) && B.wo.n_in == n_head_ * head_dim_) {
+        size_t att_f16_off = 0;
+        if (void* const af16 = xh_f16_buf((size_t) n * (size_t) B.wo.n_in * 2u,
+                                          (size_t) B.wo.n_out * (size_t) B.wo.n_in * 2u, &att_f16_off)) {
+            q4_mul_sigmoid_f16(att_, qg_, af16, head_dim_, n_head_, n, opt_.dump, st_);
+            xh_f16_x_ = att_;
+            xh_f16_n_ = n;
+            xh_f16_k_ = B.wo.n_in;
+            xh_f16_off_ = att_f16_off;
+            lin(B.wo, att_, ao_, n);
+        } else {
+            mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
+            lin(B.wo, att_, ao_, n);
+        }
     } else if ((pf_m8_opt_mask() & 2) && !recording_ && (head_dim_ % 32 == 0) &&
                can_i8m_prompt(B.wo, n) && B.wo.n_in == n_head_ * head_dim_ && mqx_ &&
                Mmq::q8_bytes(n, B.wo.n_in) <= mqx_bytes_) {
@@ -2691,6 +2739,21 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
     if (q_wo) {
         q4_mul_sigmoid_q8_1(att_, qg_, q8_, head_dim_, n_head_, n, st_);
         lin(B.wo, att_, ao_, n, q8_);
+    } else if ((pf_m10_fp16tc_mask() & 4) && !recording_ && (head_dim_ % 4 == 0) &&
+               can_fp16tc_prompt(B.wo, n) && B.wo.n_in == n_head_ * head_dim_) {
+        size_t att_f16_off = 0;
+        if (void* const af16 = xh_f16_buf((size_t) n * (size_t) B.wo.n_in * 2u,
+                                          (size_t) B.wo.n_out * (size_t) B.wo.n_in * 2u, &att_f16_off)) {
+            q4_mul_sigmoid_f16(att_, qg_, af16, head_dim_, n_head_, n, opt_.dump, st_);
+            xh_f16_x_ = att_;
+            xh_f16_n_ = n;
+            xh_f16_k_ = B.wo.n_in;
+            xh_f16_off_ = att_f16_off;
+            lin(B.wo, att_, ao_, n);
+        } else {
+            mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
+            lin(B.wo, att_, ao_, n);
+        }
     } else if ((pf_m8_opt_mask() & 2) && !recording_ && (head_dim_ % 32 == 0) &&
                can_i8m_prompt(B.wo, n) && B.wo.n_in == n_head_ * head_dim_ && mqx_ &&
                Mmq::q8_bytes(n, B.wo.n_in) <= mqx_bytes_) {
@@ -2849,6 +2912,21 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
     if (q_wo) {
         q4_mul_sigmoid_q8_1(att_, qg_, q8_, head_dim_, n_head_, n, st_);
         lin(B.wo, att_, ao_, n, q8_);
+    } else if ((pf_m10_fp16tc_mask() & 4) && !recording_ && (head_dim_ % 4 == 0) &&
+               can_fp16tc_prompt(B.wo, n) && B.wo.n_in == n_head_ * head_dim_) {
+        size_t att_f16_off = 0;
+        if (void* const af16 = xh_f16_buf((size_t) n * (size_t) B.wo.n_in * 2u,
+                                          (size_t) B.wo.n_out * (size_t) B.wo.n_in * 2u, &att_f16_off)) {
+            q4_mul_sigmoid_f16(att_, qg_, af16, head_dim_, n_head_, n, opt_.dump, st_);
+            xh_f16_x_ = att_;
+            xh_f16_n_ = n;
+            xh_f16_k_ = B.wo.n_in;
+            xh_f16_off_ = att_f16_off;
+            lin(B.wo, att_, ao_, n);
+        } else {
+            mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
+            lin(B.wo, att_, ao_, n);
+        }
     } else if ((pf_m8_opt_mask() & 2) && !recording_ && (head_dim_ % 32 == 0) &&
                can_i8m_prompt(B.wo, n) && B.wo.n_in == n_head_ * head_dim_ && mqx_ &&
                Mmq::q8_bytes(n, B.wo.n_in) <= mqx_bytes_) {

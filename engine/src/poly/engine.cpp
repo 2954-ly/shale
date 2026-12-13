@@ -5881,6 +5881,8 @@ bool Engine::input(int32_t token, int64_t row, float* dst) const {
 void broadcast_streams_f32(float* dst, const float* src, int n_embd, int streams, int rows, void* stream);
 bool gemm_bf16_f16tc_sm75(void* blas, const uint16_t* w_bf16, const float* x_f32, float* y_f32,
                           void* w_f16_buf, void* x_f16_buf, bool x_cached, int n_in, int n_out, int rows);
+bool gemm_f16w_f16tc_sm75(void* blas, const void* w_f16_buf, const float* x_f32, float* y_f32,
+                          void* x_f16_buf, bool x_cached, int n_in, int n_out, int rows);
 
 void Engine::embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) const {
     for (int t = 0; t < n; ++t)
@@ -5987,6 +5989,75 @@ int Engine::pf_m8_opt_mask() {
 #endif
 }
 
+int Engine::pf_m10_fp16tc_mask() {
+#if defined(STRATA_GPU_METAL)
+    return 0;
+#else
+    static const int mask = [] {
+        const char* v = std::getenv("STRATA_PF_M10_FP16TC");
+        if (v == nullptr || v[0] == '\0') return 7;   // bit0=dense K-quant soa=1, bit1=Q8_0 soa=2, bit2=direct f16 epilogue for wo
+        const int x = std::atoi(v);
+        return x <= 0 ? 0 : x;
+    }();
+    return mask;
+#endif
+}
+
+bool Engine::can_fp16tc_prompt(const Dev& w, int n) const {
+#if defined(STRATA_GPU_METAL)
+    (void) w; (void) n;
+    return false;
+#else
+    const int mask = pf_m10_fp16tc_mask();
+    if (mask == 0 || n < 256 || !blas_ || !wf_ || bf16_max_ == 0 || !w.p) return false;
+    if (w.n_out < 16 || (w.n_out & 7) != 0 || (w.n_in & 255) != 0) return false;
+    const bool is_kquant = (mask & 1) && w.soa == 1 && kernels::dense_soa32_dims_supported((int) w.type, w.n_in, w.n_out);
+    const bool is_q8soa  = (mask & 2) && w.soa == 2 && kernels::q8_dense_soa_dims_supported((int) w.type, w.n_in, w.n_out);
+    if (!is_kquant && !is_q8soa) return false;
+    const size_t w_bytes = (size_t) w.n_out * (size_t) w.n_in * 2u;
+    const size_t x_bytes = (size_t) n * (size_t) w.n_in * 2u;
+    return xh_f16_buf(x_bytes, w_bytes) != nullptr;
+#endif
+}
+
+bool Engine::try_lin_fp16tc(const Dev& w, const float* x, float* y, int n) {
+#if defined(STRATA_GPU_METAL)
+    (void) w; (void) x; (void) y; (void) n;
+    return false;
+#else
+    if (!can_fp16tc_prompt(w, n)) return false;
+    const size_t w_bytes = (size_t) w.n_out * (size_t) w.n_in * 2u;
+    const size_t x_bytes = (size_t) n * (size_t) w.n_in * 2u;
+    size_t x_off = 0;
+    void* const x_buf = xh_f16_buf(x_bytes, w_bytes, &x_off);
+    if (!x_buf) return false;
+    const bool hit = (xh_f16_x_ == x && xh_f16_n_ == n && xh_f16_k_ == w.n_in && xh_f16_off_ == x_off);
+    // Invalidate stale cached xh_f16 if our weight write at [0, w_bytes) overlaps an old cached xh_f16.
+    if (!hit && xh_f16_x_ && w_bytes > xh_f16_off_) clear_xh_f16();
+    uint16_t* const w_f16 = reinterpret_cast<uint16_t*>(wf_);
+    bool deq_ok = false;
+    if (w.soa == 1) {
+        deq_ok = kernels::dense_soa32_dequant_f16((int) w.type, w.p, w.n_in, w.n_out, w_f16, st_);
+    } else if (w.soa == 2) {
+        deq_ok = kernels::dense_q8_soa_dequant_f16(w.p, w.n_in, w.n_out, w_f16, st_);
+    }
+    if (!deq_ok) {
+        clear_xh_f16();
+        return false;
+    }
+    if (!gemm_f16w_f16tc_sm75(blas_, w_f16, x, y, x_buf, hit, w.n_in, w.n_out, n)) {
+        clear_xh_f16();
+        return false;
+    }
+    xh_f16_x_   = x;
+    xh_f16_n_   = n;
+    xh_f16_k_   = w.n_in;
+    xh_f16_off_ = x_off;
+    if (y == xh_f16_x_) clear_xh_f16();
+    return true;
+#endif
+}
+
 bool Engine::can_i8m_prompt(const Dev& w, int n) const {
 #if defined(STRATA_GPU_METAL)
     (void) w, (void) n;
@@ -6000,6 +6071,10 @@ bool Engine::can_i8m_prompt(const Dev& w, int n) const {
 
 void Engine::lin_i8m(const Dev& w, const float* x, float* y, int n, const void* x_i8m, int rows_per_x) {
 #if !defined(STRATA_GPU_METAL)
+    if ((rows_per_x == 0 || rows_per_x == w.n_out) && try_lin_fp16tc(w, x, y, n)) {
+        if (w.scale != 1.0f) axpy(y, w.scale, y, n * w.n_out, false, st_);
+        return;
+    }
     if (x_i8m && can_i8m_prompt(w, n)) {
         mmq_->mul(w.p, (int) w.type, w.n_out, w.n_in, 0, 1, x_i8m, nullptr, nullptr, n, n, y, w.n_out, st_, nullptr,
                   w.soa == 1 ? 3 : w.soa == 2 ? 4 : 0);
@@ -6014,6 +6089,10 @@ void Engine::lin_i8m(const Dev& w, const float* x, float* y, int n, const void* 
 
 void Engine::lin_xn_prompt(const Dev& w, float* y, int n) {
 #if !defined(STRATA_GPU_METAL)
+    if (try_lin_fp16tc(w, xn_, y, n)) {
+        if (w.scale != 1.0f) axpy(y, w.scale, y, n * w.n_out, false, st_);
+        return;
+    }
     if ((pf_m4_fuse_mask() & 4) && can_i8m_prompt(w, n) && mq_ && w.n_in == n_embd_ &&
         Mmq::q8_bytes(n, n_embd_) <= mq_bytes_) {
         if (mq_i8m_x_ != xn_ || mq_i8m_n_ != n || mq_i8m_k_ != n_embd_) {
@@ -6135,15 +6214,18 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         if (n >= kStageRows && (w.type == kTypeF32 || (wf_ && count <= bf16_max_))) {
 #if !defined(STRATA_GPU_METAL)
             if (w.type == kTypeBF16 && per == w.n_out && (pf_m7_opt_mask() & 1)) {
+                const size_t w_bytes = count * 2u;
                 const size_t x_bytes = (size_t) n * (size_t) w.n_in * 2u;
-                void* const x_cache = xh_f16_buf(x_bytes);
+                size_t x_off = 0;
+                void* const x_cache = xh_f16_buf(x_bytes, w_bytes, &x_off);
                 if (x_cache) {
-                    const bool hit = (xh_f16_x_ == x && xh_f16_n_ == n && xh_f16_k_ == w.n_in);
+                    const bool hit = (xh_f16_x_ == x && xh_f16_n_ == n && xh_f16_k_ == w.n_in && xh_f16_off_ == x_off);
                     if (gemm_bf16_f16tc_sm75(blas_, (const uint16_t*) w.p, x, y,
                                              wf_, x_cache, hit, w.n_in, w.n_out, n)) {
                         xh_f16_x_ = x;
                         xh_f16_n_ = n;
                         xh_f16_k_ = w.n_in;
+                        xh_f16_off_ = x_off;
                         if (y == xh_f16_x_) clear_xh_f16();
                         return;
                     }
@@ -6162,6 +6244,9 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         if (w.type == kTypeF32) return gemv_f32(fp(w), x, y, w.n_in, w.n_out, per, n, st_);
         return gemv_bf16((const uint16_t*) w.p, x, y, w.n_in, w.n_out, per, n, st_);
     }
+#if !defined(STRATA_GPU_METAL)
+    if ((rows_per_x == 0 || rows_per_x == w.n_out) && try_lin_fp16tc(w, x, y, n)) return;
+#endif
     // a prompt batch: llama.cpp's matrix-matrix kernels read the weights once for all the tokens
     if (mmq_ && n >= kStageRows && Mmq::fits((int) w.type, w.n_out, w.n_in)) {
         if (prompt_lent_ || work_lent_)

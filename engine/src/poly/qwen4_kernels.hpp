@@ -223,6 +223,10 @@ void q4_mul_sigmoid_q8_1(const float* att, const float* qg, void* q8, int head_d
 /// Bitwise identical to mul_sigmoid + i8m_quantize4_kernel; optionally skips writing unused FP32 att when write_att == false.
 void q4_mul_sigmoid_i8m(float* att, const float* qg, void* out_i8m, int head_dim, int n_head, int rows,
                         bool write_att, void* stream);
+
+/// M10 bit2: Fused prompt-path attention output gate + FP16 output directly into xh_f16 buffer (128-bit float4).
+void q4_mul_sigmoid_f16(float* att, const float* qg, void* out_f16, int head_dim, int n_head, int rows,
+                        bool write_att, void* stream);
 #endif
 
 }  // namespace strata::poly

@@ -3596,11 +3596,11 @@ gdn_state_seqs_kernel(const float* __restrict__ qkv, const float* __restrict__ d
 // One block a token and value head: the output's norm, its weights and the gate.
 // When QUANT_I8M == true (requires dim % 32 == 0), fuses 0-ULP planar i8m quantization directly into out_i8m
 // (matching gemm_iq_i8_quantize / i8m_quantize4_kernel bit-for-bit) and optionally skips dead FP32 writeback.
-template <bool SIGMOID = false, bool QUANT_I8M = false>
+template <bool SIGMOID = false, bool QUANT_I8M = false, bool WRITE_F16 = false>
 __global__ void gdn_out_kernel(float* __restrict__ out, const float* __restrict__ z,
                                const float* __restrict__ o_norm, int dim, float norm_eps,
                                void* __restrict__ out_i8m = nullptr, bool write_fp32 = true,
-                               int z_row_stride = 0, int n_head = 0) {
+                               int z_row_stride = 0, int n_head = 0, __half* __restrict__ out_f16 = nullptr) {
     __shared__ float part[8];
     const int tid = threadIdx.x;
     const size_t at = size_t(blockIdx.x) * dim + tid;
@@ -3615,7 +3615,13 @@ __global__ void gdn_out_kernel(float* __restrict__ out, const float* __restrict_
     const float gate = z[z_at];
     const float g = SIGMOID ? sigmoid(gate) : (gate * sigmoid(gate));
     const float y = o / sqrtf(os / float(dim) + norm_eps) * o_norm[tid] * g;
-    if (!QUANT_I8M || write_fp32) out[at] = y;
+    if ((!QUANT_I8M && !WRITE_F16) || write_fp32) out[at] = y;
+    if constexpr (WRITE_F16) {
+        const float y1 = __shfl_down_sync(0xffffffffu, y, 1);
+        if ((tid & 1) == 0) {
+            reinterpret_cast<__half2*>(out_f16)[at >> 1] = __float22half2_rn(make_float2(y, y1));
+        }
+    }
     if constexpr (QUANT_I8M) {
         const int lane = tid & 31;
         float amax = fabsf(y);
@@ -6169,7 +6175,7 @@ static bool gdn_mma_step_impl(float* qkv, float* alpha, float* beta, const float
                               int rows, float norm_eps, void* stream, bool snapshots, void* out_i8m = nullptr,
                               bool write_fp32_out = true, int z_row_stride = 0,
                               const float* conv_x = nullptr, float* conv_state = nullptr,
-                              const float* conv_w = nullptr, int conv_in_stride = 0) {
+                              const float* conv_w = nullptr, int conv_in_stride = 0, void* out_f16 = nullptr) {
     if (!kernels::gdn_mma_shape(dim, n_head, k_heads, rows, snapshots)) return false;
     const size_t keys = size_t(k_heads) * dim, row = (2 * size_t(k_heads) + n_head) * dim;
     kernels::GdnMmaArgs args{};
@@ -6206,12 +6212,16 @@ static bool gdn_mma_step_impl(float* qkv, float* alpha, float* beta, const float
     // if device availability unexpectedly changes after the preflight above.
     if (!kernels::gdn_mma_try(args, stream))
         throw std::runtime_error("GDN MMA: prepared execution became unavailable");
-    if (out_i8m && (dim % 32) == 0) {
-        gdn_out_kernel<SIGMOID, true><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps, out_i8m,
-                                                                             write_fp32_out, z_row_stride, n_head);
+    if (out_f16 && (dim % 2) == 0) {
+        gdn_out_kernel<SIGMOID, false, true><<<rows * n_head, dim, 0, cs(stream)>>>(
+            out, z, o_norm, dim, norm_eps, nullptr, write_fp32_out, z_row_stride, n_head,
+            reinterpret_cast<__half*>(out_f16));
+    } else if (out_i8m && (dim % 32) == 0) {
+        gdn_out_kernel<SIGMOID, true, false><<<rows * n_head, dim, 0, cs(stream)>>>(
+            out, z, o_norm, dim, norm_eps, out_i8m, write_fp32_out, z_row_stride, n_head, nullptr);
     } else {
-        gdn_out_kernel<SIGMOID, false><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps, nullptr,
-                                                                              true, z_row_stride, n_head);
+        gdn_out_kernel<SIGMOID, false, false><<<rows * n_head, dim, 0, cs(stream)>>>(
+            out, z, o_norm, dim, norm_eps, nullptr, true, z_row_stride, n_head, nullptr);
     }
     return true;
 }
@@ -6227,10 +6237,10 @@ bool gdn_mma_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt
                           const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
                           float norm_eps, void* stream, bool snapshots, void* out_i8m, bool write_fp32_out,
                           int z_row_stride, const float* conv_x, float* conv_state, const float* conv_w,
-                          int conv_in_stride) {
+                          int conv_in_stride, void* out_f16) {
     return gdn_mma_step_impl<true>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps,
                                    stream, snapshots, out_i8m, write_fp32_out, z_row_stride,
-                                   conv_x, conv_state, conv_w, conv_in_stride);
+                                   conv_x, conv_state, conv_w, conv_in_stride, out_f16);
 }
 #endif
 
@@ -6457,6 +6467,34 @@ bool gemm_bf16_f16tc_sm75(void* blas, const uint16_t* w_bf16, const float* x_f32
                          w_h, CUDA_R_16F, n_in, x_h, CUDA_R_16F, n_in, &zero,
                          y_f32, CUDA_R_32F, n_out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
             "bf16 f16tc gemm");
+    return true;
+#endif
+}
+
+bool gemm_f16w_f16tc_sm75(void* blas, const void* w_f16_buf, const float* x_f32, float* y_f32,
+                          void* x_f16_buf, bool x_cached, int n_in, int n_out, int rows) {
+#if defined(STRATA_USE_HIP)
+    (void) blas; (void) w_f16_buf; (void) x_f32; (void) y_f32;
+    (void) x_f16_buf; (void) x_cached; (void) n_in; (void) n_out; (void) rows;
+    return false;
+#else
+    if (!blas || !w_f16_buf || !x_f32 || !y_f32 || !x_f16_buf) return false;
+    if (rows < 256 || n_out < 16 || (n_in & 7) != 0 || (n_out & 7) != 0) return false;
+    const cublasHandle_t h = (cublasHandle_t) blas;
+    cudaStream_t stream = nullptr;
+    blas_ck(cublasGetStream(h, &stream), "cublasGetStream");
+
+    const __half* const w_h = reinterpret_cast<const __half*>(w_f16_buf);
+    __half* const       x_h = reinterpret_cast<__half*>(x_f16_buf);
+    if (!x_cached) {
+        const size_t x_n4 = ((size_t) rows * (size_t) n_in) >> 2;
+        f32_to_f16_v4_kernel<<<(unsigned) ((x_n4 + 255u) >> 8), 256, 0, stream>>>(x_f32, x_h, x_n4);
+    }
+    const float one = 1.0f, zero = 0.0f;
+    blas_ck(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n_out, rows, n_in, &one,
+                         w_h, CUDA_R_16F, n_in, x_h, CUDA_R_16F, n_in, &zero,
+                         y_f32, CUDA_R_32F, n_out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+            "dequant f16tc gemm");
     return true;
 #endif
 }

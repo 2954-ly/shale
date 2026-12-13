@@ -4875,6 +4875,37 @@ void q4_mul_sigmoid_q8_1(const float* att, const float* qg, void* q8, int head_d
     launched("q4_mul_sigmoid_q8_1");
 }
 
+template <bool WRITE_ATT>
+__global__ void __launch_bounds__(256)
+q4_mul_sigmoid_f16_v4_kernel(float* __restrict__ att, const float* __restrict__ qg,
+                             __half* __restrict__ out_f16, int head_dim, int n_head) {
+    const int h   = (int) blockIdx.x;
+    const int t   = (int) blockIdx.y;
+    const int tid = (int) threadIdx.x;
+    const int d_inner = n_head * head_dim;
+    const int h4 = head_dim >> 2;
+    const size_t att_base4 = ((size_t) t * (size_t) d_inner + (size_t) h * (size_t) head_dim) >> 2;
+    const size_t qg_base4  = (((size_t) t * (size_t) n_head + (size_t) h) * (size_t) (2 * head_dim) + (size_t) head_dim) >> 2;
+    float4* const a4       = reinterpret_cast<float4*>(att) + att_base4;
+    const float4* const g4 = reinterpret_cast<const float4*>(qg) + qg_base4;
+    uint2* const f16_4     = reinterpret_cast<uint2*>(out_f16) + att_base4;
+
+    for (int j4 = tid; j4 < h4; j4 += (int) blockDim.x) {
+        const float4 av = __ldg(a4 + j4);
+        const float4 gv = __ldg(g4 + j4);
+        float4 o;
+        o.x = av.x * q4_sigmoid(gv.x);
+        o.y = av.y * q4_sigmoid(gv.y);
+        o.z = av.z * q4_sigmoid(gv.z);
+        o.w = av.w * q4_sigmoid(gv.w);
+        if constexpr (WRITE_ATT) a4[j4] = o;
+        const __half2 h01 = __float22half2_rn(make_float2(o.x, o.y));
+        const __half2 h23 = __float22half2_rn(make_float2(o.z, o.w));
+        f16_4[j4] = make_uint2(*reinterpret_cast<const uint32_t*>(&h01),
+                               *reinterpret_cast<const uint32_t*>(&h23));
+    }
+}
+
 void q4_mul_sigmoid_i8m(float* att, const float* qg, void* out_i8m, int head_dim, int n_head, int rows,
                         bool write_att, void* stream) {
     if (rows <= 0) return;
@@ -4888,6 +4919,23 @@ void q4_mul_sigmoid_i8m(float* att, const float* qg, void* out_i8m, int head_dim
         q4_mul_sigmoid_i8m_v4_kernel<false><<<grid, threads, 0, cs(stream)>>>(att, qg, out_i8m, head_dim, n_head, rows);
     }
     launched("q4_mul_sigmoid_i8m");
+}
+
+void q4_mul_sigmoid_f16(float* att, const float* qg, void* out_f16, int head_dim, int n_head, int rows,
+                        bool write_att, void* stream) {
+    if (rows <= 0) return;
+    if ((head_dim % 4) != 0) throw std::invalid_argument("q4_mul_sigmoid_f16: requires head_dim % 4 == 0");
+    const int h4 = head_dim >> 2;
+    const int threads = (h4 <= 256) ? h4 : 256;
+    const dim3 grid((unsigned) n_head, (unsigned) rows, 1u);
+    if (write_att) {
+        q4_mul_sigmoid_f16_v4_kernel<true><<<grid, threads, 0, cs(stream)>>>(
+            att, qg, reinterpret_cast<__half*>(out_f16), head_dim, n_head);
+    } else {
+        q4_mul_sigmoid_f16_v4_kernel<false><<<grid, threads, 0, cs(stream)>>>(
+            att, qg, reinterpret_cast<__half*>(out_f16), head_dim, n_head);
+    }
+    launched("q4_mul_sigmoid_f16");
 }
 
 }  // namespace strata::poly
