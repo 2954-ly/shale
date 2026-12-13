@@ -80,11 +80,94 @@ __host__ __device__ constexpr int i8m_tiles_a(int t, int nj, int wr = 64, bool s
     return wr == 128 || (nj == 8 && (t == 8 || t == 12 || t == 13)) ? 2 : 1;
 }
 
+#if !defined(__HIPCC__)
+__device__ uint2 g_i8m_sg256[256];
+__device__ uint2 g_i8m_sg128[128];
+
+__global__ void i8m_init_sg_kernel() {
+    const int tid = threadIdx.x;
+    if (tid < 256) {
+        const uint32_t b = (uint32_t) tid;
+        uint32_t mlo = 0, mhi = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            mlo |= ((b >> k) & 1u) ? (0xFFu << (8 * k)) : 0u;
+            mhi |= ((b >> (4 + k)) & 1u) ? (0xFFu << (8 * k)) : 0u;
+        }
+        g_i8m_sg256[tid] = make_uint2(mlo, mhi);
+    }
+    if (tid < 128) {
+        const uint32_t b = (uint32_t) tid;
+        const uint32_t sb = b | (((uint32_t) __popc(b) & 1u) << 7);
+        uint32_t mlo = 0, mhi = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            mlo |= ((sb >> k) & 1u) ? (0xFFu << (8 * k)) : 0u;
+            mhi |= ((sb >> (4 + k)) & 1u) ? (0xFFu << (8 * k)) : 0u;
+        }
+        g_i8m_sg128[tid] = make_uint2(mlo, mhi);
+    }
+}
+
+// Compact active-tile task list for grouped MoE prefill: eliminates empty CTAs when max_rows >> avg_rows.
+// Packs (expert_idx << 14) | chunk_idx into tasks[1..tasks[0]].
+__global__ void __launch_bounds__(256)
+i8m_build_tasks_kernel(const int32_t* __restrict__ bounds, int n_mats, int mt,
+                       uint32_t* __restrict__ tasks, int max_tasks) {
+    __shared__ int s_warp[8];
+    __shared__ int s_base;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (tid == 0) s_base = 0;
+    __syncthreads();
+
+    for (int e0 = 0; e0 < n_mats; e0 += 256) {
+        const int e   = e0 + tid;
+        const int cnt = (e < n_mats) ? max(0, bounds[e + 1] - bounds[e]) : 0;
+        const int nt  = (cnt > 0) ? ((cnt + mt - 1) / mt) : 0;
+
+        int inc = nt;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int v = __shfl_up_sync(0xffffffffu, inc, d);
+            if (lane >= d) inc += v;
+        }
+        if (lane == 31) s_warp[warp] = inc;
+        __syncthreads();
+
+        if (warp == 0) {
+            const int wc = (lane < 8) ? s_warp[lane] : 0;
+            int winc = wc;
+#pragma unroll
+            for (int d = 1; d < 8; d <<= 1) {
+                const int v = __shfl_up_sync(0xffffffffu, winc, d);
+                if (lane >= d) winc += v;
+            }
+            if (lane < 8) s_warp[lane] = winc - wc;
+        }
+        __syncthreads();
+
+        const int my_off = s_base + s_warp[warp] + (inc - nt);
+        for (int c = 0; c < nt; ++c) {
+            const int pos = my_off + c;
+            if (pos < max_tasks) tasks[1 + pos] = ((uint32_t) e << 14) | (uint32_t) c;
+        }
+        __syncthreads();
+        if (tid == 255) s_base = my_off + nt;
+        __syncthreads();
+    }
+    if (tid == 0) tasks[0] = (uint32_t) min(s_base, max_tasks);
+}
+#endif
+
 template <int T, int NJ, int WR, bool RAW = false, bool SM75_COMPACT = false>
 struct I8mSmem {
     static constexpr int MT = 16 * NJ;                                           // activation rows of a tile
-    static constexpr int GW = !i8_gg_type(T) && i8_grid_words(T) > 4 ? (i8_grid_words(T) + 3) / 4 * 4 : 0;
-    static constexpr int SG = i8_sign_type(T) ? 512 : 0;
+    static constexpr bool kCompactSign = SM75_COMPACT && NJ == 2 && i8_sign_type(T);
+    static constexpr bool kCompactGrid = SM75_COMPACT && NJ == 2 && T == 17;
+    static constexpr int GW = (!kCompactGrid && !i8_gg_type(T) && i8_grid_words(T) > 4) ? (i8_grid_words(T) + 3) / 4 * 4 : 0;
+    static constexpr int SG = (!kCompactSign && i8_sign_type(T)) ? 512 : 0;
     static constexpr int NS = i8m_two(T) ? 16 : 8;                               // scales of a weight row a stage
     static constexpr int MN = i8_min_type(T) ? 1 : 0;
     // A type with a minimum per 32 values keeps {scale, minimum} of a sub-block together (PK): those of two sub-blocks
@@ -735,7 +818,8 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR, SM75_COMPACT)) i8m_kern
                                                     const uint8_t* __restrict__ X, const float* __restrict__ XD,
                                                     const float* __restrict__ XS, const int32_t* __restrict__ bounds, int ch_per_e,
                                                     const int32_t* __restrict__ ids, const int32_t* __restrict__ from,
-                                                    const long long* __restrict__ at, float* __restrict__ Y, long long ldy) {
+                                                    const long long* __restrict__ at, float* __restrict__ Y, long long ldy,
+                                                    const uint32_t* __restrict__ tasks = nullptr) {
 #if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750) || I8M_HIP   // (a pass for an older card compiles this empty: the host asks i8m_arch_kernel / i8m_card first)
     using SM = I8mSmem<T, NJ, WR, RAW, SM75_COMPACT>;
     constexpr int MT = SM::MT, LDS = SM::LDS, LDB = SM::LDB, XQ = SM::XQ, XSTR = SM::XSTR;
@@ -762,7 +846,16 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR, SM75_COMPACT)) i8m_kern
     int* const s_id = (int*) (smem + SM::o_id);              // [MT]: the row of Y, -1 past the last
     uint32_t* const s_raw = smem + SM::o_raw;                // RAW: [WR][RW]: a stage of the weight rows as stored
 
-    const int e = blockIdx.y / ch_per_e, ch = blockIdx.y % ch_per_e;
+    int e, ch;
+    if (tasks) {
+        if (blockIdx.y >= tasks[0]) return;
+        const uint32_t tk = tasks[1 + blockIdx.y];
+        e  = (int) (tk >> 14);
+        ch = (int) (tk & 0x3fffu);
+    } else {
+        e  = blockIdx.y / ch_per_e;
+        ch = blockIdx.y % ch_per_e;
+    }
     const int c0 = bounds[e] + ch * MT, r1 = bounds[e + 1];
     if (c0 >= r1) return;
     const int ntok = min(MT, r1 - c0);
@@ -775,6 +868,12 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR, SM75_COMPACT)) i8m_kern
         for (int i = tid; i < i8_grid_words(T); i += NT) s_grid[i] = grid_rd[i];
         grid_rd = s_grid;
     }
+    const uint2* sg_rd = (const uint2*) s_sg;
+#if !defined(__HIPCC__)
+    if constexpr (SM::kCompactSign) {
+        sg_rd = (T == 21 || T == 22) ? g_i8m_sg256 : g_i8m_sg128;
+    } else
+#endif
     if (i8_sign_type(T) && tid < 256) {   // entry tid: 8 sign bits (the ksigns types: 7 bits and their parity) as byte masks
         const uint32_t b = (uint32_t) tid;
         uint32_t sb = b;
@@ -973,7 +1072,7 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR, SM75_COMPACT)) i8m_kern
                     int m0, m1;
                     float base;
                     i8_pack<T>(wraw[part], ib, w);
-                    i8_convert<T>(w, grid_rd, (const uint2*) s_sg, kv, q, m0, m1, base, ib, &mn);
+                    i8_convert<T>(w, grid_rd, sg_rd, kv, q, m0, m1, base, ib, &mn);
                     f0 = base * (float) m0;
                     f1 = base * (float) m1;
                 }
@@ -1526,6 +1625,7 @@ I8mCard i8m_card() {
         if (cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) == cudaSuccess) c.shared_sm = (size_t) v;
         if (cudaMalloc(&d_arch, sizeof(int)) == cudaSuccess) {
             i8m_arch_kernel<<<1, 1>>>(d_arch);
+            i8m_init_sg_kernel<<<1, 256>>>();
             if (cudaMemcpy(&arch, d_arch, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) arch = 0;
             cudaFree(d_arch);
         }
@@ -1539,18 +1639,54 @@ I8mCard i8m_card() {
 #endif
 }
 
+#if !defined(__HIPCC__)
+int i8m_m2a_mask() {
+    static const int mask = [] {
+        const char* v = std::getenv("STRATA_PF_I8M_M2A");
+        if (v == nullptr || v[0] == '\0') return 4;   // default: bit2=moe_tasks (net positive); bit0/bit1 off on sm_75
+        const int x = std::atoi(v);
+        if (x < 0) return 0;
+        return x;
+    }();
+    return mask;
+}
+
+uint32_t* i8m_task_buf(int dev, size_t need_u32, cudaStream_t s) {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) return nullptr;
+    static std::mutex mu;
+    static uint32_t* ptrs[64] = {};
+    static size_t caps[64] = {};
+    std::lock_guard<std::mutex> lock(mu);
+    if (caps[dev] < need_u32) {
+        size_t alloc_u32 = need_u32 < 16384 ? 16384 : need_u32;
+        uint32_t* np = nullptr;
+        if (cudaMalloc(&np, alloc_u32 * sizeof(uint32_t)) != cudaSuccess) return nullptr;
+        if (ptrs[dev]) cudaFree(ptrs[dev]);
+        ptrs[dev] = np;
+        caps[dev] = alloc_u32;
+    }
+    return ptrs[dev];
+}
+#endif
+
 template <int T, int NJ, int WR, bool RAW, bool SM75_COMPACT = false, int SOA_MODE = 0>
 bool i8m_launch(int dev, dim3 grid, cudaStream_t s, const uint8_t* W, size_t mat_bytes, size_t row_bytes, int n_out, int K,
                 const uint8_t* X, const float* XD, const float* XS, const int32_t* bounds, int ch, const int32_t* ids,
-                const int32_t* from, const long long* at, float* Y, long long ldy) {
+                const int32_t* from, const long long* at, float* Y, long long ldy, const uint32_t* tasks = nullptr) {
     constexpr size_t bytes = I8mSmem<T, NJ, WR, RAW, SM75_COMPACT>::bytes;
     static bool attr[64];   // the attribute belongs to a card (see gemm_iq_f16_grouped)
     if (!attr[dev]) {
         (void) cudaFuncSetAttribute(i8m_kernel<T, NJ, WR, RAW, SM75_COMPACT, SOA_MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
+#if !defined(__HIPCC__)
+        if constexpr (bytes <= 32768) {
+            (void) cudaFuncSetAttribute(i8m_kernel<T, NJ, WR, RAW, SM75_COMPACT, SOA_MODE>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        }
+#endif
         attr[dev] = true;
     }
     i8m_kernel<T, NJ, WR, RAW, SM75_COMPACT, SOA_MODE><<<grid, i8m_threads(T, NJ, WR, SM75_COMPACT), bytes, s>>>(W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, ch,
-                                                                       ids, from, at, Y, ldy);
+                                                                       ids, from, at, Y, ldy, tasks);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -1575,7 +1711,8 @@ size_t i8m_tile_bytes(int nj, int wr, bool raw) {
 template <int T, int SOA_MODE = 0>
 bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t* W, size_t mat_bytes, size_t row_bytes, int n_out, int K,
                      const uint8_t* X, const float* XD, const float* XS, const int32_t* bounds, int n_mats, int max_rows,
-                     const int32_t* ids, const int32_t* from, const long long* at, float* Y, long long ldy) {
+                     const int32_t* ids, const int32_t* from, const long long* at, float* Y, long long ldy,
+                     int64_t total_rows = 0) {
     int nj = max_rows <= 16 ? 1 : max_rows <= 32 ? 2 : max_rows <= 64 ? 4 : 8;
     const int wr = (SOA_MODE == 0 && i8m_rows(T, nj) == 128 && n_out >= 128 && i8m_tile_bytes<T>(8, 128, false) <= card.shared) ? 128 : 64;
     // The raw stage: whole stages, no piece before the matrices' start, rows of whole pieces for a type read so; and as
@@ -1586,6 +1723,19 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
         const char* v = std::getenv("STRATA_PF_SM75_COMPACT");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
+#if !defined(__HIPCC__)
+    const int m2a = (card.arch == 750) ? i8m_m2a_mask() : 0;
+    // Shale v0.4 M2-A (bit 0): Break Turing sm_75 small-N wave-tail stalls (e.g., Q8_0 grid=(5,16)=80 CTAs leaving
+    // 56/68 SMs idle on wave 2). Switching to NJ=2 (MT=32, <=32 KiB SMEM) unlocks 2 CTAs/SM & 4x gridY while small
+    // weight matrices (n_out <= 512) stay 100% resident in L2.
+    if ((m2a & 1) && n_mats == 1 && nj == 8 && wr == 64 && max_rows >= 256) {
+        const long long gx = (n_out + 63) / 64;
+        const long long ch8 = (max_rows + 127) / 128;
+        if (gx <= 8 && (gx * ch8) <= 128 && i8m_tile_bytes<T>(2, 64, false) <= 32768) {
+            nj = 2;
+        }
+    }
+#endif
     // Shale v0.2 Turing sm_75 compact SMEM unlock (default ON; set STRATA_PF_SM75_COMPACT=0 to disable):
     // drops T=12 (Q4_K) / T=13 (Q5_K) NJ=8 from 66,176 B -> 64,640 B (<= 65,536 B) with 512 threads & NA=1 (STACK==0).
     constexpr bool kCanCompact = (T == 12 || T == 13);
@@ -1613,25 +1763,53 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
                      per_sm(i8m_tile_bytes<T>(nj, wr, true)) >= per_sm(i8m_tile_bytes<T>(nj, wr, false));
     while (nj > 1 && i8m_tile_bytes<T>(nj, wr, raw) > card.shared) nj /= 2;
     if (i8m_tile_bytes<T>(nj, wr, raw) > card.shared) return false;
-    const long long ch = (max_rows + 16 * nj - 1) / (16 * nj), gy = (long long) n_mats * ch;
+    const int mt = 16 * nj;
+    const long long ch = (max_rows + mt - 1) / mt;
+    long long gy = (long long) n_mats * ch;
+    const uint32_t* tasks = nullptr;
+#if !defined(__HIPCC__)
+    // Shale v0.4 M2-A (bit 2): Compact active-tile task table for grouped MoE prefill.
+    // Mathematical upper bound on active tiles: floor(total_rows / mt) + n_mats (zero host sync!).
+    if ((m2a & 4) && n_mats > 1 && ch > 1 && total_rows > 0 && n_mats <= 16384 && ch <= 16383) {
+        const long long upper_tiles = (total_rows / mt) + n_mats;
+        if (upper_tiles < gy && upper_tiles <= 65535) {
+            uint32_t* d_tasks = i8m_task_buf(dev, (size_t) (upper_tiles + 1), s);
+            if (d_tasks != nullptr) {
+                i8m_build_tasks_kernel<<<1, 256, 0, s>>>(bounds, n_mats, mt, d_tasks, (int) upper_tiles);
+                tasks = d_tasks;
+                gy = upper_tiles;
+            }
+        }
+    }
+#endif
     // More blocks than the grid's y side holds (65,535): the matrices in runs of launches.  A row's product does not
     // depend on its launch, and the bounds are rows of the whole xq, so each run takes its matrices' bounds and places.
     if (gy > 65535) {
         const int per = (int) (65535 / ch);
         for (int m0 = 0; m0 < n_mats; m0 += per)
             if (!i8m_launch_type<T, SOA_MODE>(card, dev, s, at ? W : W + (size_t) m0 * mat_bytes, mat_bytes, row_bytes, n_out, K, X, XD, XS,
-                                    bounds + m0, n_mats - m0 < per ? n_mats - m0 : per, max_rows, ids, from, at ? at + m0 : nullptr, Y, ldy))
+                                    bounds + m0, n_mats - m0 < per ? n_mats - m0 : per, max_rows, ids, from, at ? at + m0 : nullptr, Y, ldy, total_rows))
                 return false;
         return true;
     }
     const dim3 grid((unsigned) ((n_out + wr - 1) / wr), (unsigned) gy);
+#if !defined(__HIPCC__)
+    // Shale v0.4 M2-A (bit 1): Slim NJ=2 SMEM to <= 32,768 B on Turing sm_75 to double occupancy (1 -> 2 CTAs/SM).
+    constexpr bool kCanCompactNj2 = (T == 12 || T == 13 || T == 16 || T == 17 || T == 21 || T == 22);
+    if constexpr (kCanCompactNj2) {
+        if ((m2a & 2) && nj == 2 && wr == 64 && !raw && I8mSmem<T, 2, 64, false, true>::bytes <= 32768) {
+            return i8m_launch<T, 2, 64, false, true, SOA_MODE>(dev, grid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS,
+                                                               bounds, (int) ch, ids, from, at, Y, ldy, tasks);
+        }
+    }
+#endif
 #define STRATA_I8M_GO(NJ_, WR_) \
     if constexpr (SOA_MODE == 0 || WR_ == 64) { \
         if (nj == NJ_ && wr == WR_) \
             return raw ? i8m_launch<T, NJ_, WR_, kRaw, false, SOA_MODE>(dev, grid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, \
-                                                                         bounds, (int) ch, ids, from, at, Y, ldy) \
+                                                                         bounds, (int) ch, ids, from, at, Y, ldy, tasks) \
                        : i8m_launch<T, NJ_, WR_, false, false, SOA_MODE>(dev, grid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, (int) ch, \
-                                                        ids, from, at, Y, ldy); \
+                                                        ids, from, at, Y, ldy, tasks); \
     }
     STRATA_I8M_TILES(STRATA_I8M_GO)
 #undef STRATA_I8M_GO
