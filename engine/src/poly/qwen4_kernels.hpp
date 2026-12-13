@@ -46,11 +46,12 @@ void q4_gr_silu_quant(float* lo, void* lo_xq, int hc_lr, int hc, int rows, void*
 bool q4_gr_up_gate_mean_i8m_sm75_supported();
 
 /// Turing sm_75+ fused prompt-path GR up (Q8_0 dual-plane SOA=2, K=256) + gated stream mean (hc=4) + optional 0-ULP
-/// planar i8m quantization of mixed. Eliminates the entire [rows, hc * n_embd] FP32 gr_gate_ DRAM round-trip.
-/// Returns true if launched, false otherwise.
+/// planar i8m quantization of mixed + optional FP16 copy of mixed (for BF16->FP16 Tensor Core cache).
+/// Eliminates the entire [rows, hc * n_embd] FP32 gr_gate_ DRAM round-trip. Returns true if launched, false otherwise.
 bool q4_gr_up_gate_mean_i8m_sm75(const void* w_up, const void* lo_i8m, const float* xn,
                                  float* mixed, void* mixed_i8m,
-                                 int n_embd, int hc, int hc_lr, int rows, void* stream);
+                                 int n_embd, int hc, int hc_lr, int rows, void* stream,
+                                 void* mixed_f16 = nullptr);
 
 /// Gated stream mean over [rows, hc, n_embd]:
 ///   mixed[t, d] = (1 / hc) * sum_c xn[t, c, d] * sigmoid(gate[t, c, d]).

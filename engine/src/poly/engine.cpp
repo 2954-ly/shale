@@ -5878,6 +5878,8 @@ bool Engine::input(int32_t token, int64_t row, float* dst) const {
 // every residual stream.  A row is a dequantized row of the embeddings: on one thread a 2,048-token call's rows
 // took 5-9 ms of Qwen3.6's, which the card waited out, so the CPU threads take a row each (0.4-0.7 ms).
 void broadcast_streams_f32(float* dst, const float* src, int n_embd, int streams, int rows, void* stream);
+bool gemm_bf16_f16tc_sm75(void* blas, const uint16_t* w_bf16, const float* x_f32, float* y_f32,
+                          void* w_f16_buf, void* x_f16_buf, bool x_cached, int n_in, int n_out, int rows);
 
 void Engine::embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) const {
     for (int t = 0; t < n; ++t)
@@ -5949,6 +5951,20 @@ int Engine::pf_m6_opt_mask() {
     static const int mask = [] {
         const char* v = std::getenv("STRATA_PF_M6_OPT");
         if (v == nullptr || v[0] == '\0') return 15;   // default all ON: bit0=gr_up_gm_i8m, bit1=gr_silu_i8m, bit2=gdn_xn_reuse, bit3=embed_1stream_h2d
+        const int x = std::atoi(v);
+        return x <= 0 ? 0 : x;
+    }();
+    return mask;
+#endif
+}
+
+int Engine::pf_m7_opt_mask() {
+#if defined(STRATA_GPU_METAL)
+    return 0;
+#else
+    static const int mask = [] {
+        const char* v = std::getenv("STRATA_PF_M7_OPT");
+        if (v == nullptr || v[0] == '\0') return 3;   // default all ON: bit0=bf16->fp16tc+xh_cache, bit1=fuse mixed_f16 in gr_up_gm_i8m
         const int x = std::atoi(v);
         return x <= 0 ? 0 : x;
     }();
@@ -6102,8 +6118,27 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
             return;
 #endif
         if (n >= kStageRows && (w.type == kTypeF32 || (wf_ && count <= bf16_max_))) {
+#if !defined(STRATA_GPU_METAL)
+            if (w.type == kTypeBF16 && per == w.n_out && (pf_m7_opt_mask() & 1)) {
+                const size_t x_bytes = (size_t) n * (size_t) w.n_in * 2u;
+                void* const x_cache = xh_f16_buf(x_bytes);
+                if (x_cache) {
+                    const bool hit = (xh_f16_x_ == x && xh_f16_n_ == n && xh_f16_k_ == w.n_in);
+                    if (gemm_bf16_f16tc_sm75(blas_, (const uint16_t*) w.p, x, y,
+                                             wf_, x_cache, hit, w.n_in, w.n_out, n)) {
+                        xh_f16_x_ = x;
+                        xh_f16_n_ = n;
+                        xh_f16_k_ = w.n_in;
+                        if (y == xh_f16_x_) clear_xh_f16();
+                        return;
+                    }
+                }
+                clear_xh_f16();
+            }
+#endif
             const float* wf = fp(w);
             if (w.type == kTypeBF16) {
+                clear_xh_f16();
                 bf16_to_f32((const uint16_t*) w.p, wf_, count, st_);
                 wf = wf_;
             }
@@ -9749,6 +9784,7 @@ void Engine::run(const int32_t* tokens, int n) {
     tok_ = tokens;
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row;
     if (!pass_ && streams() > 1 && n >= kStageRows && (pf_m6_opt_mask() & 8)) {
+        clear_mq_i8m();
         embed_rows_1stream(tokens, pos_, n, h_r_);
         ck(cudaMemcpyAsync(xn_, h_r_, (size_t) n * e_row * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
         broadcast_streams_f32(r_, xn_, n_embd_, streams(), n, st_);

@@ -915,9 +915,18 @@ protected:
     void lin_i8m(const Dev& w, const float* x, float* y, int n, const void* x_i8m, int rows_per_x = 0);
     bool can_i8m_prompt(const Dev& w, int n) const;
     void lin_xn_prompt(const Dev& w, float* y, int n);
-    void clear_mq_i8m() { mq_i8m_x_ = nullptr; mq_i8m_n_ = 0; mq_i8m_k_ = 0; }
+    void clear_xh_f16() { xh_f16_x_ = nullptr; xh_f16_n_ = 0; xh_f16_k_ = 0; }
+    void clear_mq_i8m() { mq_i8m_x_ = nullptr; mq_i8m_n_ = 0; mq_i8m_k_ = 0; clear_xh_f16(); }
+    void* xh_f16_buf(size_t need_bytes) const {
+        if (!wf_ || bf16_max_ == 0) return nullptr;
+        const size_t w_half = ((bf16_max_ * 2u) + 255u) & ~size_t(255);
+        const size_t total = bf16_max_ * sizeof(float);
+        if (w_half + need_bytes > total) return nullptr;
+        return static_cast<uint8_t*>(static_cast<void*>(wf_)) + w_half;
+    }
     static int pf_m4_fuse_mask();
     static int pf_m6_opt_mask();
+    static int pf_m7_opt_mask();
     /// lin(w1 -> y1) and lin(w2 -> y2) of one input, in one launch where the two are Q8_0 of one shape.
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);
     void lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half = false);
@@ -1487,6 +1496,9 @@ protected:
     const float* mq_i8m_x_ = nullptr;   ///< FP32 source currently valid as planar i8m inside mq_ (prompt path only)
     int mq_i8m_n_ = 0;
     int mq_i8m_k_ = 0;
+    const float* xh_f16_x_ = nullptr;   ///< FP32 source currently valid as FP16 in wf_ upper half (prompt BF16->FP16TC)
+    int xh_f16_n_ = 0;
+    int xh_f16_k_ = 0;
     int32_t *tab_ = nullptr, *h_tab_ = nullptr;   ///< a layer's row tables, in VRAM and pinned
     int32_t* iota_ = nullptr;                     ///< 0, 1, 2, ...
     int32_t *d_ex_ = nullptr, *h_ex_ = nullptr;   ///< a prompt batch's rows' experts (ExpertScales), in VRAM and pinned

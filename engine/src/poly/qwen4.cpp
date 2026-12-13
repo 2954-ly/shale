@@ -1141,15 +1141,24 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
         }
         if (out_mixed == xn_) clear_mq_i8m();
         const int m4_mask = pf_m4_fuse_mask();
+        const int m7_mask = pf_m7_opt_mask();
         const bool fuse_gm_i8m = (m4_mask & 2) && (m4_mask & 4) && out_mixed == xn_ &&
                                  mmq_ && !prompt_lent_ && !work_lent_ && mq_ &&
                                  Mmq::q8_bytes(n, n_embd_) <= mq_bytes_;
+        void* const mixed_f16 = ((m7_mask & 1) && (m7_mask & 2) && out_mixed == xn_)
+                                    ? xh_f16_buf((size_t) n * (size_t) n_embd_ * 2u)
+                                    : nullptr;
         if (q4_gr_up_gate_mean_i8m_sm75(w.up.p, lo_i8m, gr_xn_, out_mixed, fuse_gm_i8m ? mq_ : nullptr,
-                                        n_embd_, hc_, hc_lr_, n, st_)) {
+                                        n_embd_, hc_, hc_lr_, n, st_, mixed_f16)) {
             if (fuse_gm_i8m) {
                 mq_i8m_x_ = xn_;
                 mq_i8m_n_ = n;
                 mq_i8m_k_ = n_embd_;
+            }
+            if (mixed_f16) {
+                xh_f16_x_ = xn_;
+                xh_f16_n_ = n;
+                xh_f16_k_ = n_embd_;
             }
             return;
         }
@@ -1212,6 +1221,7 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
 
 void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal) {
     if (!has_ple_ || !runs(ple_layer_) || n <= 0) return;
+    if (xh_f16_x_ == ple_emb_) clear_xh_f16();
     if (ple_inflight_) {
         ck(cudaEventSynchronize((cudaEvent_t) ev_ple_), "ple sync");
         ple_inflight_ = false;

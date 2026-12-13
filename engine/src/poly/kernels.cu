@@ -6280,6 +6280,74 @@ void broadcast_streams_f32(float* dst, const float* src, int n_embd, int streams
     }
 }
 
+namespace {
+__global__ void __launch_bounds__(256)
+bf16_to_f16_v4_kernel(const uint16_t* __restrict__ src, __half* __restrict__ dst, size_t n8) {
+    const size_t i = (size_t) blockIdx.x * 256u + (size_t) threadIdx.x;
+    if (i >= n8) return;
+    const uint4 v = __ldg(reinterpret_cast<const uint4*>(src) + i);
+    auto conv2 = [](uint32_t pair) -> uint32_t {
+        const float f0 = __uint_as_float((pair & 0xffffu) << 16);
+        const float f1 = __uint_as_float(pair & 0xffff0000u);
+        const __half2 h2 = __float22half2_rn(make_float2(f0, f1));
+        return *reinterpret_cast<const uint32_t*>(&h2);
+    };
+    uint4 out;
+    out.x = conv2(v.x);
+    out.y = conv2(v.y);
+    out.z = conv2(v.z);
+    out.w = conv2(v.w);
+    reinterpret_cast<uint4*>(dst)[i] = out;
+}
+
+__global__ void __launch_bounds__(256)
+f32_to_f16_v4_kernel(const float* __restrict__ src, __half* __restrict__ dst, size_t n4) {
+    const size_t i = (size_t) blockIdx.x * 256u + (size_t) threadIdx.x;
+    if (i >= n4) return;
+    const float4 v = __ldg(reinterpret_cast<const float4*>(src) + i);
+    const __half2 h01 = __float22half2_rn(make_float2(v.x, v.y));
+    const __half2 h23 = __float22half2_rn(make_float2(v.z, v.w));
+    uint2 out;
+    out.x = *reinterpret_cast<const uint32_t*>(&h01);
+    out.y = *reinterpret_cast<const uint32_t*>(&h23);
+    reinterpret_cast<uint2*>(dst)[i] = out;
+}
+}  // namespace
+
+bool gemm_bf16_f16tc_sm75(void* blas, const uint16_t* w_bf16, const float* x_f32, float* y_f32,
+                          void* w_f16_buf, void* x_f16_buf, bool x_cached, int n_in, int n_out, int rows) {
+#if defined(STRATA_USE_HIP)
+    (void) blas; (void) w_bf16; (void) x_f32; (void) y_f32;
+    (void) w_f16_buf; (void) x_f16_buf; (void) x_cached; (void) n_in; (void) n_out; (void) rows;
+    return false;
+#else
+    if (!blas || !w_bf16 || !x_f32 || !y_f32 || !w_f16_buf || !x_f16_buf) return false;
+    if (rows < 256 || n_out < 16 || (n_in & 7) != 0 || (n_out & 7) != 0) return false;
+    const size_t w_elems = (size_t) n_in * (size_t) n_out;
+    const size_t x_elems = (size_t) rows * (size_t) n_in;
+
+    const cublasHandle_t h = (cublasHandle_t) blas;
+    cudaStream_t stream = nullptr;
+    blas_ck(cublasGetStream(h, &stream), "cublasGetStream");
+
+    __half* const w_h = reinterpret_cast<__half*>(w_f16_buf);
+    __half* const x_h = reinterpret_cast<__half*>(x_f16_buf);
+    const size_t w_n8 = w_elems >> 3;
+    bf16_to_f16_v4_kernel<<<(unsigned) ((w_n8 + 255u) >> 8), 256, 0, stream>>>(w_bf16, w_h, w_n8);
+    if (!x_cached) {
+        const size_t x_n4 = x_elems >> 2;
+        f32_to_f16_v4_kernel<<<(unsigned) ((x_n4 + 255u) >> 8), 256, 0, stream>>>(x_f32, x_h, x_n4);
+    }
+
+    const float one = 1.0f, zero = 0.0f;
+    blas_ck(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n_out, rows, n_in, &one,
+                         w_h, CUDA_R_16F, n_in, x_h, CUDA_R_16F, n_in, &zero,
+                         y_f32, CUDA_R_32F, n_out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+            "bf16 f16tc gemm");
+    return true;
+#endif
+}
+
 }  // namespace strata::poly
 
 #include "draft_head_q4.cuh"
