@@ -218,7 +218,7 @@ private:
                  bool need_mixed_i8m = true, bool skip_mixed_f32 = false);
     void gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                              float* out_mixed, void* out_xq, float* out_inj, int n, bool need_mixed_i8m = true,
-                             bool skip_mixed_f32 = false);
+                             bool skip_mixed_f32 = false, bool block_out_is_f16 = false);
     void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
                    const void* first_i8m = nullptr, bool xn_is_f16 = false, bool need_mixed_i8m = true,
                    bool skip_mixed_f32 = false);
@@ -339,6 +339,7 @@ private:
     float *score_ = nullptr, *awork_ = nullptr, *q8w_ = nullptr, *sg_ = nullptr;
     size_t score_floats_ = 0, work_halves_ = 0;
     bool fattn_ = false, fdec_ = false;
+    bool want_ao_f16_ = false, ao_is_f16_ = false;
     int64_t fdec_from_ = 0;
 
     // --kv-resident streaming state

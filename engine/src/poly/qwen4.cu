@@ -3181,9 +3181,9 @@ __device__ __forceinline__ uint4 q4_pack8_f32_to_u4(
 
 // M11: Fused optional residual write + per-stream RMSNorm writing FP16 xn_f16 [rows, 4, 2048] directly (cuts DRAM
 // traffic by 52 MB/call vs FP32+i8m) + L1-resident 4-row inject dot product partials [rows, 4, 4] from Q8_0 SoA.
-template<bool WRITE_PREV>
+template<bool WRITE_PREV, bool BO_F16 = false>
 __global__ void __launch_bounds__(256)
-q4_gr_norm_v4_f16_inj4_sm75_kernel(float* r, const float* block_out,
+q4_gr_norm_v4_f16_inj4_sm75_kernel(float* r, const void* block_out,
                                    const float* prev_inject, const float* __restrict__ w_norm,
                                    __half* __restrict__ xn_f16,
                                    const uint8_t* __restrict__ w_inj_qs,
@@ -3207,9 +3207,24 @@ q4_gr_norm_v4_f16_inj4_sm75_kernel(float* r, const float* block_out,
     float4 v1 = r4[tid + 256];
     if constexpr (WRITE_PREV) {
         const float gw = 2.0f * q4_sigmoid(prev_inject[(size_t) t * 4u + (size_t) c] * 0.25f);
-        const float4* const bo4 = reinterpret_cast<const float4*>(block_out + (size_t) t * 2048u);
-        const float4 b0 = bo4[tid];
-        const float4 b1 = bo4[tid + 256];
+        float4 b0, b1;
+        if constexpr (BO_F16) {
+            const uint2* const boh4 = reinterpret_cast<const uint2*>(
+                reinterpret_cast<const __half*>(block_out) + (size_t) t * 2048u);
+            const uint2 h0 = __ldg(boh4 + tid);
+            const uint2 h1 = __ldg(boh4 + tid + 256);
+            const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&h0.x));
+            const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&h0.y));
+            const float2 f45 = __half22float2(*reinterpret_cast<const __half2*>(&h1.x));
+            const float2 f67 = __half22float2(*reinterpret_cast<const __half2*>(&h1.y));
+            b0 = make_float4(f01.x, f01.y, f23.x, f23.y);
+            b1 = make_float4(f45.x, f45.y, f67.x, f67.y);
+        } else {
+            const float4* const bo4 = reinterpret_cast<const float4*>(
+                reinterpret_cast<const float*>(block_out) + (size_t) t * 2048u);
+            b0 = bo4[tid];
+            b1 = bo4[tid + 256];
+        }
         v0.x = fmaf(b0.x, gw, v0.x); v0.y = fmaf(b0.y, gw, v0.y);
         v0.z = fmaf(b0.z, gw, v0.z); v0.w = fmaf(b0.w, gw, v0.w);
         v1.x = fmaf(b1.x, gw, v1.x); v1.y = fmaf(b1.y, gw, v1.y);
@@ -3671,7 +3686,8 @@ bool q4_gr_up_gate_mean_i8m_sm75_supported() {
 void q4_gr_norm_f16_inj4(float* r, const float* block_out, const float* prev_inject,
                          const float* w_norm, void* xn_f16,
                          const void* w_down_inject_q8_soa, int total_n_out, int hc_lr,
-                         float* inj_part, int n_embd, int hc, int rows, float eps, void* stream) {
+                         float* inj_part, int n_embd, int hc, int rows, float eps, void* stream,
+                         bool block_out_is_f16) {
     if (rows <= 0) return;
     const int n_in = n_embd * hc;
     const uint8_t* const base = reinterpret_cast<const uint8_t*>(w_down_inject_q8_soa);
@@ -3680,10 +3696,15 @@ void q4_gr_norm_f16_inj4(float* r, const float* block_out, const float* prev_inj
                                    + (size_t) hc_lr * (size_t) (n_in >> 5);
     __half* const dst_f16 = reinterpret_cast<__half*>(xn_f16);
     if (block_out && prev_inject) {
-        q4_gr_norm_v4_f16_inj4_sm75_kernel<true><<<dim3(rows * hc), dim3(256), 0, cs(stream)>>>(
-            r, block_out, prev_inject, w_norm, dst_f16, w_inj_qs, w_inj_d, inj_part, eps);
+        if (block_out_is_f16) {
+            q4_gr_norm_v4_f16_inj4_sm75_kernel<true, true><<<dim3(rows * hc), dim3(256), 0, cs(stream)>>>(
+                r, block_out, prev_inject, w_norm, dst_f16, w_inj_qs, w_inj_d, inj_part, eps);
+        } else {
+            q4_gr_norm_v4_f16_inj4_sm75_kernel<true, false><<<dim3(rows * hc), dim3(256), 0, cs(stream)>>>(
+                r, block_out, prev_inject, w_norm, dst_f16, w_inj_qs, w_inj_d, inj_part, eps);
+        }
     } else {
-        q4_gr_norm_v4_f16_inj4_sm75_kernel<false><<<dim3(rows * hc), dim3(256), 0, cs(stream)>>>(
+        q4_gr_norm_v4_f16_inj4_sm75_kernel<false, false><<<dim3(rows * hc), dim3(256), 0, cs(stream)>>>(
             r, nullptr, nullptr, w_norm, dst_f16, w_inj_qs, w_inj_d, inj_part, eps);
     }
     launched("q4_gr_norm_f16_inj4");

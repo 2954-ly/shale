@@ -550,6 +550,24 @@ struct alignas(128) shared_sm75_16_32_f16 {
 };
 static_assert(sizeof(shared_sm75_16_32_f16) <= 32768, "sm_75 2-CTA/SM F16 GDN MMA requires <= 32 KiB SMEM");
 
+// M15 bit0: C=32 single-plane FP16 SMEM layout (31,232 B <= 32 KiB -> preserves 2 CTAs/SM, 1 wave on 68 SMs).
+struct alignas(128) shared_sm75_32_32_f16 {
+    matrix_f16<32, D>  q, k;
+    matrix_f16<32, 32> p, inverse, delta;
+    union {
+        matrix_f16<64, 32> state_half;
+        matrix_f16<32, 32> solved;
+    } scratch;
+    float lower[32 * 32];
+    float prefix[32];
+    float beta[32];
+    float exp_prefix[32];
+    float exp_to_end[32];
+
+    static __device__ __forceinline__ int lower_index(int r, int c) { return r * 32 + c; }
+};
+static_assert(sizeof(shared_sm75_32_32_f16) <= 32768, "sm_75 2-CTA/SM C=32 F16 GDN MMA requires <= 32 KiB SMEM");
+
 template <class tile_t, bool TRANS, int R, int C>
 __device__ __forceinline__ tile_t load_sm75_f16(const matrix_f16<R, C> & m, int row, int col) {
     tile_t t;
@@ -611,6 +629,21 @@ __device__ __forceinline__ void product_dual_sm75_f16(acc & qs, acc & ks,
         const auto qh = load_sm75_f16<a_tile, false>(q, 0, k_off + k);
         mma(qs, qh, bh);
         const auto kh = load_sm75_f16<a_tile, false>(kmat, 0, k_off + k);
+        mma(ks, kh, bh);
+    }
+}
+
+template <int K, int AR>
+__device__ __forceinline__ void product_dual_sm75_f16_half(acc & qs, acc & ks,
+                                                           const matrix_f16<AR, D> & q, const matrix_f16<AR, D> & kmat,
+                                                           const matrix_f16<64, 32> & state_half,
+                                                           int row, int col, int k_off) {
+#pragma unroll
+    for (int k = 0; k < K; k += 16) {
+        const auto bh = load_sm75_f16<b_tile, true>(state_half, col, k);
+        const auto qh = load_sm75_f16<a_tile, false>(q, row, k_off + k);
+        mma(qs, qh, bh);
+        const auto kh = load_sm75_f16<a_tile, false>(kmat, row, k_off + k);
         mma(ks, kh, bh);
     }
 }
@@ -960,7 +993,8 @@ static __global__ __launch_bounds__(256, 2) void gdn_single_sm75_2cta(ggml_cuda_
 #endif
 }
 
-// M13 bit2: Single-plane FP16 Tensor Core GDN kernel (full FP32 register state, 1x MMA vs 3x MMA, 19.8 KiB SMEM).
+// M13 bit2 / M15 bit1: Single-plane FP16 Tensor Core GDN kernel (C=16, optional FP16 QKV input).
+template <bool QKV_F16 = false>
 static __global__ __launch_bounds__(256, 2) void gdn_single_sm75_2cta_f16(ggml_cuda_gdn_mma_args a) {
 #if !defined(__HIPCC__) && defined(TURING_SM75_MMA_AVAILABLE)
     constexpr int C = 16, V = 32, WARPS = 8, N = 8, PER_WARP = 4;
@@ -990,39 +1024,50 @@ static __global__ __launch_bounds__(256, 2) void gdn_single_sm75_2cta_f16(ggml_c
         }
     }
 
-    auto read_qk = [&](int64_t t, float4 & q, float4 & k) {
-        t += warp;
-        q = k = make_float4(0.f, 0.f, 0.f, 0.f);
-        if (t < a.n_tokens) {
-            const int64_t off = qoff + t * a.sq2 + 4 * lane;
-            if ((((uintptr_t) (a.q + off) | (uintptr_t) (a.k + off)) & 15) == 0) {
-                q = __ldg(reinterpret_cast<const float4 *>(a.q + off));
-                k = __ldg(reinterpret_cast<const float4 *>(a.k + off));
-            } else {
-                q = make_float4(__ldg(a.q + off), __ldg(a.q + off + 1), __ldg(a.q + off + 2), __ldg(a.q + off + 3));
-                k = make_float4(__ldg(a.k + off), __ldg(a.k + off + 1), __ldg(a.k + off + 2), __ldg(a.k + off + 3));
+    auto load_qk_row = [&](int64_t t_base, int r_local) {
+        const int64_t t = t_base + r_local;
+        const int d = 4 * lane;
+        if constexpr (QKV_F16) {
+            uint2 qh = make_uint2(0u, 0u), kh = make_uint2(0u, 0u);
+            if (t < a.n_tokens) {
+                const int64_t off = qoff + t * a.sq2 + d;
+                qh = __ldg(reinterpret_cast<const uint2 *>(reinterpret_cast<const __half *>(a.q) + off));
+                kh = __ldg(reinterpret_cast<const uint2 *>(reinterpret_cast<const __half *>(a.k) + off));
             }
+            if (a.scale == 1.f) {
+                *reinterpret_cast<uint32_t *>(s.q.hi + s.q.index(r_local, d))     = qh.x;
+                *reinterpret_cast<uint32_t *>(s.q.hi + s.q.index(r_local, d + 2)) = qh.y;
+            } else {
+                const float2 q01 = __half22float2(*reinterpret_cast<const __half2 *>(&qh.x));
+                const float2 q23 = __half22float2(*reinterpret_cast<const __half2 *>(&qh.y));
+                s.q.store2(r_local, d,     make_float2(q01.x * a.scale, q01.y * a.scale));
+                s.q.store2(r_local, d + 2, make_float2(q23.x * a.scale, q23.y * a.scale));
+            }
+            *reinterpret_cast<uint32_t *>(s.k.hi + s.k.index(r_local, d))     = kh.x;
+            *reinterpret_cast<uint32_t *>(s.k.hi + s.k.index(r_local, d + 2)) = kh.y;
+        } else {
+            float4 qv = make_float4(0.f, 0.f, 0.f, 0.f), kv = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (t < a.n_tokens) {
+                const int64_t off = qoff + t * a.sq2 + d;
+                if ((((uintptr_t) (a.q + off) | (uintptr_t) (a.k + off)) & 15) == 0) {
+                    qv = __ldg(reinterpret_cast<const float4 *>(a.q + off));
+                    kv = __ldg(reinterpret_cast<const float4 *>(a.k + off));
+                } else {
+                    qv = make_float4(__ldg(a.q + off), __ldg(a.q + off + 1), __ldg(a.q + off + 2), __ldg(a.q + off + 3));
+                    kv = make_float4(__ldg(a.k + off), __ldg(a.k + off + 1), __ldg(a.k + off + 2), __ldg(a.k + off + 3));
+                }
+            }
+            s.q.store2(r_local, d,     make_float2(qv.x * a.scale, qv.y * a.scale));
+            s.q.store2(r_local, d + 2, make_float2(qv.z * a.scale, qv.w * a.scale));
+            s.k.store2(r_local, d,     make_float2(kv.x, kv.y));
+            s.k.store2(r_local, d + 2, make_float2(kv.z, kv.w));
         }
     };
 
-    float4 next_q, next_k;
-    read_qk(0, next_q, next_k);
-
     for (int64_t t0 = 0; t0 < a.n_tokens; t0 += C) {
         const int valid = min((int64_t) C, a.n_tokens - t0);
-        {
-            const int d = 4 * lane;
-            s.q.store2(warp, d,     make_float2(next_q.x * a.scale, next_q.y * a.scale));
-            s.q.store2(warp, d + 2, make_float2(next_q.z * a.scale, next_q.w * a.scale));
-            s.k.store2(warp, d,     make_float2(next_k.x, next_k.y));
-            s.k.store2(warp, d + 2, make_float2(next_k.z, next_k.w));
-            float4 q1, k1;
-            read_qk(t0 + 8, q1, k1);
-            s.q.store2(warp + 8, d,     make_float2(q1.x * a.scale, q1.y * a.scale));
-            s.q.store2(warp + 8, d + 2, make_float2(q1.z * a.scale, q1.w * a.scale));
-            s.k.store2(warp + 8, d,     make_float2(k1.x, k1.y));
-            s.k.store2(warp + 8, d + 2, make_float2(k1.z, k1.w));
-        }
+        load_qk_row(t0, warp);
+        load_qk_row(t0, warp + 8);
         if (warp == 0) {
             float       g    = (lane < valid) ? a.g[goff + (t0 + lane) * a.sb2] : 0.f;
             const float beta = (lane < valid) ? a.beta[goff + (t0 + lane) * a.sb2] : 0.f;
@@ -1039,7 +1084,6 @@ static __global__ __launch_bounds__(256, 2) void gdn_single_sm75_2cta_f16(ggml_c
                 s.exp_to_end[lane] = expf(g_last - g);
             }
         }
-        // Stage ALL D=128 rows of state in one shot (8 KiB total -> zero second staging / sync!).
 #pragma unroll
         for (int j = 0; j < PER_WARP; ++j) {
             const int r = ((warp + j * WARPS) >> 2) * 16;
@@ -1047,11 +1091,6 @@ static __global__ __launch_bounds__(256, 2) void gdn_single_sm75_2cta_f16(ggml_c
         }
         __syncthreads();
 
-        if (t0 + C < a.n_tokens) {
-            read_qk(t0 + C, next_q, next_k);
-        }
-
-        // Sub-phase 1A: Warps 0..3 Gram + P (8 k-steps, 1x MMA); Warps 4..7 Q*S[0:64] + K*S[0:64] (8 k-steps, 1x MMA).
         acc qs, ks;
         if (warp < 4) {
             const bool gram = warp < 2;
@@ -1074,7 +1113,6 @@ static __global__ __launch_bounds__(256, 2) void gdn_single_sm75_2cta_f16(ggml_c
         }
         __syncthreads();
 
-        // Sub-phase 1B: Warps 0..3 forward-sub inverse || Warps 4..7 Q*S[64:128] + K*S[64:128] + delta (no state re-stage!).
         acc base_output;
         if (warp < 4) {
 #pragma unroll
@@ -1096,14 +1134,22 @@ static __global__ __launch_bounds__(256, 2) void gdn_single_sm75_2cta_f16(ggml_c
                 const float bt    = s.beta[t];
                 float v0_val = 0.f, v1_val = 0.f;
                 if (t < valid) {
-                    const float * vp = a.v + voff + (t0 + t) * a.sv2 + v;
-                    if (((uintptr_t) vp & 7) == 0) {
-                        const float2 vv2 = __ldg(reinterpret_cast<const float2 *>(vp));
+                    if constexpr (QKV_F16) {
+                        const __half * vp = reinterpret_cast<const __half *>(a.v) + voff + (t0 + t) * a.sv2 + v;
+                        const uint32_t vh = __ldg(reinterpret_cast<const uint32_t *>(vp));
+                        const float2 vv2  = __half22float2(*reinterpret_cast<const __half2 *>(&vh));
                         v0_val = vv2.x;
                         v1_val = vv2.y;
                     } else {
-                        v0_val = __ldg(vp);
-                        v1_val = __ldg(vp + 1);
+                        const float * vp = a.v + voff + (t0 + t) * a.sv2 + v;
+                        if (((uintptr_t) vp & 7) == 0) {
+                            const float2 vv2 = __ldg(reinterpret_cast<const float2 *>(vp));
+                            v0_val = vv2.x;
+                            v1_val = vv2.y;
+                        } else {
+                            v0_val = __ldg(vp);
+                            v1_val = __ldg(vp + 1);
+                        }
                     }
                 }
                 s.delta.store2(t, v, make_float2(bt * (v0_val - decay * ks.x[i]),
@@ -1114,7 +1160,6 @@ static __global__ __launch_bounds__(256, 2) void gdn_single_sm75_2cta_f16(ggml_c
         }
         __syncthreads();
 
-        // Phase 2: solved = inverse * delta (1x MMA)
         if (warp < 4) {
             acc x;
             product_sm75_f16<C, false, true>(x, s.inverse, s.delta, 0, c_w);
@@ -1122,7 +1167,6 @@ static __global__ __launch_bounds__(256, 2) void gdn_single_sm75_2cta_f16(ggml_c
         }
         __syncthreads();
 
-        // Phase 3: out = base_output + P * solved (warps 4..7, 1x MMA) + scale solved -> delta (all 8 warps)
         if (warp >= 4) {
             acc x;
             product_sm75_f16<C, false, true>(x, s.p, s.scratch.solved, 0, c_w);
@@ -1151,7 +1195,6 @@ static __global__ __launch_bounds__(256, 2) void gdn_single_sm75_2cta_f16(ggml_c
         }
         __syncthreads();
 
-        // Phase 4: S = decay(chunk) * S + K^T * delta_scaled (1x MMA, full FP32 register state!)
         const float decay = s.exp_prefix[valid - 1];
         const auto  bh_d  = load_sm75_f16<b_tile, true>(s.delta, c_w, 0);
 #pragma unroll
@@ -1163,6 +1206,281 @@ static __global__ __launch_bounds__(256, 2) void gdn_single_sm75_2cta_f16(ggml_c
             }
             const auto ah = load_sm75_f16<a_tile, true>(s.k, r, 0);
             mma(state[j], ah, bh_d);
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int j = 0; j < PER_WARP; ++j) {
+        const int r = ((warp + j * WARPS) >> 2) * 16;
+#pragma unroll
+        for (int i = 0; i < acc::ne; ++i) {
+            a.state_out[soff + (v0 + c_w + acc::get_j(i)) * D + r + acc::get_i(i)] = state[j].x[i];
+        }
+    }
+#else
+    GGML_UNUSED_VARS(a);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// M15 bit0: C=32 single-plane FP16 Tensor Core GDN kernel (31,232 B <= 32 KiB -> 2 CTAs/SM, 2x fewer chunk iterations,
+// 100% 8-warp utilization in Phase 2/3/4, full FP32 register state, optional FP16 QKV input).
+template <bool QKV_F16 = false>
+static __global__ __launch_bounds__(256, 2) void gdn_single_sm75_2cta_f16_c32(ggml_cuda_gdn_mma_args a) {
+#if !defined(__HIPCC__) && defined(TURING_SM75_MMA_AVAILABLE)
+    constexpr int C = 32, V = 32, WARPS = 8, N = 8, PER_WARP = 4;
+    extern __shared__ __align__(128) unsigned char bytes[];
+    auto &        s     = *reinterpret_cast<shared_sm75_32_32_f16 *>(bytes);
+    const int     lane  = threadIdx.x;
+    const int     warp  = threadIdx.y;
+    const int     tid   = warp * 32 + lane;
+    const int     slice = blockIdx.x & 3;
+    const int     h     = (blockIdx.x >> 2) % a.H;
+    const int     seq   = blockIdx.x / (4 * a.H);
+    const int     v0    = slice * V;
+    const int64_t soff  = ((int64_t) seq * a.H + h) * D * D;
+    const int64_t qoff  = (seq / a.rq3) * a.sq3 + (h % a.H_k) * a.sq1;
+    const int64_t voff  = seq * a.sv3 + h * a.sv1 + v0;
+    const int64_t goff  = seq * a.sb3 + h * a.sb1;
+    float *       out   = a.dst + ((int64_t) seq * a.n_tokens * a.H + h) * D + v0;
+    const int     r_t   = (warp >> 2) * 16;   // 0 (warps 0..3) or 16 (warps 4..7)
+    const int     c_w   = (warp & 3) * N;     // 0, 8, 16, 24
+
+    acc state[PER_WARP];
+#pragma unroll
+    for (int j = 0; j < PER_WARP; ++j) {
+        const int r = ((warp + j * WARPS) >> 2) * 16;
+#pragma unroll
+        for (int i = 0; i < acc::ne; ++i) {
+            state[j].x[i] = a.state[soff + (v0 + c_w + acc::get_j(i)) * D + r + acc::get_i(i)];
+        }
+    }
+
+    auto load_qk_row = [&](int64_t t_base, int r_local) {
+        const int64_t t = t_base + r_local;
+        const int d = 4 * lane;
+        if constexpr (QKV_F16) {
+            uint2 qh = make_uint2(0u, 0u), kh = make_uint2(0u, 0u);
+            if (t < a.n_tokens) {
+                const int64_t off = qoff + t * a.sq2 + d;
+                qh = __ldg(reinterpret_cast<const uint2 *>(reinterpret_cast<const __half *>(a.q) + off));
+                kh = __ldg(reinterpret_cast<const uint2 *>(reinterpret_cast<const __half *>(a.k) + off));
+            }
+            if (a.scale == 1.f) {
+                *reinterpret_cast<uint32_t *>(s.q.hi + s.q.index(r_local, d))     = qh.x;
+                *reinterpret_cast<uint32_t *>(s.q.hi + s.q.index(r_local, d + 2)) = qh.y;
+            } else {
+                const float2 q01 = __half22float2(*reinterpret_cast<const __half2 *>(&qh.x));
+                const float2 q23 = __half22float2(*reinterpret_cast<const __half2 *>(&qh.y));
+                s.q.store2(r_local, d,     make_float2(q01.x * a.scale, q01.y * a.scale));
+                s.q.store2(r_local, d + 2, make_float2(q23.x * a.scale, q23.y * a.scale));
+            }
+            *reinterpret_cast<uint32_t *>(s.k.hi + s.k.index(r_local, d))     = kh.x;
+            *reinterpret_cast<uint32_t *>(s.k.hi + s.k.index(r_local, d + 2)) = kh.y;
+        } else {
+            float4 qv = make_float4(0.f, 0.f, 0.f, 0.f), kv = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (t < a.n_tokens) {
+                const int64_t off = qoff + t * a.sq2 + d;
+                if ((((uintptr_t) (a.q + off) | (uintptr_t) (a.k + off)) & 15) == 0) {
+                    qv = __ldg(reinterpret_cast<const float4 *>(a.q + off));
+                    kv = __ldg(reinterpret_cast<const float4 *>(a.k + off));
+                } else {
+                    qv = make_float4(__ldg(a.q + off), __ldg(a.q + off + 1), __ldg(a.q + off + 2), __ldg(a.q + off + 3));
+                    kv = make_float4(__ldg(a.k + off), __ldg(a.k + off + 1), __ldg(a.k + off + 2), __ldg(a.k + off + 3));
+                }
+            }
+            s.q.store2(r_local, d,     make_float2(qv.x * a.scale, qv.y * a.scale));
+            s.q.store2(r_local, d + 2, make_float2(qv.z * a.scale, qv.w * a.scale));
+            s.k.store2(r_local, d,     make_float2(kv.x, kv.y));
+            s.k.store2(r_local, d + 2, make_float2(kv.z, kv.w));
+        }
+    };
+
+    for (int64_t t0 = 0; t0 < a.n_tokens; t0 += C) {
+        const int valid = min((int64_t) C, a.n_tokens - t0);
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            load_qk_row(t0, warp + m * 8);
+        }
+        if (warp == 0) {
+            float       g    = (lane < valid) ? a.g[goff + (t0 + lane) * a.sb2] : 0.f;
+            const float beta = (lane < valid) ? a.beta[goff + (t0 + lane) * a.sb2] : 0.f;
+#pragma unroll
+            for (int offset = 1; offset < 32; offset <<= 1) {
+                const float prev = __shfl_up_sync(0xffffffffu, g, offset, 32);
+                if (lane >= offset) g += prev;
+            }
+            const float g_last = __shfl_sync(0xffffffffu, g, valid - 1, 32);
+            s.prefix[lane]     = g;
+            s.beta[lane]       = beta;
+            s.exp_prefix[lane] = expf(g);
+            s.exp_to_end[lane] = expf(g_last - g);
+        }
+        // Stage state half 0 (rows 0..63)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int r = ((warp + j * WARPS) >> 2) * 16;
+            store_f16(s.scratch.state_half, state[j], r, c_w);
+        }
+        __syncthreads();
+
+        // Sub-phase 1A (100% 8-warp balanced):
+        //   All 8 warps: Q*S[0:64] + K*S[0:64] (1 tile/warp)
+        //   Warps 0..5:  All 6 lower-triangular tiles of K*K^T -> s.lower
+        //   Warps 6..7:  First 2 active tiles of Q*K^T -> s.p + zero 2 upper-triangular tiles of s.p
+        acc qs, ks;
+        product_dual_sm75_f16_half<64>(qs, ks, s.q, s.k, s.scratch.state_half, r_t, c_w, 0);
+        if (warp < 6) {
+            const int rr0 = (warp < 2) ? 0 : 16;
+            const int cc0 = (warp < 2) ? (warp * 8) : ((warp - 2) * 8);
+            acc x;
+            product_sm75_f16<D>(x, s.k, s.k, rr0, cc0);
+#pragma unroll
+            for (int i = 0; i < acc::ne; ++i) {
+                const int rr = rr0 + acc::get_i(i), cc = cc0 + acc::get_j(i);
+                if (cc < rr) {
+                    const float v = (rr < valid) ? x.x[i] * __expf(s.prefix[rr] - s.prefix[cc]) : 0.f;
+                    s.lower[s.lower_index(rr, cc)] = v * s.beta[rr];
+                }
+            }
+        } else {
+            const int cc0 = (warp - 6) * 8;
+            acc x;
+            product_sm75_f16<D>(x, s.q, s.k, 0, cc0);
+#pragma unroll
+            for (int i = 0; i < acc::ne; ++i) {
+                const int   rr = acc::get_i(i), cc = cc0 + acc::get_j(i);
+                const float v  = (rr < valid && cc <= rr) ? x.x[i] * __expf(s.prefix[rr] - s.prefix[cc]) : 0.f;
+                s.p.store(rr, cc, v);
+            }
+            const int zc0 = (warp - 4) * 8;
+#pragma unroll
+            for (int i = 0; i < acc::ne; i += 2) {
+                s.p.store2(acc::get_i(i), zc0 + acc::get_j(i), make_float2(0.f, 0.f));
+            }
+        }
+        __syncthreads();
+
+        // Stage state half 1 (rows 64..127)
+#pragma unroll
+        for (int j = 2; j < 4; ++j) {
+            const int r_local = (((warp + j * WARPS) >> 2) - 4) * 16;
+            store_f16(s.scratch.state_half, state[j], r_local, c_w);
+        }
+        __syncthreads();
+
+        // Sub-phase 1B:
+        //   All 8 warps: Finish Q*S[64:128] + K*S[64:128], load V, write s.delta, save base_output
+        //   Warps 0..3:  Remaining 4 lower-triangular tiles of Q*K^T (rows 16..31) -> s.p
+        //   All 8 warps: Forward substitution inverse = (I + A)^-1 (4 rows/warp, 32 lanes = full C=32)
+        product_dual_sm75_f16_half<64>(qs, ks, s.q, s.k, s.scratch.state_half, r_t, c_w, 64);
+        acc base_output;
+#pragma unroll
+        for (int i = 0; i < acc::ne; i += 2) {
+            const int   t     = r_t + acc::get_i(i);
+            const int   v     = c_w + acc::get_j(i);
+            const float decay = s.exp_prefix[t];
+            const float bt    = s.beta[t];
+            float v0_val = 0.f, v1_val = 0.f;
+            if (t < valid) {
+                if constexpr (QKV_F16) {
+                    const __half * vp = reinterpret_cast<const __half *>(a.v) + voff + (t0 + t) * a.sv2 + v;
+                    const uint32_t vh = __ldg(reinterpret_cast<const uint32_t *>(vp));
+                    const float2 vv2  = __half22float2(*reinterpret_cast<const __half2 *>(&vh));
+                    v0_val = vv2.x;
+                    v1_val = vv2.y;
+                } else {
+                    const float * vp = a.v + voff + (t0 + t) * a.sv2 + v;
+                    if (((uintptr_t) vp & 7) == 0) {
+                        const float2 vv2 = __ldg(reinterpret_cast<const float2 *>(vp));
+                        v0_val = vv2.x;
+                        v1_val = vv2.y;
+                    } else {
+                        v0_val = __ldg(vp);
+                        v1_val = __ldg(vp + 1);
+                    }
+                }
+            }
+            s.delta.store2(t, v, make_float2(bt * (v0_val - decay * ks.x[i]),
+                                             bt * (v1_val - decay * ks.x[i + 1])));
+            base_output.x[i]     = decay * qs.x[i];
+            base_output.x[i + 1] = decay * qs.x[i + 1];
+        }
+        if (warp < 4) {
+            const int cc0 = warp * 8;
+            acc x;
+            product_sm75_f16<D>(x, s.q, s.k, 16, cc0);
+#pragma unroll
+            for (int i = 0; i < acc::ne; ++i) {
+                const int   rr = 16 + acc::get_i(i), cc = cc0 + acc::get_j(i);
+                const float v  = (rr < valid && cc <= rr) ? x.x[i] * __expf(s.prefix[rr] - s.prefix[cc]) : 0.f;
+                s.p.store(rr, cc, v);
+            }
+        }
+#pragma unroll
+        for (int row = warp; row < C; row += 8) {
+            float x = (lane == row) ? 1.f : ((lane < row) ? -s.lower[s.lower_index(row, lane)] : 0.f);
+            for (int pivot = row - 1; pivot > 0; --pivot) {
+                const float xp = __shfl_sync(0xffffffffu, x, pivot, 32);
+                if (lane < pivot) x -= xp * s.lower[s.lower_index(pivot, lane)];
+            }
+            s.inverse.store(row, lane, x);
+        }
+        __syncthreads();
+
+        // Phase 2: solved = inverse * delta (ALL 8 warps active!)
+        {
+            acc x;
+            product_sm75_f16<C, false, true>(x, s.inverse, s.delta, r_t, c_w);
+            store_f16(s.scratch.solved, x, r_t, c_w);
+        }
+        __syncthreads();
+
+        // Phase 3: out = base_output + P * solved (ALL 8 warps active!) + scale solved -> delta
+        {
+            acc x;
+            product_sm75_f16<C, false, true>(x, s.p, s.scratch.solved, r_t, c_w);
+#pragma unroll
+            for (int i = 0; i < acc::ne; i += 2) {
+                const int t = r_t + acc::get_i(i);
+                if (t < valid) {
+                    const int v = c_w + acc::get_j(i);
+                    float * dst_p = out + (t0 + t) * a.H * D + v;
+                    const float o0 = base_output.x[i]     + x.x[i];
+                    const float o1 = base_output.x[i + 1] + x.x[i + 1];
+                    if (((uintptr_t) dst_p & 7) == 0) {
+                        __stcs(reinterpret_cast<float2 *>(dst_p), make_float2(o0, o1));
+                    } else {
+                        dst_p[0] = o0;
+                        dst_p[1] = o1;
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int i = tid; i < C * V; i += 256) {
+            const int   t = i >> 5, v = i & 31, j = s.scratch.solved.index(t, v);
+            const float x = __half2float(s.scratch.solved.hi[j]);
+            s.delta.store(t, v, x * s.exp_to_end[t]);
+        }
+        __syncthreads();
+
+        // Phase 4: S = decay(chunk) * S + K^T * delta_scaled (K=32, hoist both B fragments, full FP32 register state)
+        const float decay = s.exp_prefix[valid - 1];
+        const auto  bh_d0 = load_sm75_f16<b_tile, true>(s.delta, c_w, 0);
+        const auto  bh_d1 = load_sm75_f16<b_tile, true>(s.delta, c_w, 16);
+#pragma unroll
+        for (int j = 0; j < PER_WARP; ++j) {
+            const int r = ((warp + j * WARPS) >> 2) * 16;
+#pragma unroll
+            for (int i = 0; i < acc::ne; ++i) {
+                state[j].x[i] *= decay;
+            }
+            const auto ah0 = load_sm75_f16<a_tile, true>(s.k, r, 0);
+            mma(state[j], ah0, bh_d0);
+            const auto ah1 = load_sm75_f16<a_tile, true>(s.k, r, 16);
+            mma(state[j], ah1, bh_d1);
         }
         __syncthreads();
     }
@@ -1205,12 +1523,22 @@ template<int C, int V, int B = 1> bool prepare_kernel(size_t available) {
     return true;
 }
 #if !defined(__HIPCC__)
-constexpr size_t kSm75Gdn2CtaBytes    = (16 * D * 2 + 16 * 16 * 2 + 16 * 32 + 64 * 32) * 4 + (16 * 16 + 16 * 4) * 4;
-constexpr size_t kSm75Gdn2CtaF16Bytes = (16 * D * 2 + 16 * 16 * 2 + 16 * 32 + D * 32) * 2 + (16 * 16 + 16 * 4) * 4;
+constexpr size_t kSm75Gdn2CtaBytes       = (16 * D * 2 + 16 * 16 * 2 + 16 * 32 + 64 * 32) * 4 + (16 * 16 + 16 * 4) * 4;
+constexpr size_t kSm75Gdn2CtaF16Bytes    = (16 * D * 2 + 16 * 16 * 2 + 16 * 32 + D * 32) * 2 + (16 * 16 + 16 * 4) * 4;
+constexpr size_t kSm75Gdn2CtaF16C32Bytes = (32 * D * 2 + 32 * 32 * 3 + 64 * 32) * 2 + (32 * 32 + 32 * 4) * 4;
 int gdn_m13_opt_mask() {
     static const int mask = [] {
         const char* v = std::getenv("STRATA_PF_M13_OPT");
         if (v == nullptr || v[0] == '\0') return 15;
+        const int x = std::atoi(v);
+        return x <= 0 ? 0 : x;
+    }();
+    return mask;
+}
+int gdn_m15_opt_mask() {
+    static const int mask = [] {
+        const char* v = std::getenv("STRATA_PF_M15_OPT");
+        if (v == nullptr || v[0] == '\0') return 14;   // default bit1|bit2|bit3 (bit0=gdn_c32 opt-in)
         const int x = std::atoi(v);
         return x <= 0 ? 0 : x;
     }();
@@ -1225,17 +1553,21 @@ bool gdn_mma_sm75_2cta_enabled() {
 }
 bool gdn_mma_sm75_2cta_ready[GGML_CUDA_MAX_DEVICES] = {};
 bool prepare_sm75_2cta(int device, size_t available) {
-    if (kSm75Gdn2CtaBytes > available) return false;
-    const auto e0 = cudaFuncSetAttribute(gdn_single_sm75_2cta<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                         int(kSm75Gdn2CtaBytes));
-    const auto e1 = cudaFuncSetAttribute(gdn_single_sm75_2cta<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                         int(kSm75Gdn2CtaBytes));
-    const auto e2 = cudaFuncSetAttribute(gdn_single_sm75_2cta_f16, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                         int(kSm75Gdn2CtaF16Bytes));
-    if (e0 != cudaSuccess || e1 != cudaSuccess || e2 != cudaSuccess) { (void) cudaGetLastError(); return false; }
-    (void) cudaFuncSetAttribute(gdn_single_sm75_2cta<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    (void) cudaFuncSetAttribute(gdn_single_sm75_2cta<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    (void) cudaFuncSetAttribute(gdn_single_sm75_2cta_f16, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    if (kSm75Gdn2CtaF16C32Bytes > available) return false;
+    auto cfg = [](auto fn, size_t b) -> bool {
+        const auto e = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, int(b));
+        if (e != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        (void) cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        return true;
+    };
+    if (!cfg(gdn_single_sm75_2cta<false>, kSm75Gdn2CtaBytes) ||
+        !cfg(gdn_single_sm75_2cta<true>, kSm75Gdn2CtaBytes) ||
+        !cfg(gdn_single_sm75_2cta_f16<false>, kSm75Gdn2CtaF16Bytes) ||
+        !cfg(gdn_single_sm75_2cta_f16<true>, kSm75Gdn2CtaF16Bytes) ||
+        !cfg(gdn_single_sm75_2cta_f16_c32<false>, kSm75Gdn2CtaF16C32Bytes) ||
+        !cfg(gdn_single_sm75_2cta_f16_c32<true>, kSm75Gdn2CtaF16C32Bytes)) {
+        return false;
+    }
     gdn_mma_sm75_2cta_ready[device] = true;
     return true;
 }
@@ -1326,6 +1658,7 @@ bool gdn_mma_try(const GdnMmaArgs& a, void* stream) {
     raw.sq1=raw.sv1=a.dim;
     raw.sq2=a.qk_row_stride; raw.sv2=a.v_row_stride;
     raw.sb1=1; raw.sb2=a.gate_row_stride; raw.scale=a.query_scale; raw.eligible=true;
+    raw.qkv_is_f16=a.qkv_is_f16;
     gdn_mma_launch(raw, path, static_cast<cudaStream_t>(stream));
     return true;
 }
@@ -1337,8 +1670,19 @@ void gdn_mma_launch(const ggml_cuda_gdn_mma_args& a, GdnMmaPath path, cudaStream
             if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < GGML_CUDA_MAX_DEVICES &&
                 gdn_mma_sm75_2cta_ready[dev]) {
                 const int m13 = gdn_m13_opt_mask();
-                if (m13 & 4) {
-                    gdn_single_sm75_2cta_f16<<<a.H * a.n_seqs * 4, dim3(32, 8), kSm75Gdn2CtaF16Bytes, stream>>>(a);
+                const int m15 = gdn_m15_opt_mask();
+                if ((m13 & 4) || a.qkv_is_f16) {
+                    if (m15 & 1) {
+                        if (a.qkv_is_f16)
+                            gdn_single_sm75_2cta_f16_c32<true><<<a.H * a.n_seqs * 4, dim3(32, 8), kSm75Gdn2CtaF16C32Bytes, stream>>>(a);
+                        else
+                            gdn_single_sm75_2cta_f16_c32<false><<<a.H * a.n_seqs * 4, dim3(32, 8), kSm75Gdn2CtaF16C32Bytes, stream>>>(a);
+                    } else {
+                        if (a.qkv_is_f16)
+                            gdn_single_sm75_2cta_f16<true><<<a.H * a.n_seqs * 4, dim3(32, 8), kSm75Gdn2CtaF16Bytes, stream>>>(a);
+                        else
+                            gdn_single_sm75_2cta_f16<false><<<a.H * a.n_seqs * 4, dim3(32, 8), kSm75Gdn2CtaF16Bytes, stream>>>(a);
+                    }
                 } else if (m13 & 2) {
                     gdn_single_sm75_2cta<true><<<a.H * a.n_seqs * 4, dim3(32, 8), kSm75Gdn2CtaBytes, stream>>>(a);
                 } else {

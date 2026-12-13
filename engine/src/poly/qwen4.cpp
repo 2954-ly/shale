@@ -1245,7 +1245,7 @@ void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, voi
 
 void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                                 float* out_mixed, void* out_xq, float* out_inj, int n, bool need_mixed_i8m,
-                                bool skip_mixed_f32) {
+                                bool skip_mixed_f32, bool block_out_is_f16) {
     auto needs_q8 = [&](const Dev& d) {
         return d.p && d.type != kTypeF32 && d.type != kTypeBF16 &&
                !(mmq_ && n >= kStageRows && Mmq::fits((int) d.type, d.n_out, d.n_in));
@@ -1267,10 +1267,12 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
     if (can_gr_f16) {
         q4_gr_norm_f16_inj4(r_io, block_out, prev_inj, fp(w.norm), gr_xn_,
                             w.down_inject.p, w.down_inject.n_out, hc_lr_, gr_lo_inj_,
-                            n_embd_, hc_, n, rms_eps_, st_);
+                            n_embd_, hc_, n, rms_eps_, st_, block_out_is_f16);
         gr_finish(w, false, out_mixed, out_xq, out_inj, n, nullptr, true, need_mixed_i8m, skip_mixed_f32);
         return;
     }
+#else
+    (void) block_out_is_f16;
 #endif
     const bool fuse_i8m = !q_first && (pf_m4_fuse_mask() & 1) && n_embd_ == 2048 &&
                           can_i8m_prompt(w_first, n) && w_first.n_in == hc_dim_ &&
@@ -1677,6 +1679,7 @@ void Qwen4::gdn(Block& B, int n) {
     const bool fuse_gdn_out = !gdn_f16_buf && !recording_ && (pf_m4_fuse_mask() & 8) && can_i8m_prompt(B.wo, n) &&
                               B.wo.n_in == d_inner_ && (s_dim_ % 32 == 0) && mqx_ &&
                               Mmq::q8_bytes(n, d_inner_) <= mqx_bytes_;
+    const bool want_qkv_f16 = want_conv_fuse && (pf_m15_opt_mask() & 2) && (pf_m13_opt_mask() & 4);
     if (gdn_mma_.enabled() && !recording_ &&
         gdn_mma_step_sigmoid(qkv_, alpha, beta, fp(B.dt), fp(B.a), B.s, z, fp(B.o_norm), gated_,
                              s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, snap_bits_ != 0,
@@ -1688,7 +1691,8 @@ void Qwen4::gdn(Block& B, int n) {
                              want_conv_fuse ? qkv_gate_stride : 0,
                              gdn_f16_buf,
                              qkv_gate_is_f16,
-                             (pf_m13_opt_mask() & 8) != 0)) {
+                             (pf_m13_opt_mask() & 8) != 0,
+                             want_qkv_f16)) {
         conv_fused = want_conv_fuse;
         wo_i8m_ready = fuse_gdn_out;
         wo_f16_ready = (gdn_f16_buf != nullptr);
@@ -1717,6 +1721,7 @@ void Qwen4::gdn(Block& B, int n) {
                          snap_bits_ ? snap_at_ + (B.s - state_) : nullptr, rec_n_, snap_bits_);
     }
     if (wo_i8m_ready) lin_i8m(B.wo, gated_, ao_, n, mqx_);
+    else if (wo_f16_ready && want_ao_f16_ && try_lin_fp16tc(B.wo, gated_, ao_, n, /*y_is_f16=*/true)) ao_is_f16_ = true;
     else if (wo_f16_ready) lin(B.wo, gated_, ao_, n);
     else lin(B.wo, gated_, ao_, n);
 }
@@ -2827,7 +2832,8 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
             xh_f16_n_ = n;
             xh_f16_k_ = B.wo.n_in;
             xh_f16_off_ = att_f16_off;
-            lin(B.wo, att_, ao_, n);
+            if (want_ao_f16_ && try_lin_fp16tc(B.wo, att_, ao_, n, /*y_is_f16=*/true)) ao_is_f16_ = true;
+            else lin(B.wo, att_, ao_, n);
         } else {
             mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
             lin(B.wo, att_, ao_, n);
@@ -3000,7 +3006,8 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
             xh_f16_n_ = n;
             xh_f16_k_ = B.wo.n_in;
             xh_f16_off_ = att_f16_off;
-            lin(B.wo, att_, ao_, n);
+            if (want_ao_f16_ && try_lin_fp16tc(B.wo, att_, ao_, n, /*y_is_f16=*/true)) ao_is_f16_ = true;
+            else lin(B.wo, att_, ao_, n);
         } else {
             mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
             lin(B.wo, att_, ao_, n);
@@ -3058,10 +3065,34 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     if (deferred) gr_read_after_write(B.hc_attn, r_, fo_, gr_inj_ffn_, xn_, eff_xq, gr_inj_attn_, n, false, skip_attn_f32);
     else gr_read(B.hc_attn, r_, xn_, eff_xq, gr_inj_attn_, n, false, skip_attn_f32);
     dbg("attn_in", il, xn_, n_embd_);
+    bool can_ao_f16 = false;
+#if !defined(STRATA_GPU_METAL)
+    if (!opt_.dump && !rows_of_ && !recording_ && n >= 256 && (pf_m15_opt_mask() & 4) &&
+        (pf_m11_opt_mask() & 2) && !eff_xq && n_embd_ == 2048 && hc_ == 4 && hc_lr_ == 256 &&
+        B.hc_ffn.down_inject.p && (int) B.hc_ffn.down_inject.type == 8 && B.hc_ffn.down_inject.soa == 2 &&
+        B.hc_ffn.down_inject.scale == 1.0f && B.hc_ffn.down_inject.n_in == hc_dim_ &&
+        B.hc_ffn.down_inject.n_out == hc_lr_ + hc_ &&
+        B.hc_ffn.up.p && (int) B.hc_ffn.up.type == 8 && B.hc_ffn.up.soa == 2 && B.hc_ffn.up.scale == 1.0f &&
+        B.hc_ffn.up.n_in == hc_lr_ && B.hc_ffn.up.n_out == hc_dim_ &&
+        (pf_m6_opt_mask() & 1) && blas_ && wf_ &&
+        (size_t) hc_lr_ * (size_t) hc_dim_ * 2u <= bf16_max_ * sizeof(float) &&
+        can_i8m_prompt(B.hc_ffn.up, n) && mqx_ && Mmq::q8_bytes(n, hc_lr_) <= mqx_bytes_ &&
+        q4_gr_up_gate_mean_i8m_sm75_supported()) {
+        const Dev& wf_ffn = B.hc_ffn.down_inject;
+        const bool q_first_ffn = wf_ffn.type != kTypeF32 && wf_ffn.type != kTypeBF16 &&
+                                 !(mmq_ && n >= kStageRows && Mmq::fits((int) wf_ffn.type, wf_ffn.n_out, wf_ffn.n_in)) &&
+                                 (n_embd_ % 32 == 0);
+        can_ao_f16 = !q_first_ffn;
+    }
+#endif
+    want_ao_f16_ = can_ao_f16;
+    ao_is_f16_ = false;
     if (B.gdn) gdn(B, n);
     else attn(B, il, pos_, n);
-    dbg("attn", il, ao_, n_embd_);
-    gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, eff_xq, gr_inj_ffn_, n, true);
+    const bool ao_f16 = std::exchange(ao_is_f16_, false);
+    want_ao_f16_ = false;
+    if (!ao_f16) dbg("attn", il, ao_, n_embd_);
+    gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, eff_xq, gr_inj_ffn_, n, true, false, ao_f16);
     dbg("ffn_in", il, xn_, n_embd_);
     if (!batched(L, n)) moe_router(L, n);
 }

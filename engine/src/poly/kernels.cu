@@ -3429,10 +3429,10 @@ __global__ void gdn_norm_kernel(float* __restrict__ qkv, int dim, int k_heads, s
 // M8 bit0: Sliding-window fused conv4_silu + conv4_state + gdn_norm (Q/K L2-norm in registers).
 // 1 CTA = 1 head (dim threads = 128) x TILE_R=64 consecutive rows: cuts x reads 4x, w reads 64x,
 // eliminates standalone gdn_norm_kernel + conv4_state_kernel and 15.4 GB Q/K DRAM round-trip (0-ULP exact).
-template <int TILE_R, bool IN_F16 = false>
+template <int TILE_R, bool IN_F16 = false, bool OUT_F16 = false>
 __global__ void __launch_bounds__(128)
 conv4_silu_gdn_norm_fused_kernel(const void* __restrict__ x_raw, float* __restrict__ state,
-                                 const float* __restrict__ w, float* __restrict__ qkv,
+                                 const float* __restrict__ w, void* __restrict__ qkv_raw,
                                  int dim, int k_heads, int channels, int rows,
                                  int in_stride, float norm_eps) {
     __shared__ float part[8];
@@ -3476,7 +3476,9 @@ conv4_silu_gdn_norm_fused_kernel(const void* __restrict__ x_raw, float* __restri
             const float ss = block_sum(act * act, part);
             act = is_q ? (act / sqrtf(ss + norm_eps) * q_scale) : (act / sqrtf(ss + norm_eps));
         }
-        qkv[size_t(r) * q_ld + c] = act;
+        const size_t dst_idx = size_t(r) * q_ld + c;
+        if constexpr (OUT_F16) reinterpret_cast<__half*>(qkv_raw)[dst_idx] = __float2half_rn(act);
+        else reinterpret_cast<float*>(qkv_raw)[dst_idx] = act;
     }
     if (r1 == rows) {
         st[0] = s0;
@@ -6331,13 +6333,31 @@ static bool gdn_mma_step_impl(float* qkv, float* alpha, float* beta, const float
                               bool write_fp32_out = true, int z_row_stride = 0,
                               const float* conv_x = nullptr, float* conv_state = nullptr,
                               const float* conv_w = nullptr, int conv_in_stride = 0, void* out_f16 = nullptr,
-                              bool qkv_gate_is_f16 = false, bool out_v4_f16 = false) {
+                              bool qkv_gate_is_f16 = false, bool out_v4_f16 = false, bool qkv_out_f16 = false) {
     if (!kernels::gdn_mma_shape(dim, n_head, k_heads, rows, snapshots)) return false;
     const size_t keys = size_t(k_heads) * dim, row = (2 * size_t(k_heads) + n_head) * dim;
+    const bool use_conv_fuse = (conv_x && conv_state && conv_w && dim == 128 && !snapshots);
+    static const bool gdn_is_sm75 = [] {
+        int dev = 0, maj = 0, min = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+        if (cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) return false;
+        return maj == 7 && min == 5;
+    }();
+    const bool eff_qkv_f16 = qkv_out_f16 && use_conv_fuse && gdn_is_sm75;
     kernels::GdnMmaArgs args{};
-    args.q = qkv;
-    args.k = qkv + keys;
-    args.v = qkv + 2 * keys;
+    if (eff_qkv_f16) {
+        const __half* const qkv_h = reinterpret_cast<const __half*>(qkv);
+        args.q = reinterpret_cast<const float*>(qkv_h);
+        args.k = reinterpret_cast<const float*>(qkv_h + keys);
+        args.v = reinterpret_cast<const float*>(qkv_h + 2 * keys);
+        args.qkv_is_f16 = true;
+    } else {
+        args.q = qkv;
+        args.k = qkv + keys;
+        args.v = qkv + 2 * keys;
+        args.qkv_is_f16 = false;
+    }
     args.log_decay = alpha;
     args.beta = beta;
     args.state = args.state_out = s;
@@ -6351,16 +6371,25 @@ static bool gdn_mma_step_impl(float* qkv, float* alpha, float* beta, const float
     // Poly's normalization already includes 1/sqrt(dim) in Q.
     args.query_scale = 1.f;
     if (!kernels::gdn_mma_supported(args) || !kernels::gdn_mma_available(dim, n_head, k_heads)) return false;
-    if (conv_x && conv_state && conv_w && dim == 128 && !snapshots) {
+    if (use_conv_fuse) {
         constexpr int kTileR = 64;
         const int total_heads = 2 * k_heads + n_head;
         const int x_ld = conv_in_stride > 0 ? conv_in_stride : (int) row;
+        const dim3 gr(total_heads, (rows + kTileR - 1) / kTileR);
         if (qkv_gate_is_f16) {
-            conv4_silu_gdn_norm_fused_kernel<kTileR, true><<<dim3(total_heads, (rows + kTileR - 1) / kTileR), 128, 0, cs(stream)>>>(
-                conv_x, conv_state, conv_w, qkv, dim, k_heads, (int) row, rows, x_ld, norm_eps);
+            if (eff_qkv_f16)
+                conv4_silu_gdn_norm_fused_kernel<kTileR, true, true><<<gr, 128, 0, cs(stream)>>>(
+                    conv_x, conv_state, conv_w, qkv, dim, k_heads, (int) row, rows, x_ld, norm_eps);
+            else
+                conv4_silu_gdn_norm_fused_kernel<kTileR, true, false><<<gr, 128, 0, cs(stream)>>>(
+                    conv_x, conv_state, conv_w, qkv, dim, k_heads, (int) row, rows, x_ld, norm_eps);
         } else {
-            conv4_silu_gdn_norm_fused_kernel<kTileR, false><<<dim3(total_heads, (rows + kTileR - 1) / kTileR), 128, 0, cs(stream)>>>(
-                conv_x, conv_state, conv_w, qkv, dim, k_heads, (int) row, rows, x_ld, norm_eps);
+            if (eff_qkv_f16)
+                conv4_silu_gdn_norm_fused_kernel<kTileR, false, true><<<gr, 128, 0, cs(stream)>>>(
+                    conv_x, conv_state, conv_w, qkv, dim, k_heads, (int) row, rows, x_ld, norm_eps);
+            else
+                conv4_silu_gdn_norm_fused_kernel<kTileR, false, false><<<gr, 128, 0, cs(stream)>>>(
+                    conv_x, conv_state, conv_w, qkv, dim, k_heads, (int) row, rows, x_ld, norm_eps);
         }
     } else {
         if (conv_x && conv_state && conv_w) {
@@ -6408,11 +6437,12 @@ bool gdn_mma_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt
                           const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
                           float norm_eps, void* stream, bool snapshots, void* out_i8m, bool write_fp32_out,
                           int z_row_stride, const float* conv_x, float* conv_state, const float* conv_w,
-                          int conv_in_stride, void* out_f16, bool qkv_gate_is_f16, bool out_v4_f16) {
+                          int conv_in_stride, void* out_f16, bool qkv_gate_is_f16, bool out_v4_f16,
+                          bool qkv_out_f16) {
     return gdn_mma_step_impl<true>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps,
                                    stream, snapshots, out_i8m, write_fp32_out, z_row_stride,
                                    conv_x, conv_state, conv_w, conv_in_stride, out_f16,
-                                   qkv_gate_is_f16, out_v4_f16);
+                                   qkv_gate_is_f16, out_v4_f16, qkv_out_f16);
 }
 #endif
 
@@ -6564,6 +6594,22 @@ broadcast_streams_f32_scalar_kernel(float* __restrict__ dst, const float* __rest
         }
     }
 }
+__global__ void __launch_bounds__(256)
+broadcast_streams_f16_to_f32_v4_kernel(float* __restrict__ dst, const __half* __restrict__ src,
+                                       int n4_embd, int streams) {
+    const size_t t = (size_t) blockIdx.x;
+    const uint2* const s4 = reinterpret_cast<const uint2*>(src) + t * (size_t) n4_embd;
+    float4* const d4_base = reinterpret_cast<float4*>(dst) + t * (size_t) streams * (size_t) n4_embd;
+    for (int j4 = (int) threadIdx.x; j4 < n4_embd; j4 += 256) {
+        const uint2 h = __ldg(s4 + j4);
+        const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&h.x));
+        const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&h.y));
+        const float4 v = make_float4(f01.x, f01.y, f23.x, f23.y);
+        for (int c = 0; c < streams; ++c) {
+            d4_base[(size_t) c * (size_t) n4_embd + (size_t) j4] = v;
+        }
+    }
+}
 }  // namespace
 
 void broadcast_streams_f32(float* dst, const float* src, int n_embd, int streams, int rows, void* stream) {
@@ -6573,6 +6619,12 @@ void broadcast_streams_f32(float* dst, const float* src, int n_embd, int streams
     } else {
         broadcast_streams_f32_scalar_kernel<<<rows, 256, 0, cs(stream)>>>(dst, src, n_embd, streams);
     }
+}
+
+void broadcast_streams_f16_to_f32(float* dst, const void* src_f16, int n_embd, int streams, int rows, void* stream) {
+    if (rows <= 0 || streams <= 0 || n_embd <= 0) return;
+    broadcast_streams_f16_to_f32_v4_kernel<<<rows, 256, 0, cs(stream)>>>(
+        dst, reinterpret_cast<const __half*>(src_f16), n_embd >> 2, streams);
 }
 
 namespace {

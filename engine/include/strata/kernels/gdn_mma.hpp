@@ -27,6 +27,7 @@ struct GdnMmaArgs {
     int dim = 0, heads = 0, key_heads = 0, rows = 0;
     int64_t qk_row_stride = 0, v_row_stride = 0, gate_row_stride = 0;
     float query_scale = 1.f;
+    bool qkv_is_f16 = false;
 };
 
 // Pure host contract check, without touching device buffers or initializing CUDA.

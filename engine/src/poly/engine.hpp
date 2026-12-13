@@ -917,6 +917,7 @@ protected:
     bool input(int32_t token, int64_t row, float* dst) const;
     void embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) const;
     void embed_rows_1stream(const int32_t* tokens, int64_t pos, int n, float* rows) const;
+    void embed_rows_1stream_f16(const int32_t* tokens, int64_t pos, int n, uint16_t* rows) const;
     void lin(const Dev& w, const float* x, float* y, int n, const void* xq = nullptr, int rows_per_x = 0);
     void lin_half(const Dev& w, const float* x, float* y, int n, const void* x_h, int rows_per_x = 0);
     /// Prompt-path int8 linear product reusing an already quantized i8m buffer (0-ULP identical to Mmq::quantize+mul).
@@ -945,6 +946,7 @@ protected:
     static int pf_m10_fp16tc_mask();
     static int pf_m11_opt_mask();
     static int pf_m13_opt_mask();
+    static int pf_m15_opt_mask();
     /// lin(w1 -> y1) and lin(w2 -> y2) of one input, in one launch where the two are Q8_0 of one shape.
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);
     void lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half = false);

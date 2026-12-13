@@ -13,5 +13,5 @@ bool gdn_mma_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt
                           bool write_fp32_out = true, int z_row_stride = 0,
                           const float* conv_x = nullptr, float* conv_state = nullptr,
                           const float* conv_w = nullptr, int conv_in_stride = 0, void* out_f16 = nullptr,
-                          bool qkv_gate_is_f16 = false, bool out_v4_f16 = false);
+                          bool qkv_gate_is_f16 = false, bool out_v4_f16 = false, bool qkv_out_f16 = false);
 }

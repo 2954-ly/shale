@@ -50,7 +50,8 @@ bool q4_gr_up_gate_mean_i8m_sm75_supported();
 void q4_gr_norm_f16_inj4(float* r, const float* block_out, const float* prev_inject,
                          const float* w_norm, void* xn_f16,
                          const void* w_down_inject_q8_soa, int total_n_out, int hc_lr,
-                         float* inj_part, int n_embd, int hc, int rows, float eps, void* stream);
+                         float* inj_part, int n_embd, int hc, int rows, float eps, void* stream,
+                         bool block_out_is_f16 = false);
 
 /// M11: Coalesced FP16 dequantization of rows [row_start, row_start + n_rows) from a Q8_0 Dual-Plane SoA matrix.
 void q4_q8_soa_dequant_rows_f16(const void* w_soa, int n_in, int total_n_out, int row_start, int n_rows,
