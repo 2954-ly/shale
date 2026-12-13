@@ -233,6 +233,13 @@ __device__ __forceinline__ void i8m_ldsm4(uint32_t (&r)[4], const uint32_t* p) {
                  : "r"((uint32_t) __cvta_generic_to_shared(p)));
 #endif
 }
+__device__ __forceinline__ void i8m_ldsm2(uint32_t (&r)[2], const uint32_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                 : "=r"(r[0]), "=r"(r[1])
+                 : "r"((uint32_t) __cvta_generic_to_shared(p)));
+#endif
+}
 
 #endif
 
@@ -1651,6 +1658,416 @@ int i8m_m2a_mask() {
     return mask;
 }
 
+// Shale v0.4 Milestone 2-B v2: Turing sm_75 dedicated K_STAGE=128 (4 sub-blocks) 2-CTA/SM zero-spill tensor-core kernel.
+// Eliminates the 64 KiB SMEM 1-CTA/SM bottleneck by halving K_STAGE (256 -> 128) and replacing +4-word row padding
+// with 0-padding 3-bit XOR swizzling (I8M128_LD = 32 words = 128 B, 0 bank conflict for STS.128 and ldmatrix.x4/.x2).
+// Single-kb multiply() with ldmatrix.x2 for B + SMEM s_from cuts peak live registers by ~20 regs -> STACK=0, LDL=0, STL=0
+// across all NJ=8/NJ=4 types while preserving exact 0-ULP accumulation order and true 2 CTAs/SM on sm_75!
+//
+// STRATA_PF_I8M_K128 bitmask (default 13 = bit0|bit2|bit3; set =0 to revert to K_STAGE=256 i8m_kernel):
+//   bit 0 (1): Dense K-quants SOA=3 & generic AoS SOA=0 (Q4_K/Q5_K/Q6_K/IQ4_XS, NJ=8)
+//   bit 1 (2): Dense Q8_0 big-N (opt-in; off by default as K256 already saturates 68 SMs)
+//   bit 2 (4): MoE IQ3/IQ2 NJ=8 SOA=1/2 (IQ3_S/IQ3_XXS/IQ2_XXS) + compact task table
+//   bit 3 (8): Dense Q8_0 SOA=4 small-N wave-tail breaker (n_mats==1 && n_out<=512 -> NJ=4 MT=64, 18.8 KiB SMEM)
+int i8m_k128_mask() {
+    static const int mask = [] {
+        const char* v = std::getenv("STRATA_PF_I8M_K128");
+        if (v == nullptr || v[0] == '\0') return 13;
+        const int x = std::atoi(v);
+        return x <= 0 ? 0 : x;
+    }();
+    return mask;
+}
+
+template <int T, int NJ>
+struct I8mSmem128 {
+    static_assert(NJ == 4 || NJ == 8);
+    static constexpr int WR   = 64;
+    static constexpr int MT   = 16 * NJ;
+    static constexpr int LD   = 32;   // 128 bytes/row, 0 padding, 3-bit XOR swizzled on 16B chunks
+    static constexpr int GW   = (!i8_gg_type(T) && i8_grid_words(T) > 4) ? ((i8_grid_words(T) + 3) / 4 * 4) : 0;
+    static constexpr int SG   = i8_sign_type(T) ? 512 : 0;
+    static constexpr bool TWO = i8m_two(T);
+    static constexpr bool MN  = i8_min_type(T);
+    static constexpr bool PK  = MN && !TWO;
+    // Bank-conflict-free LDS strides for 4 sub-blocks/stage (PK uses 10 = 8B aligned for float2 & 0-conflict across g=0..7)
+    static constexpr int LDS    = TWO ? 9 : (PK ? 10 : 4);
+    static constexpr int XQ     = MN ? 4 : 2;
+    static constexpr int XSTR   = (MT / 2) * XQ + 4;
+    static constexpr int o_sg   = GW;
+    static constexpr int o_w    = o_sg + SG;
+    static constexpr int o_x    = o_w + WR * LD;
+    static constexpr int o_ws   = o_x + MT * LD;
+    static constexpr int o_xq   = ((o_ws + WR * LDS) + 3) / 4 * 4;
+    static constexpr int o_from = o_xq + 4 * XSTR;
+    static constexpr int total  = o_from + MT;
+    static constexpr size_t bytes = (size_t) total * 4;
+};
+
+template <int T, int NJ, int SOA_MODE>
+__global__ void __launch_bounds__(256, 2)
+i8m_k128_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_bytes,
+                int n_out, int K,
+                const uint8_t* __restrict__ X, const float* __restrict__ XD,
+                const float* __restrict__ XS, const int32_t* __restrict__ bounds, int ch_per_e,
+                const int32_t* __restrict__ ids, const int32_t* __restrict__ from,
+                const long long* __restrict__ at, float* __restrict__ Y, long long ldy,
+                const uint32_t* __restrict__ tasks = nullptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    using SM = I8mSmem128<T, NJ>;
+    static_assert(SM::bytes <= 32768, "I8mSmem128 must fit <= 32 KiB for 2 CTAs/SM on sm_75");
+    static_assert(!i8m_min16(T), "Q2_K MIN16 uses K_STAGE=256 fallback");
+    constexpr int WR   = 64;
+    constexpr int MT   = SM::MT;
+    constexpr int LD   = SM::LD;
+    constexpr int LDS  = SM::LDS;
+    constexpr int XQ   = SM::XQ;
+    constexpr int XSTR = SM::XSTR;
+    constexpr int NT   = 256;
+    constexpr int NA   = 2;
+    constexpr int CG   = 4;               // (NT / 32) / RG = 8 / 2 (RG = WR / (16 * NA) = 2)
+    constexpr int NJW  = (2 * NJ) / CG;   // 4 (NJ=8) or 2 (NJ=4)
+    constexpr int NX   = MT / 32;         // 4 (NJ=8) or 2 (NJ=4) uint4 loads/thread
+    constexpr int NSC  = MT / 64;         // 2 (NJ=8) or 1 (NJ=4) scale loads/thread
+    constexpr bool TWO     = SM::TWO;
+    constexpr bool HAS_MIN = SM::MN;
+    constexpr bool PK      = SM::PK;
+
+    extern __shared__ uint4 i8m128_dyn[];
+    uint32_t* const smem   = (uint32_t*) i8m128_dyn;
+    uint32_t* const s_grid = smem;
+    uint32_t* const s_sg   = smem + SM::o_sg;
+    uint32_t* const s_w    = smem + SM::o_w;
+    uint32_t* const s_x    = smem + SM::o_x;
+    float* const    s_ws   = (float*) (smem + SM::o_ws);
+    float* const    s_xq   = (float*) (smem + SM::o_xq);
+    int* const      s_from = (int*) (smem + SM::o_from);
+
+    int e, ch;
+    if (tasks) {
+        if (blockIdx.y >= tasks[0]) return;
+        const uint32_t tk = tasks[1 + blockIdx.y];
+        e  = (int) (tk >> 14);
+        ch = (int) (tk & 0x3fffu);
+    } else {
+        e  = blockIdx.y / ch_per_e;
+        ch = blockIdx.y % ch_per_e;
+    }
+    const int c0 = bounds[e] + ch * MT;
+    const int r1 = bounds[e + 1];
+    if (c0 >= r1) return;
+    const int ntok = min(MT, r1 - c0);
+    const int n0   = blockIdx.x * WR;
+    const int tid  = threadIdx.x;
+    const uint8_t* const mat = W + (at ? (size_t) at[e] : (size_t) e * mat_bytes);
+
+    const uint32_t* grid_rd = i8_grid_src<T>();
+    if constexpr (SM::GW > 0) {
+        for (int i = tid; i < i8_grid_words(T); i += NT) s_grid[i] = grid_rd[i];
+        grid_rd = s_grid;
+    }
+    if constexpr (i8_sign_type(T)) {
+        const uint32_t b = (uint32_t) tid;
+        uint32_t sb = b;
+        if constexpr (T != 21 && T != 22) sb = (b & 127u) | (((uint32_t) __popc(b & 127u) & 1u) << 7);
+        uint32_t mlo = 0, mhi = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            mlo |= ((sb >> k) & 1u) ? (0xFFu << (8 * k)) : 0u;
+            mhi |= ((sb >> (4 + k)) & 1u) ? (0xFFu << (8 * k)) : 0u;
+        }
+        *(uint2*) (s_sg + 2 * b) = make_uint2(mlo, mhi);
+    }
+    if (from && tid < MT) {
+        s_from[tid] = (tid < ntok) ? from[c0 + tid] : 0;
+    }
+
+    uint32_t kv[4] = {0, 0, 0, 0};
+    if constexpr (T == 20 || T == 23) {
+        const uint32_t* t = (const uint32_t*) kvalues_iq4nl;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) kv[i] = t[i];
+    }
+
+    // 4 threads per weight row (PER=1 sub-block per thread per K_STAGE=128)
+    const int wr = tid >> 2;
+    const int r0 = tid & 3;
+    const bool w_in = (n0 + wr) < n_out;
+    I8P const blob = I8_GPTR(mat + (size_t) n0 * row_bytes);
+    const uint32_t row_off = (uint32_t) ((size_t) wr * row_bytes);
+
+    // Warp tensor-core geometry: NA=2, RG=2, CG=4
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g    = lane >> 2;
+    const int tg   = lane & 3;
+    const int l7   = lane & 7;
+    const int i0   = (warp & 1) * 32;
+    const int jp   = warp >> 1;
+    const float* const sa = s_ws + (i0 + g) * LDS;
+
+    float acc[NA][NJW][4];
+#pragma unroll
+    for (int a = 0; a < NA; ++a)
+#pragma unroll
+        for (int n = 0; n < NJW; ++n)
+#pragma unroll
+            for (int l = 0; l < 4; ++l) acc[a][n][l] = 0.0f;
+
+    // Staging registers (PER=1 weight sub-block + NX activation uint4s + NSC activation scales)
+    uint32_t wraw[I8M_RAW<T>];
+    uint4 xr[NX];
+    float xdr[NSC];
+    float xsr[HAS_MIN ? NSC : 1];
+
+    const int xc  = tid & 7;
+    const int xr0 = tid >> 3;
+    const int kb_x_stride = K >> 5;
+
+    const auto fetch = [&](int hs) {
+        const int S_ = hs >> 1;
+        const int ib = ((hs & 1) << 2) + r0;
+        if (w_in) {
+            if constexpr ((SOA_MODE == 1 || SOA_MODE == 2) && strata::kernels::moe_soa_type_any(T)) {
+                i8_load_soa<T, SOA_MODE>(mat, n0 + wr, S_, ib, n_out, wraw);
+            } else if constexpr (SOA_MODE == 3 && strata::kernels::dense_soa32_kquant_type(T)) {
+                i8_load_dense_soa32<T>(mat, n0 + wr, S_, ib, K, wraw);
+            } else if constexpr (SOA_MODE == 4 && T == 8) {
+                i8m_q8_soa_load(mat, n0 + wr, n_out, K, S_, ib, wraw);
+            } else if constexpr (T == 8) {
+                i8m_q8_load(blob + row_off, S_, ib, wraw);
+            } else if constexpr (T == 14) {
+                i8m_q6k_load(blob + row_off, S_, ib, wraw);
+            } else if constexpr (T == 23) {
+                i8m_iq4xs_load(blob + row_off, S_, ib, wraw);
+            } else {
+                i8_load<T>(blob, i8_offs<T>(row_off, ib & 3), 2 * S_ + (ib >> 2), wraw);
+            }
+        }
+        const size_t x_k_off = (size_t) hs * 128u + (size_t) xc * 16u;
+#pragma unroll
+        for (int n = 0; n < NX; ++n) {
+            const int tok = 32 * n + xr0;
+            if (tok < ntok) {
+                const int rx = from ? s_from[tok] : (c0 + tok);
+                xr[n] = *(const uint4*) (X + (size_t) rx * (size_t) K + x_k_off);
+            } else {
+                xr[n] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        const size_t s_k_off = (size_t) hs * 4u + (size_t) (tid & 3);
+#pragma unroll
+        for (int c = 0; c < NSC; ++c) {
+            const int tok = (tid + c * NT) >> 2;
+            if (tok < ntok) {
+                const int rs = from ? s_from[tok] : (c0 + tok);
+                const size_t at_s = (size_t) rs * (size_t) kb_x_stride + s_k_off;
+                xdr[c] = XD[at_s];
+                if constexpr (HAS_MIN) xsr[c] = XS[at_s];
+            } else {
+                xdr[c] = 0.0f;
+                if constexpr (HAS_MIN) xsr[c] = 0.0f;
+            }
+        }
+    };
+
+    const auto put = [&](int hs) {
+        const int ib = ((hs & 1) << 2) + r0;
+        uint32_t q[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        float f0 = 0.0f, f1 = 0.0f, mn = 0.0f;
+        if (w_in) {
+            if constexpr (SOA_MODE == 3 && strata::kernels::dense_soa32_kquant_type(T)) {
+                i8_convert_dense_soa32<T>(wraw, ib, kv, q, f0, f1, mn);
+            } else {
+                uint32_t w[I8NW<T>];
+                int m0, m1;
+                float base;
+                i8_pack<T>(wraw, ib, w);
+                i8_convert<T>(w, grid_rd, (const uint2*) s_sg, kv, q, m0, m1, base, ib, &mn);
+                f0 = base * (float) m0;
+                f1 = base * (float) m1;
+            }
+        }
+        const int wr7 = wr & 7;
+        *(uint4*) (s_w + wr * LD + (((2 * r0)     ^ wr7) << 2)) = make_uint4(q[0], q[1], q[2], q[3]);
+        *(uint4*) (s_w + wr * LD + (((2 * r0 + 1) ^ wr7) << 2)) = make_uint4(q[4], q[5], q[6], q[7]);
+        if constexpr (TWO) {
+            s_ws[wr * LDS + 2 * r0]     = f0;
+            s_ws[wr * LDS + 2 * r0 + 1] = f1;
+        } else if constexpr (PK) {
+            s_ws[wr * LDS + 2 * r0]     = f0;
+            s_ws[wr * LDS + 2 * r0 + 1] = mn;
+        } else {
+            s_ws[wr * LDS + r0]         = f0;
+        }
+#pragma unroll
+        for (int n = 0; n < NX; ++n) {
+            const int r = 32 * n + xr0;
+            *(uint4*) (s_x + r * LD + ((xc ^ (r & 7)) << 2)) = xr[n];
+        }
+#pragma unroll
+        for (int c = 0; c < NSC; ++c) {
+            const int i = tid + c * NT;
+            const int tok = i >> 2;
+            const int kb_loc = i & 3;
+            float* const p = s_xq + kb_loc * XSTR + (tok >> 1) * XQ + (tok & 1);
+            p[0] = xdr[c];
+            if constexpr (HAS_MIN) p[2] = xsr[c];
+        }
+    };
+
+    const int a_row_base = (i0 + ((lane >> 3) & 1) * 8 + l7) * LD;
+    const int b_row_base = (8 * jp + l7) * LD;
+    const int a_c_base   = lane >> 4;
+    const int b_c2_base  = (lane >> 3) & 1;
+
+    const auto scales = [&](int kb_loc, int j0, float& x0, float& x1, float& s0, float& s1) {
+        const float* const p = s_xq + kb_loc * XSTR + (j0 / 2 + tg) * XQ;
+        if constexpr (HAS_MIN) {
+            const float4 v = *(const float4*) p;
+            x0 = v.x; x1 = v.y; s0 = v.z; s1 = v.w;
+        } else {
+            const float2 v = *(const float2*) p;
+            x0 = v.x; x1 = v.y; s0 = s1 = 0.0f;
+        }
+    };
+
+    const auto multiply = [&]() {
+        if constexpr (TWO) {
+#pragma unroll
+            for (int kb = 0; kb < 4; ++kb) {
+                uint32_t A[NA][4];
+                float w0[2][NA], w1[2][NA];
+                const int c_off = ((2 * kb + a_c_base) ^ l7) << 2;
+#pragma unroll
+                for (int a = 0; a < NA; ++a) {
+                    i8m_ldsm4(A[a], s_w + a_row_base + 16 * a * LD + c_off);
+                    w0[0][a] = sa[16 * a * LDS + 2 * kb];
+                    w0[1][a] = sa[16 * a * LDS + 2 * kb + 1];
+                    w1[0][a] = sa[(16 * a + 8) * LDS + 2 * kb];
+                    w1[1][a] = sa[(16 * a + 8) * LDS + 2 * kb + 1];
+                }
+                const int bc_off = ((2 * kb + b_c2_base) ^ l7) << 2;
+#pragma unroll
+                for (int n = 0; n < NJW; ++n) {
+                    const int j0 = 8 * (CG * n + jp);
+                    if (j0 >= ntok) break;
+                    uint32_t B[2];
+                    i8m_ldsm2(B, s_x + b_row_base + 8 * CG * n * LD + bc_off);
+                    float xa, xb, s0, s1;
+                    scales(kb, j0, xa, xb, s0, s1);
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+#pragma unroll
+                        for (int a = 0; a < NA; ++a) {
+                            int c[4] = {0, 0, 0, 0};
+                            i8m_mma16(c, A[a][2 * h], A[a][2 * h + 1], B[h]);
+                            acc[a][n][0] = fmaf((float) c[0], w0[h][a] * xa, acc[a][n][0]);
+                            acc[a][n][1] = fmaf((float) c[1], w0[h][a] * xb, acc[a][n][1]);
+                            acc[a][n][2] = fmaf((float) c[2], w1[h][a] * xa, acc[a][n][2]);
+                            acc[a][n][3] = fmaf((float) c[3], w1[h][a] * xb, acc[a][n][3]);
+                        }
+                    }
+                }
+            }
+        } else {
+#pragma unroll
+            for (int kb = 0; kb < 4; ++kb) {
+                uint32_t A[NA][4];
+                float w0[NA], w1[NA], m0[NA], m1[NA];
+                const int c_off = ((2 * kb + a_c_base) ^ l7) << 2;
+#pragma unroll
+                for (int a = 0; a < NA; ++a) {
+                    i8m_ldsm4(A[a], s_w + a_row_base + 16 * a * LD + c_off);
+                    if constexpr (PK) {
+                        const float2 v0 = *(const float2*) (sa + 16 * a * LDS + 2 * kb);
+                        const float2 v1 = *(const float2*) (sa + (16 * a + 8) * LDS + 2 * kb);
+                        w0[a] = v0.x; m0[a] = v0.y;
+                        w1[a] = v1.x; m1[a] = v1.y;
+                    } else {
+                        w0[a] = sa[16 * a * LDS + kb];
+                        w1[a] = sa[(16 * a + 8) * LDS + kb];
+                        m0[a] = m1[a] = 0.0f;
+                    }
+                }
+                const int bc_off = ((2 * kb + b_c2_base) ^ l7) << 2;
+#pragma unroll
+                for (int n = 0; n < NJW; ++n) {
+                    const int j0 = 8 * (CG * n + jp);
+                    if (j0 >= ntok) break;
+                    uint32_t B[2];
+                    i8m_ldsm2(B, s_x + b_row_base + 8 * CG * n * LD + bc_off);
+                    float x0, x1, s0, s1;
+                    scales(kb, j0, x0, x1, s0, s1);
+#pragma unroll
+                    for (int a = 0; a < NA; ++a) {
+                        int c[4] = {0, 0, 0, 0};
+                        i8m_mma32(c, A[a][0], A[a][1], A[a][2], A[a][3], B[0], B[1]);
+                        acc[a][n][0] = fmaf((float) c[0], w0[a] * x0, acc[a][n][0]);
+                        acc[a][n][1] = fmaf((float) c[1], w0[a] * x1, acc[a][n][1]);
+                        acc[a][n][2] = fmaf((float) c[2], w1[a] * x0, acc[a][n][2]);
+                        acc[a][n][3] = fmaf((float) c[3], w1[a] * x1, acc[a][n][3]);
+                        if constexpr (HAS_MIN) {
+                            acc[a][n][0] = fmaf(m0[a], s0, acc[a][n][0]);
+                            acc[a][n][1] = fmaf(m0[a], s1, acc[a][n][1]);
+                            acc[a][n][2] = fmaf(m1[a], s0, acc[a][n][2]);
+                            acc[a][n][3] = fmaf(m1[a], s1, acc[a][n][3]);
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    const int hstages = K >> 7;
+    if (from) __syncthreads();
+    fetch(0);
+    for (int hs = 0; hs < hstages; ++hs) {
+        __syncthreads();
+        put(hs);
+        __syncthreads();
+        if (hs + 1 < hstages) fetch(hs + 1);
+        multiply();
+    }
+
+#pragma unroll
+    for (int n = 0; n < NJW; ++n) {
+        const int j0 = 8 * (CG * n + jp);
+        if (j0 >= ntok) break;
+#pragma unroll
+        for (int l = 0; l < 2; ++l) {
+            const int col = j0 + 2 * tg + l;
+            const int id = (col < ntok) ? (ids ? ids[c0 + col] : c0 + col) : -1;
+            if (id < 0) continue;
+            float* out = Y + (size_t) id * (size_t) ldy;
+#pragma unroll
+            for (int a = 0; a < NA; ++a) {
+                const int ia = n0 + i0 + 16 * a + g;
+                if (ia < n_out) out[ia] = acc[a][n][l];
+                if (ia + 8 < n_out) out[ia + 8] = acc[a][n][2 + l];
+            }
+        }
+    }
+#endif
+}
+
+template <int T, int NJ, int SOA_MODE>
+bool i8m_k128_launch(int dev, dim3 grid, cudaStream_t s, const uint8_t* W, size_t mat_bytes, size_t row_bytes,
+                     int n_out, int K, const uint8_t* X, const float* XD, const float* XS, const int32_t* bounds,
+                     int ch, const int32_t* ids, const int32_t* from, const long long* at, float* Y, long long ldy,
+                     const uint32_t* tasks = nullptr) {
+    constexpr size_t bytes = I8mSmem128<T, NJ>::bytes;
+    static bool attr[64];
+    if (!attr[dev]) {
+        (void) cudaFuncSetAttribute(i8m_k128_kernel<T, NJ, SOA_MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
+        (void) cudaFuncSetAttribute(i8m_k128_kernel<T, NJ, SOA_MODE>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        attr[dev] = true;
+    }
+    i8m_k128_kernel<T, NJ, SOA_MODE><<<grid, 256, bytes, s>>>(W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, ch,
+                                                              ids, from, at, Y, ldy, tasks);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 uint32_t* i8m_task_buf(int dev, size_t need_u32, cudaStream_t s) {
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(s, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) return nullptr;
@@ -1725,6 +2142,44 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
     }();
 #if !defined(__HIPCC__)
     const int m2a = (card.arch == 750) ? i8m_m2a_mask() : 0;
+    const int k128 = (card.arch == 750 && (K % 256) == 0 && wr == 64) ? i8m_k128_mask() : 0;
+    if (k128 != 0 && nj == 8) {
+        auto launch_k128_with_tasks = [&](auto nj_tag) -> bool {
+            constexpr int KNJ = decltype(nj_tag)::value;
+            constexpr int KMT = 16 * KNJ;
+            const long long kch = (max_rows + KMT - 1) / KMT;
+            long long kgy = (long long) n_mats * kch;
+            const uint32_t* ktasks = nullptr;
+            if ((m2a & 4) && n_mats > 1 && kch > 1 && total_rows > 0 && n_mats <= 16384 && kch <= 16383) {
+                const long long upper_tiles = (total_rows / KMT) + n_mats;
+                if (upper_tiles < kgy && upper_tiles <= 65535) {
+                    uint32_t* d_tasks = i8m_task_buf(dev, (size_t) (upper_tiles + 1), s);
+                    if (d_tasks != nullptr) {
+                        i8m_build_tasks_kernel<<<1, 256, 0, s>>>(bounds, n_mats, KMT, d_tasks, (int) upper_tiles);
+                        ktasks = d_tasks;
+                        kgy = upper_tiles;
+                    }
+                }
+            }
+            if (kgy > 65535) return false;
+            const dim3 kgrid((unsigned) ((n_out + 63) / 64), (unsigned) kgy);
+            return i8m_k128_launch<T, KNJ, SOA_MODE>(dev, kgrid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS,
+                                                     bounds, (int) kch, ids, from, at, Y, ldy, ktasks);
+        };
+        constexpr bool kK128DenseK = (SOA_MODE == 3 || SOA_MODE == 0) && (T == 12 || T == 13 || T == 14 || T == 23);
+        constexpr bool kK128Q8     = (SOA_MODE == 4 || SOA_MODE == 0) && T == 8;
+        constexpr bool kK128Moe8   = (SOA_MODE == 1 || SOA_MODE == 2) && (T == 16 || T == 18 || T == 21);
+        if constexpr (kK128DenseK) {
+            if ((k128 & 1) && launch_k128_with_tasks(std::integral_constant<int, 8>{})) return true;
+        } else if constexpr (kK128Q8) {
+            if ((k128 & 8) && n_mats == 1 && n_out <= 512 && max_rows >= 256) {
+                if (launch_k128_with_tasks(std::integral_constant<int, 4>{})) return true;
+            }
+            if ((k128 & 2) && launch_k128_with_tasks(std::integral_constant<int, 8>{})) return true;
+        } else if constexpr (kK128Moe8) {
+            if ((k128 & 4) && launch_k128_with_tasks(std::integral_constant<int, 8>{})) return true;
+        }
+    }
     // Shale v0.4 M2-A (bit 0): Break Turing sm_75 small-N wave-tail stalls (e.g., Q8_0 grid=(5,16)=80 CTAs leaving
     // 56/68 SMs idle on wave 2). Switching to NJ=2 (MT=32, <=32 KiB SMEM) unlocks 2 CTAs/SM & 4x gridY while small
     // weight matrices (n_out <= 512) stay 100% resident in L2.
