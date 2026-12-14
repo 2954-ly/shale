@@ -110,6 +110,7 @@ Qwen4::~Qwen4() {
     basinkv_.reset();
     if (ple_stream_) cudaStreamSynchronize(cs(ple_stream_));
     if (ev_ple_) cudaEventDestroy((cudaEvent_t) ev_ple_);
+    if (ev_ple_used_) cudaEventDestroy((cudaEvent_t) ev_ple_used_);
     if (ple_stream_) cudaStreamDestroy(cs(ple_stream_));
     if (kv_stream_) cudaStreamSynchronize(cs(kv_stream_));
     for (int i = 0; i < 2; ++i) {
@@ -795,6 +796,9 @@ void Qwen4::alloc_caches() {
         cudaEvent_t pev = nullptr;
         ck(cudaEventCreateWithFlags(&pev, cudaEventDisableTiming), "ev_ple");
         ev_ple_ = pev;
+        cudaEvent_t puev = nullptr;
+        ck(cudaEventCreateWithFlags(&puev, cudaEventDisableTiming), "ev_ple_used");
+        ev_ple_used_ = puev;
         start_ple_warmer();
     }
 
@@ -1383,7 +1387,12 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
         ck(cudaEventRecord((cudaEvent_t) ev_ple_, cs(st_)), "ev_ple");
         ple_inflight_ = true;
         ple_wait_needed_ = false;
+        ple_used_pending_ = false;
     } else if (async_stream && ple_stream_) {
+        if (ple_used_pending_ && ev_ple_used_) {
+            ck(cudaStreamWaitEvent(cs(ple_stream_), (cudaEvent_t) ev_ple_used_, 0), "wait ple_used");
+            ple_used_pending_ = false;
+        }
         ck(cudaMemcpyAsync(ple_emb_, h_ple_emb_, bytes, cudaMemcpyHostToDevice, cs(ple_stream_)), "ple h2d");
         ck(cudaEventRecord((cudaEvent_t) ev_ple_, cs(ple_stream_)), "ev_ple");
         ple_inflight_ = true;
@@ -1393,6 +1402,7 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
         ck(cudaEventRecord((cudaEvent_t) ev_ple_, cs(st_)), "ev_ple");
         ple_inflight_ = true;
         ple_wait_needed_ = false;
+        ple_used_pending_ = false;
     }
 }
 
@@ -1410,6 +1420,10 @@ void Qwen4::ple(Block& B, int n) {
         }
     }
     lin_pair(B.ple_key, B.ple_value, ple_emb_, ple_k_, ple_v_, n, nullptr);
+    if (!recording_ && ev_ple_used_) {
+        ck(cudaEventRecord((cudaEvent_t) ev_ple_used_, cs(st_)), "ev_ple_used");
+        ple_used_pending_ = true;
+    }
     q4_ple_gate_norm(ple_k_, ple_v_, r_, fp(B.ple_norm_key), fp(B.ple_norm_query), fp(B.ple_norm_conv),
                      ple_gated_, ple_conv_in_, n_embd_, hc_, n, rms_eps_, st_);
     if (rows_of_) {

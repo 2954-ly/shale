@@ -10067,7 +10067,14 @@ void Engine::run(const int32_t* tokens, int n) {
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row;
     if (!pass_ && streams() > 1 && n >= kStageRows && (pf_m6_opt_mask() & 8)) {
         clear_mq_i8m();
-        const bool embed_f16 = (pf_m15_opt_mask() & 8) && !opt_.dump && (n_embd_ & 3) == 0;
+        bool has_img_in_chunk = false;
+        for (const Image& im : images_) {
+            if (im.at < pos_ + n && im.at + im.n > pos_) {
+                has_img_in_chunk = true;
+                break;
+            }
+        }
+        const bool embed_f16 = (pf_m15_opt_mask() & 8) && !opt_.dump && (n_embd_ & 3) == 0 && !has_img_in_chunk;
         if (embed_f16) {
             uint16_t* const h_r16 = reinterpret_cast<uint16_t*>(h_r_);
             embed_rows_1stream_f16(tokens, pos_, n, h_r16);

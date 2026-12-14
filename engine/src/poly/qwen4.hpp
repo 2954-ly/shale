@@ -304,9 +304,11 @@ private:
     float* h_ple_emb_ = nullptr;   ///< pinned [rows_, ple_dim_]
     void* ple_stream_ = nullptr;
     void* ev_ple_ = nullptr;
+    void* ev_ple_used_ = nullptr;
     int ple_prepared_rows_ = 0;
     bool ple_inflight_ = false;
     bool ple_wait_needed_ = false;
+    bool ple_used_pending_ = false;
     bool gr_deferred_write_ = false;
     std::atomic<bool> ple_warm_stop_{false};
     std::thread ple_warmer_;

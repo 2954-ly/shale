@@ -3408,6 +3408,19 @@ __global__ void conv4_state_kernel(const float* __restrict__ x, float* __restric
     st[2] = d;
 }
 
+__global__ void conv4_state_f16_kernel(const __half* __restrict__ x, float* __restrict__ state, int channels, int rows,
+                                       int in_stride) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    float* st = state + size_t(c) * 3;
+    const size_t x_ld = size_t(in_stride);
+    auto in = [&](int r) { return r >= 0 ? __half2float(__ldg(x + size_t(r) * x_ld + c)) : st[3 + r]; };
+    const float a = in(rows - 3), b = in(rows - 2), d = in(rows - 1);
+    st[0] = a;
+    st[1] = b;
+    st[2] = d;
+}
+
 // The gated delta net's step, in four launches.  A token's queries and keys are normed without the state, its
 // decay and its share of the error are a head's alone, and its output is normed without the tokens after it: all
 // of that is done for every token at once, and only the state's update walks the tokens.
@@ -3480,7 +3493,7 @@ conv4_silu_gdn_norm_fused_kernel(const void* __restrict__ x_raw, float* __restri
         if constexpr (OUT_F16) reinterpret_cast<__half*>(qkv_raw)[dst_idx] = __float2half_rn(act);
         else reinterpret_cast<float*>(qkv_raw)[dst_idx] = act;
     }
-    if (r1 == rows) {
+    if (gridDim.y == 1 && r1 == rows) {
         st[0] = s0;
         st[1] = s1;
         st[2] = s2;
@@ -6390,6 +6403,14 @@ static bool gdn_mma_step_impl(float* qkv, float* alpha, float* beta, const float
             else
                 conv4_silu_gdn_norm_fused_kernel<kTileR, false, false><<<gr, 128, 0, cs(stream)>>>(
                     conv_x, conv_state, conv_w, qkv, dim, k_heads, (int) row, rows, x_ld, norm_eps);
+        }
+        if (gr.y > 1) {
+            if (qkv_gate_is_f16)
+                conv4_state_f16_kernel<<<grid((int) row, 256), 256, 0, cs(stream)>>>(
+                    reinterpret_cast<const __half*>(conv_x), conv_state, (int) row, rows, x_ld);
+            else
+                conv4_state_kernel<<<grid((int) row, 256), 256, 0, cs(stream)>>>(
+                    reinterpret_cast<const float*>(conv_x), conv_state, (int) row, rows, x_ld);
         }
     } else {
         if (conv_x && conv_state && conv_w) {
