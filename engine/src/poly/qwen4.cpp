@@ -1040,6 +1040,7 @@ void Qwen4::reset_call() {
     ple_prepared_rows_ = 0;
     ple_wait_needed_ = false;
     gr_deferred_write_ = false;
+    gr_deferred_moe_persistent_ = false;
     df2_row_off_ = 0;
 }
 
@@ -3043,9 +3044,14 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
 
 void Qwen4::layer_head(Layer& L, int il, int n) {
     Block& B = blocks_[(size_t) il];
-    if (il == lo_) gr_deferred_write_ = false;
+    if (il == lo_) {
+        gr_deferred_write_ = false;
+        gr_deferred_moe_persistent_ = false;
+    }
     const bool deferred = gr_deferred_write_;
     gr_deferred_write_ = false;
+    const bool deferred_moe = std::exchange(gr_deferred_moe_persistent_, false);
+    const bool deferred_moe_det = gr_deferred_moe_det_;
     if (B.has_ple) {
         ple(B, n);
         dbg("ple", il, r_, hc_dim_);
@@ -3075,6 +3081,20 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
             skip_attn_f32 = qkv_ok && idx_ok;
         }
     }
+#endif
+#if !defined(STRATA_GPU_METAL)
+    if (deferred_moe) {
+        auto needs_q8 = [&](const Dev& d) {
+            return d.p && d.type != kTypeF32 && d.type != kTypeBF16 &&
+                   !(mmq_ && n >= kStageRows && Mmq::fits((int) d.type, d.n_out, d.n_in));
+        };
+        const Dev& w_first = B.hc_attn.down_inject.p ? B.hc_attn.down_inject : B.hc_attn.down;
+        const bool q_first = needs_q8(w_first) && (n_embd_ % 32 == 0);
+        q4_moe_persistent_gr_write_norm_quant(r_, fo_, sg_, d_, gr_inj_ffn_, fp(B.hc_attn.norm),
+                                              gr_xn_, q_first ? q8_ : nullptr, n_embd_, hc_, n,
+                                              rms_eps_, deferred_moe_det, st_);
+        gr_finish(B.hc_attn, q_first, xn_, eff_xq, gr_inj_attn_, n, nullptr, false, false, skip_attn_f32);
+    } else
 #endif
     if (deferred) gr_read_after_write(B.hc_attn, r_, fo_, gr_inj_ffn_, xn_, eff_xq, gr_inj_attn_, n, false, skip_attn_f32);
     else gr_read(B.hc_attn, r_, xn_, eff_xq, gr_inj_attn_, n, false, skip_attn_f32);
@@ -3138,6 +3158,17 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
             }
         }
         if (std::exchange(moe_left_persistent_, false)) {
+            const bool can_defer_moe = (q4_gr_v05_mask() & 2) && whole_rec_ && !opt_.dump &&
+                                       il + 1 < hi_ && !blocks_[(size_t) (il + 1)].has_ple &&
+                                       tap_dst == nullptr && n_embd_ == 2048 && hc_ == 4 &&
+                                       n >= 1 && n <= 8 &&
+                                       !(df2_ && df2_active_ && !rows_of_ && !in_step_ &&
+                                         il < (int) df2_tap_slot_.size() && df2_tap_slot_[(size_t) il] >= 0);
+            if (can_defer_moe) {
+                gr_deferred_moe_persistent_ = true;
+                gr_deferred_moe_det_ = moe_left_det_;
+                return;
+            }
             q4_moe_persistent_gr_write(r_, fo_, sg_, d_, gr_inj_ffn_, tap_dst, tap_stride,
                                        n_embd_, hc_, n, moe_left_det_, st_);
         } else {
@@ -3383,25 +3414,37 @@ void Qwen4::router_scores(const Layer& L, int n) {
 
 void Qwen4::moe_shared(const Layer& L, int il, int n) {
 #if !defined(STRATA_GPU_METAL)
-    const Dev* ws[2] = {&L.sh_gate, &L.sh_up};
-    float* ys[2] = {g_, u_};
-    if (!lin_mixed(ws, ys, 2, n)) {
-        if (n >= kStageRows && (pf_m4_fuse_mask() & 4)) {
-            lin_xn_prompt(L.sh_gate, g_, n);
-            lin_xn_prompt(L.sh_up, u_, n);
-        } else {
-            lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, n < kStageRows ? xq_ : nullptr);
-        }
-    }
     const bool q_down = L.sh_down.p && L.sh_down.type != kTypeF32 && L.sh_down.type != kTypeBF16 &&
                         !(mmq_ && n >= kStageRows && Mmq::fits((int) L.sh_down.type, L.sh_down.n_out, L.sh_down.n_in)) &&
                         (n_ff_shexp_ % 32 == 0);
-    if (q_down) {
-        q4_swiglu_clamp_q8_1(g_, u_, q8_, n_ff_shexp_, n, clamp_shexp_[(size_t) il], st_);
+    if (q_down && n >= 1 && n <= 8 && (q4_gr_v05_mask() & 8) && xq_ && gr_q8_cnt_ &&
+        L.sh_gate.p && L.sh_up.p &&
+        (int) L.sh_gate.type == 8 && (int) L.sh_up.type == 8 &&
+        L.sh_gate.soa == 2 && L.sh_up.soa == 2 &&
+        L.sh_gate.scale == 1.0f && L.sh_up.scale == 1.0f &&
+        L.sh_gate.n_in == n_embd_ && L.sh_up.n_in == n_embd_ &&
+        L.sh_gate.n_out == n_ff_shexp_ && L.sh_up.n_out == n_ff_shexp_ &&
+        q4_shexp_q8_soa_swiglu_q8_1(L.sh_gate.p, L.sh_up.p, xq_, h_, q8_, gr_q8_cnt_,
+                                    n_embd_, n_ff_shexp_, n, clamp_shexp_[(size_t) il], st_)) {
         lin(L.sh_down, h_, fo_, n, q8_);
     } else {
-        swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
-        lin(L.sh_down, h_, fo_, n);
+        const Dev* ws[2] = {&L.sh_gate, &L.sh_up};
+        float* ys[2] = {g_, u_};
+        if (!lin_mixed(ws, ys, 2, n)) {
+            if (n >= kStageRows && (pf_m4_fuse_mask() & 4)) {
+                lin_xn_prompt(L.sh_gate, g_, n);
+                lin_xn_prompt(L.sh_up, u_, n);
+            } else {
+                lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, n < kStageRows ? xq_ : nullptr);
+            }
+        }
+        if (q_down) {
+            q4_swiglu_clamp_q8_1(g_, u_, q8_, n_ff_shexp_, n, clamp_shexp_[(size_t) il], st_);
+            lin(L.sh_down, h_, fo_, n, q8_);
+        } else {
+            swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
+            lin(L.sh_down, h_, fo_, n);
+        }
     }
     if (!fuse_sh_gate(L, il, n)) lin(blocks_[(size_t) il].sh_gate_inp, xn_, sg_, n);
     if (!moe_sum_later(n)) {

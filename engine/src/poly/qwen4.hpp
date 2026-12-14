@@ -310,6 +310,8 @@ private:
     bool ple_wait_needed_ = false;
     bool ple_used_pending_ = false;
     bool gr_deferred_write_ = false;
+    bool gr_deferred_moe_persistent_ = false;
+    bool gr_deferred_moe_det_ = false;
     std::atomic<bool> ple_warm_stop_{false};
     std::thread ple_warmer_;
     int prev_b6_rows_ = -1;

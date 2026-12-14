@@ -225,6 +225,23 @@ void q4_moe_combine_gr_write(float* r, const float* fo, const float* sg, const f
                              const float* inject, float* tap_out, int64_t tap_stride,
                              int n_embd, int n_used, int hc, int rows, void* stream);
 
+/// Shale v0.5 D2: control mask for GR/SharedExp kernel fusion (env STRATA_GR_V05, default 15 = all on, 0 = off).
+/// bit0(1): fused single-kernel Q8_0 SoA TC GR Down (eliminates gr_down_tc_epilogue + covers M=1..8)
+/// bit1(2): fused deferred MoE persistent GR write + next-layer GR RMSNorm+Q8_1
+/// bit2(4): multi-CTA float4 vectorized GR gate_mean + Q8_1 (fixes grid=1 bottleneck in MTP/Q4_K GR)
+/// bit3(8): fused SharedExp Q8_0 SoA gate+up+SwiGLU+Q8_1 (eliminates standalone swiglu_clamp_q8_1)
+int q4_gr_v05_mask();
+
+/// Shale v0.5 D2-2: fused persistent MoE finalize + shared expert gate + GR write + next-layer GR RMSNorm (+ Q8_1).
+void q4_moe_persistent_gr_write_norm_quant(float* r, const float* fo, const float* sg, const void* moe_acc,
+                                           const float* prev_inject, const float* w_norm, float* xn, void* xq,
+                                           int n_embd, int hc, int rows, float eps, bool det_int32, void* stream);
+
+/// Shale v0.5 D2-4: fused SharedExp Dual-Plane Q8_0 SoA gate+up GEMV + SwiGLU clamp + Q8_1 quantization.
+bool q4_shexp_q8_soa_swiglu_q8_1(const void* w_gate_soa, const void* w_up_soa, const void* x_q8_1,
+                                 float* h_scratch, void* out_q8_1, unsigned* q8_cnt,
+                                 int n_in, int n_out, int rows, float limit, void* stream);
+
 /// Shale v0.3: fused persistent MoE reduction finalize (DET_INT32 * 2^-20 or FP32) + shared expert gate + GR tail write.
 /// Eliminates the standalone DET_INT32 finalize launch and cuts MoE read traffic by 8x vs q4_moe_combine_gr_write!
 void q4_moe_persistent_gr_write(float* r, const float* fo, const float* sg, const void* moe_acc,
