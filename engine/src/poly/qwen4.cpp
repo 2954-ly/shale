@@ -1959,10 +1959,19 @@ void Qwen4::attn_store(Block& B, int64_t pos, int n, bool kv_proj_done) {
         if (uva_qsa_direct(B)) {
             const int ring = kv_ring();
             const int kv_stride = n_kv_ * head_dim_;
-            store_q8_uva_ring(k_, B.k_codes, B.k_scales, B.d_h_k_codes, B.d_h_k_scales,
-                              kv_stride, pos, at, n, ring, st_, kv_rs_, 0);
-            store_q8_uva_ring(v_, B.v_codes, B.v_scales, B.d_h_v_codes, B.d_h_v_scales,
-                              kv_stride, pos, at, n, ring, st_, kv_rs_, 0);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+            if (q4_d6b_v05_mask() & 1) {
+                store_q8_uva_ring_kv(k_, B.k_codes, B.k_scales, B.d_h_k_codes, B.d_h_k_scales,
+                                     v_, B.v_codes, B.v_scales, B.d_h_v_codes, B.d_h_v_scales,
+                                     kv_stride, pos, at, n, ring, st_, kv_rs_, 0);
+            } else
+#endif
+            {
+                store_q8_uva_ring(k_, B.k_codes, B.k_scales, B.d_h_k_codes, B.d_h_k_scales,
+                                  kv_stride, pos, at, n, ring, st_, kv_rs_, 0);
+                store_q8_uva_ring(v_, B.v_codes, B.v_scales, B.d_h_v_codes, B.d_h_v_scales,
+                                  kv_stride, pos, at, n, ring, st_, kv_rs_, 0);
+            }
             if (!recording_) {
                 if (pos < prefetched_m_) prefetched_il_ = -1;
                 if (pos <= B.h_kv_synced) B.h_kv_synced = std::max(B.h_kv_synced, pos + n);
@@ -2895,6 +2904,14 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
     const uint16_t* kc = q8 ? nullptr : B.keys;
     const uint16_t* vc = q8 ? nullptr : B.vals;
 
+#if !defined(STRATA_GPU_METAL)
+    const bool q_wo = B.wo.p && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
+                      !(mmq_ && n >= kStageRows && Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in)) &&
+                      ((n_head_ * head_dim_) % 32 == 0);
+    const bool want_fdec_q8 = !opt_.dump && q_wo && ((q4_d6b_v05_mask() & 4) != 0) && n < kStageRows;
+    bool q8_wo_done = false;
+#endif
+
     if (use_qsa) {
         head_norm_rope(idx_qraw_, idx_dim_, fp(B.idx_q_norm), idx_q_, idx_dim_, idx_heads_, n_rot_, theta_scale_,
                        first, n, rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
@@ -2915,6 +2932,10 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
             vq8_qsa.h_scales = B.d_h_v_scales;
             qsa_ring = ring;
         }
+#if !defined(STRATA_GPU_METAL)
+        bool all_qsa_fused = want_fdec_q8;
+        const size_t q8_row_b = kernels::native_q8_1_bytes(n_head_ * head_dim_);
+#endif
         for (int off = 0; off < n; off += q_chunk) {
             const int m = std::min(q_chunk, n - off);
             const int hot_margin = std::max(16, n - off);
@@ -2922,10 +2943,23 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
                          idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, at);
             q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                         top_blocks, B.idx_block, pos + off, m, st_, at, qsa_topk_ws_);
+#if !defined(STRATA_GPU_METAL)
+            bool chunk_fused = false;
+            void* const q8_off = want_fdec_q8 ? (void*) ((uint8_t*) q8_ + (size_t) off * q8_row_b) : nullptr;
+            const float* const qg_off = want_fdec_q8 ? (qg_ + (size_t) off * (size_t) n_head_ * (size_t) (2 * head_dim_)) : nullptr;
+            q4_qsa_attend(q_ + (size_t) off * hq, kc, vc, kq8_qsa, vq8_qsa, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                          att_ + (size_t) off * hq, score_, score_floats_, head_dim_, n_head_, n_kv_, m,
+                          attn_scale_, qsa_ring, st_, pos + off, at, hot_margin, q8_off, qg_off, &chunk_fused);
+            if (!chunk_fused) all_qsa_fused = false;
+#else
             q4_qsa_attend(q_ + (size_t) off * hq, kc, vc, kq8_qsa, vq8_qsa, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                           att_ + (size_t) off * hq, score_, score_floats_, head_dim_, n_head_, n_kv_, m,
                           attn_scale_, qsa_ring, st_, pos + off, at, hot_margin);
+#endif
         }
+#if !defined(STRATA_GPU_METAL)
+        q8_wo_done = all_qsa_fused;
+#endif
     } else if (n >= kStageRows) {
         uint16_t* kw = q8 ? (uint16_t*) q8w_ : nullptr;
         uint16_t* vw = q8 ? kw + work_halves_ : nullptr;
@@ -2937,9 +2971,22 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
                                         score_, score_floats_, st_))))
             attend_batch(blas_, q_, kc, vc, pos, n, score_, score_floats_, awork_, att_, head_dim_, n_head_, n_kv_,
                          attn_scale_, st_, 0, 0, false, kq8, vq8, kw, vw, q8 ? work_halves_ : 0);
-    } else if (!(q8 && fdec_q8_int8tc_sm75(q_, kq8, vq8, pos, n, at, at ? eff_room : 0, att_, head_dim_, n_head_, n_kv_,
-                                           attn_scale_, score_, score_floats_, st_, false, nullptr, 0)) &&
-               !(fdec_ && pos >= fdec_from_ &&
+    } else if (q8 && fdec_q8_int8tc_sm75(q_, kq8, vq8, pos, n, at, at ? eff_room : 0,
+#if !defined(STRATA_GPU_METAL)
+                                         want_fdec_q8 ? nullptr : att_,
+#else
+                                         att_,
+#endif
+                                         head_dim_, n_head_, n_kv_, attn_scale_, score_, score_floats_, st_, false,
+                                         nullptr, 0
+#if !defined(STRATA_GPU_METAL)
+                                         , want_fdec_q8 ? q8_ : nullptr, want_fdec_q8 ? qg_ : nullptr
+#endif
+                                         )) {
+#if !defined(STRATA_GPU_METAL)
+        q8_wo_done = want_fdec_q8;
+#endif
+    } else if (!(fdec_ && pos >= fdec_from_ &&
                  (q8 ? fdec_q8(q_, kq8, vq8, pos, n, at, at ? eff_room : 0, att_, head_dim_, n_head_, n_kv_,
                                attn_scale_, score_, score_floats_, st_)
                      : fdec_f16(q_, B.keys, B.vals, pos, n, at, at ? eff_room : 0, att_, head_dim_, n_head_, n_kv_,
@@ -2949,11 +2996,8 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
     }
 
 #if !defined(STRATA_GPU_METAL)
-    const bool q_wo = B.wo.p && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
-                      !(mmq_ && n >= kStageRows && Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in)) &&
-                      ((n_head_ * head_dim_) % 32 == 0);
     if (q_wo) {
-        q4_mul_sigmoid_q8_1(att_, qg_, q8_, head_dim_, n_head_, n, st_);
+        if (!q8_wo_done) q4_mul_sigmoid_q8_1(att_, qg_, q8_, head_dim_, n_head_, n, st_);
         lin(B.wo, att_, ao_, n, q8_);
     } else if ((pf_m10_fp16tc_mask() & 4) && !recording_ && (head_dim_ % 4 == 0) &&
                can_fp16tc_prompt(B.wo, n) && B.wo.n_in == n_head_ * head_dim_) {

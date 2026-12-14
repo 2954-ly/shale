@@ -1108,6 +1108,74 @@ store_q8_uva_ring_kernel(const float* __restrict__ x,
     }
 }
 
+// Shale v0.5 D6-B (bit 0): Fused K+V warp-per-block coalesced Q8_0 write-through to VRAM hot ring + UVA host RAM.
+// 1 warp = 1 32-element block (coalesced 128B FP32 read, warp-shuffle amax, coalesced 128-bit uint4 stores).
+// 0 B SMEM, 0 B STACK, 0 B LOCAL, 100% bitwise identical to 2x store_q8_uva_ring_kernel.
+__global__ void __launch_bounds__(256)
+store_q8_uva_ring_kv_v05_kernel(const float* __restrict__ x_k,
+                                int8_t* __restrict__ k_codes, half* __restrict__ k_scales,
+                                int8_t* __restrict__ h_k_codes, half* __restrict__ h_k_scales,
+                                const float* __restrict__ x_v,
+                                int8_t* __restrict__ v_codes, half* __restrict__ v_scales,
+                                int8_t* __restrict__ h_v_codes, half* __restrict__ h_v_scales,
+                                int n, int rows, int nb, long long pos, const long long* __restrict__ at,
+                                int ring_mask, size_t rs, size_t h_rs) {
+    const int wid = ((int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x) >> 5;
+    const int total_per = nb * rows;
+    if (wid >= (total_per << 1)) return;
+    const int lane = (int) threadIdx.x & 31;
+    const bool is_v = (wid >= total_per);
+    const int gb = is_v ? (wid - total_per) : wid;
+    const int trow = gb / nb;
+    const int blk  = gb - trow * nb;
+
+    const long long raw_row  = (at ? *at : pos) + trow;
+    const long long ring_row = raw_row & (long long) ring_mask;
+
+    const float* const x = is_v ? x_v : x_k;
+    const float val = x[(size_t) trow * (size_t) n + (size_t) (blk * 32 + lane)];
+    float amax = fabsf(val);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    const float d  = amax / 127.0f;
+    const float id = d > 0.f ? 1.0f / d : 0.0f;
+    float qf = rintf(val * id);
+    qf = fminf(fmaxf(qf, -127.0f), 127.0f);
+    const uint32_t qb = (uint32_t) (uint8_t) (int8_t) qf;
+
+    const uint32_t b1 = __shfl_down_sync(0xffffffffu, qb, 1);
+    const uint32_t b2 = __shfl_down_sync(0xffffffffu, qb, 2);
+    const uint32_t b3 = __shfl_down_sync(0xffffffffu, qb, 3);
+    const uint32_t p  = qb | (b1 << 8) | (b2 << 16) | (b3 << 24);
+
+    const int base_l = lane & 16;
+    const uint32_t w0 = __shfl_sync(0xffffffffu, p, base_l + 0);
+    const uint32_t w1 = __shfl_sync(0xffffffffu, p, base_l + 4);
+    const uint32_t w2 = __shfl_sync(0xffffffffu, p, base_l + 8);
+    const uint32_t w3 = __shfl_sync(0xffffffffu, p, base_l + 12);
+
+    if (lane == 0 || lane == 16) {
+        const uint4 v = make_uint4(w0, w1, w2, w3);
+        int8_t* const codes   = is_v ? v_codes   : k_codes;
+        half*   const scales  = is_v ? v_scales  : k_scales;
+        int8_t* const h_codes = is_v ? h_v_codes : h_k_codes;
+        half*   const h_sc    = is_v ? h_v_scales : h_k_scales;
+        const half hd = __float2half(d);
+
+        int8_t* const cr = codes + (size_t) ring_row * rs + (size_t) (blk * 32 + base_l);
+        *reinterpret_cast<uint4*>(cr) = v;
+        if (lane == 0) scales[(size_t) ring_row * (rs >> 5) + blk] = hd;
+
+        if (h_codes && h_sc) {
+            int8_t* const hcr = h_codes + (size_t) raw_row * h_rs + (size_t) (blk * 32 + base_l);
+            *reinterpret_cast<uint4*>(hcr) = v;
+            if (lane == 0) h_sc[(size_t) raw_row * (h_rs >> 5) + blk] = hd;
+        }
+    }
+}
+
 // Q4_0: d = (max value of |x|) / -8; q = clamp(trunc(x/d + 8.5), 0, 15).
 __global__ void store_q4_kernel(const float* __restrict__ x, block_q4_0* __restrict__ out,
                                 int n, int rows, int nb) {
@@ -4413,6 +4481,28 @@ void store_q8_uva_ring(const float* x, int8_t* codes, uint16_t* scales, int8_t* 
     if (!all) return;
     store_q8_uva_ring_kernel<<<grid(all, 256), 256, 0, cs(stream)>>>(
         x, codes, (half*) scales, h_codes, (half*) h_scales,
+        n, rows, nb, (long long) pos, at, ring - 1, rs ? rs : (size_t) n, h_rs ? h_rs : (size_t) n);
+}
+
+void store_q8_uva_ring_kv(const float* x_k, int8_t* k_codes, uint16_t* k_scales, int8_t* h_k_codes, uint16_t* h_k_scales,
+                          const float* x_v, int8_t* v_codes, uint16_t* v_scales, int8_t* h_v_codes, uint16_t* h_v_scales,
+                          int n, int64_t pos, const long long* at, int rows, int ring, void* stream,
+                          size_t rs, size_t h_rs) {
+    if ((n & 31) != 0 || (rs & 31) != 0 || (h_rs & 31) != 0)
+        throw std::invalid_argument("store_q8_uva_ring_kv: n/rs/h_rs must be multiples of 32");
+    if (ring <= 0 || (ring & (ring - 1)) != 0)
+        throw std::invalid_argument("store_q8_uva_ring_kv: ring must be a positive power of 2");
+    const int nb = n >> 5;
+    const size_t total_warps = (size_t) nb * (size_t) rows * 2u;
+    if (!total_warps) return;
+    // Small decode batches: 1 warp/CTA (32 threads) spreads across all 68 SMs (32..256 CTAs).
+    // Larger prefill batches: 8 warps/CTA (256 threads) minimizes CTA scheduling overhead.
+    const unsigned bdim = (total_warps <= 256u) ? 32u : 256u;
+    const unsigned warps_per_blk = bdim >> 5;
+    const unsigned gdim = (unsigned) ((total_warps + warps_per_blk - 1u) / warps_per_blk);
+    store_q8_uva_ring_kv_v05_kernel<<<gdim, bdim, 0, cs(stream)>>>(
+        x_k, k_codes, (half*) k_scales, h_k_codes, (half*) h_k_scales,
+        x_v, v_codes, (half*) v_scales, h_v_codes, (half*) h_v_scales,
         n, rows, nb, (long long) pos, at, ring - 1, rs ? rs : (size_t) n, h_rs ? h_rs : (size_t) n);
 }
 

@@ -147,7 +147,8 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                    float* out, float* part_buf, size_t part_floats,
                    int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
-                   int64_t pos = 0, const long long* at = nullptr, int hot_margin = 16);
+                   int64_t pos = 0, const long long* at = nullptr, int hot_margin = 16,
+                   void* q8_out = nullptr, const float* gate_qg = nullptr, bool* q8_fused_done = nullptr);
 /// P3 QSA-PA: q8_0 -> per-kvh contiguous FP16 pool dequant (cells [0,ncells)) and steps scatter.
 void q4_qsa_pa_dequant(const int8_t* codes, const uint16_t* scales, uint16_t* pool, int n_kv, int dim, int ncells, void* stream);
 void q4_qsa_pa_steps(const int32_t* counts, int32_t* steps, int n, void* stream);
@@ -274,6 +275,12 @@ void q4_moe_combine_gr_write(float* r, const float* fo, const float* sg, const f
 /// bit2(4): multi-CTA float4 vectorized GR gate_mean + Q8_1 (fixes grid=1 bottleneck in MTP/Q4_K GR)
 /// bit3(8): fused SharedExp Q8_0 SoA gate+up+SwiGLU+Q8_1 (eliminates standalone swiglu_clamp_q8_1)
 int q4_gr_v05_mask();
+
+/// Shale v0.5 D6-B: control mask for under-saturated sm_75 decode kernels (env STRATA_D6B_V05, default 7, 0 = off).
+/// bit0(1): fused K+V warp-per-block store_q8_uva_ring_kv
+/// bit1(2): high-occupancy Split-KV for fdec_int8tc (multi_dense & 1tile)
+/// bit2(4): fused fdec_int8tc_reduce + sigmoid gate + Q8_1 quantization
+int q4_d6b_v05_mask();
 
 /// Shale v0.5 D2-2: fused persistent MoE finalize + shared expert gate + GR write + next-layer GR RMSNorm (+ Q8_1).
 void q4_moe_persistent_gr_write_norm_quant(float* r, const float* fo, const float* sg, const void* moe_acc,

@@ -153,6 +153,11 @@ void store_q8_at(const float* x, int8_t* codes, uint16_t* scales, int n, const l
 void store_q8_uva_ring(const float* x, int8_t* codes, uint16_t* scales, int8_t* h_codes, uint16_t* h_scales,
                        int n, int64_t pos, const long long* at, int rows, int ring, void* stream,
                        size_t rs = 0, size_t h_rs = 0);
+/// Shale v0.5 D6-B: Fused K+V warp-per-block coalesced Q8_0 write-through into VRAM hot ring + UVA host RAM.
+void store_q8_uva_ring_kv(const float* x_k, int8_t* k_codes, uint16_t* k_scales, int8_t* h_k_codes, uint16_t* h_k_scales,
+                          const float* x_v, int8_t* v_codes, uint16_t* v_scales, int8_t* h_v_codes, uint16_t* h_v_scales,
+                          int n, int64_t pos, const long long* at, int rows, int ring, void* stream,
+                          size_t rs = 0, size_t h_rs = 0);
 /// store_q8_at() for rows of different sequences: row r into codes[r] and scales[r] at the row at[2 * r] (step()'s
 /// pairs of position and turn).  Each row gets the bits a call of its own gives.  CUDA only.
 struct RowCaches {

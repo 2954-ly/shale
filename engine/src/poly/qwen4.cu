@@ -4070,6 +4070,23 @@ int q4_gr_v05_mask() {
 #endif
 }
 
+int q4_d6b_v05_mask() {
+#if !defined(__HIPCC__)
+    static const int mask = [] {
+        const char* v = std::getenv("STRATA_D6B_V05");
+        if (v != nullptr && v[0] != '\0') return std::atoi(v);
+        int dev = 0, major = 0, minor = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        return (major == 7 && minor == 5) ? 7 : 0;
+    }();
+    return mask;
+#else
+    return 0;
+#endif
+}
+
 void q4_gr_gate_mean_quant(const float* xn, const float* gate, float* mixed, void* mixed_xq,
                            int n_embd, int hc, int rows, void* stream, void* mixed_i8m, bool vec4_sm75) {
     if (rows <= 0) return;
@@ -4266,7 +4283,9 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                    float* out, float* part_buf, size_t part_floats,
                    int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
-                   int64_t pos, const long long* at, int hot_margin) {
+                   int64_t pos, const long long* at, int hot_margin,
+                   void* q8_out, const float* gate_qg, bool* q8_fused_done) {
+    if (q8_fused_done) *q8_fused_done = false;
     if (rows <= 0) return;
     const int G = n_head / n_kv;
     if (dim <= 0 || dim > 256 || (dim % 32) != 0 || G < 1 || G > 16 || n_head % n_kv != 0)
@@ -4274,9 +4293,12 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
     const bool is_q8 = (kq8.codes != nullptr && vq8.codes != nullptr);
     const bool hybrid_uva = is_q8 && kq8.h_codes && kq8.h_scales && vq8.h_codes && vq8.h_scales &&
                             ring > 0 && (ring & (ring - 1)) == 0;
+    const bool fuse_q8 = (q8_out != nullptr) && ((q4_d6b_v05_mask() & 4) != 0);
     if (is_q8 && rows <= 16 && part_buf != nullptr &&
-        fdec_qsa_q8_int8tc_sm75(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, part_buf, part_floats,
-                                dim, n_head, n_kv, rows, scale, ring, stream, pos, at, hot_margin)) {
+        fdec_qsa_q8_int8tc_sm75(q, kq8, vq8, sel_ids, sel_cap, sel_count, fuse_q8 ? nullptr : out, part_buf, part_floats,
+                                dim, n_head, n_kv, rows, scale, ring, stream, pos, at, hot_margin,
+                                fuse_q8 ? q8_out : nullptr, fuse_q8 ? gate_qg : nullptr)) {
+        if (fuse_q8 && q8_fused_done) *q8_fused_done = true;
         launched("q4_qsa_attend_int8tc");
         return;
     }
