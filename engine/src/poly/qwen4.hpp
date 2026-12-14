@@ -93,6 +93,7 @@ protected:
     void begin_step(const int32_t* tokens, int n) override;
     bool defer_begin_step_after_first(int n) const override;
     void on_after_first_part(const int32_t* tokens, int n) override;
+    void on_after_whole_pass() override;
     void on_copy_seq(int from, int to) override;
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
@@ -110,8 +111,8 @@ protected:
 #else
         if (!bell_ && !rows_of_ && !opt_.dump && n >= 1 && n <= 8) {
             if (whole_rec_) return true;
-            return uva_qsa_enabled() && decode_graph_sm75() && all_cached() && all_moe_ids_supported_ &&
-                   n * n_used_ <= card_rows();
+            return uva_qsa_enabled() && decode_graph_sm75() && all_cached() && card_slots_ready() &&
+                   all_moe_ids_supported_ && n * n_used_ <= card_rows();
         }
         return false;
 #endif

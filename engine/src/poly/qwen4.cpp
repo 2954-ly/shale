@@ -1132,6 +1132,15 @@ void Qwen4::on_after_first_part(const int32_t* tokens, int n) {
     ple_prepared_rows_ = n;
 }
 
+void Qwen4::on_after_whole_pass() {
+#if !defined(STRATA_GPU_METAL)
+    if (has_ple_ && runs(ple_layer_) && ev_ple_used_) {
+        ck(cudaEventRecord((cudaEvent_t) ev_ple_used_, cs(st_)), "ev_ple_used");
+        ple_used_pending_ = true;
+    }
+#endif
+}
+
 // ---- Fused Gated Residual ----
 
 bool gemm_f16w_f16tc_sm75(void* blas, const void* w_f16_buf, const float* x_f32, float* y_f32,
@@ -2645,7 +2654,7 @@ bool Qwen4::whole_graphs_only() const {
 bool Qwen4::router_rows_to_host(int n) const {
     if (whole_rec_) return false;
     if (decode_graph_sm75() && !bell_ && !opt_.dump && n < kStageRows && all_cached() &&
-        n * n_used_ <= card_rows() && all_moe_ids_supported_)
+        card_slots_ready() && n * n_used_ <= card_rows() && all_moe_ids_supported_)
         return false;
     return true;
 }
@@ -2992,7 +3001,7 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
                      : fdec_f16(q_, B.keys, B.vals, pos, n, at, at ? eff_room : 0, att_, head_dim_, n_head_, n_kv_,
                                 attn_scale_, score_, score_floats_, st_)))) {
         attend(q_, kc, vc, pos, n, score_, chunk_, att_, head_dim_, n_head_, n_kv_, attn_scale_, st_,
-               0, 0, false, at, at ? eff_room : 0, 0, kq8, vq8, nullptr, score_floats_);
+               0, 0, false, at, at ? eff_room : 0, score_floats_, kq8, vq8, nullptr, score_floats_);
     }
 
 #if !defined(STRATA_GPU_METAL)

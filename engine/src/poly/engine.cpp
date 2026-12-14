@@ -10453,6 +10453,7 @@ void Engine::run(const int32_t* tokens, int n) {
         } else if (rest) {
             run_direct(rest_work);
         }
+        on_after_whole_pass();
         runs_done();
         if (bell_) bell_serve();
         return;

@@ -821,6 +821,8 @@ protected:
     virtual bool defer_begin_step_after_first(int n) const { (void) n; return false; }
     /// Shale v0.5 D4-3: called right after part 0 graph launches and before part 1 launches, overlapping host prep with Layer 0.
     virtual void on_after_first_part(const int32_t* tokens, int n) { (void) tokens; (void) n; }
+    /// Shale v0.5 D4-3 fix: called right after a whole-pass graph (or direct replay) finishes launching on st_.
+    virtual void on_after_whole_pass() {}
     /// Whether layer `il` can participate in a whole-pass CUDA graph for `n` tokens at the current pos_.
     virtual bool layer_fixed_for_whole(int il, int n) const {
         (void) n;
@@ -880,6 +882,14 @@ protected:
     size_t card_state_bytes() const { return state_n_ * sizeof(float) + extra_bytes(); }
     /// Every expert of this engine's layers is in its cache.
     bool all_cached() const { return cached_ == n_moe_ * n_expert_; }
+    /// Whether card-side MoE routing/execution buffers (d_slots_, no --expert-gpu) are allocated.
+    bool card_slots_ready() const {
+#if !defined(STRATA_GPU_METAL)
+        return d_slots_ != nullptr && !ecard_;
+#else
+        return d_slots_ != nullptr;
+#endif
+    }
     /// The rows a call of n tokens leaves in r_, to h (pinned) for the next card's engine, which goes on from them.
     void hand_on(int64_t pos, int n, float* h);
     float* pass_rows(int n);
