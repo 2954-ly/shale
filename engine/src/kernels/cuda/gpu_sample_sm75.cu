@@ -62,17 +62,28 @@ gpu_sample_penalty_kernel(float* __restrict__ logits, int n_vocab, int n_rows,
 }
 
 // Pass 1: per-block max reduction across n_vocab (float4 coalesced) + reset per-row counters & histogram.
+// Optional Shale v0.5 D4-2: block (0,0) copies GpuSampleExecParams from mapped pinned host memory into d_ep,
+// eliminating the 88-byte cudaMemcpyAsync node (and its ~12 us compute->copy->compute stall) in the tail graph.
 // Grid = (64, n_rows), Block = 256.
 __global__ void __launch_bounds__(256, 4)
 gpu_sample_row_max_kernel(const float* __restrict__ logits, int n_vocab,
                           float* __restrict__ blk_max, int32_t* __restrict__ cand_cnt,
-                          int32_t* __restrict__ hist, float* __restrict__ sum_exp) {
+                          int32_t* __restrict__ hist, float* __restrict__ sum_exp,
+                          GpuSampleExecParams* __restrict__ d_ep = nullptr,
+                          const GpuSampleExecParams* __restrict__ h_ep = nullptr) {
     const int row = int(blockIdx.y);
     const int blk = int(blockIdx.x);
     const int tid = int(threadIdx.x);
     const float* row_p = logits + size_t(row) * size_t(n_vocab);
 
     if (blk == 0) {
+        if (row == 0 && d_ep != nullptr && h_ep != nullptr) {
+            constexpr int kWords = int(sizeof(GpuSampleExecParams) / sizeof(uint32_t));
+            static_assert(sizeof(GpuSampleExecParams) % sizeof(uint32_t) == 0, "GpuSampleExecParams must be 4-byte aligned");
+            if (tid < kWords) {
+                reinterpret_cast<uint32_t*>(d_ep)[tid] = reinterpret_cast<const uint32_t*>(h_ep)[tid];
+            }
+        }
         if (tid == 0) {
             cand_cnt[row] = 0;
             sum_exp[row]  = 0.0f;
@@ -523,9 +534,9 @@ bool gpu_sample_sm75_init(GpuSampleState* st, int max_rows) {
     if (cudaMalloc(&st->d_draft_slots, size_t(kSpecMaxSlots) * sizeof(DraftDistSlot)) != cudaSuccess) return fail();
     if (cudaMalloc(&st->d_draft_spec,  sizeof(DraftSpecParams)) != cudaSuccess) return fail();
     if (cudaMalloc(&st->d_exec_params, sizeof(GpuSampleExecParams)) != cudaSuccess) return fail();
-    if (cudaHostAlloc(&st->h_sampled,     size_t(max_rows) * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) return fail();
-    if (cudaHostAlloc(&st->h_draft_spec,  sizeof(DraftSpecParams), cudaHostAllocDefault) != cudaSuccess) return fail();
-    if (cudaHostAlloc(&st->h_exec_params, sizeof(GpuSampleExecParams), cudaHostAllocDefault) != cudaSuccess) return fail();
+    if (cudaHostAlloc(&st->h_sampled,     size_t(max_rows) * sizeof(int32_t), cudaHostAllocMapped) != cudaSuccess) return fail();
+    if (cudaHostAlloc(&st->h_draft_spec,  sizeof(DraftSpecParams), cudaHostAllocMapped) != cudaSuccess) return fail();
+    if (cudaHostAlloc(&st->h_exec_params, sizeof(GpuSampleExecParams), cudaHostAllocMapped) != cudaSuccess) return fail();
     *st->h_draft_spec  = DraftSpecParams{};
     *st->h_exec_params = GpuSampleExecParams{};
     (void) cudaMemset(st->d_draft_spec,  0, sizeof(DraftSpecParams));
@@ -571,17 +582,30 @@ void gpu_sample_sm75_set_exec_params(GpuSampleState* st, const GpuSampleParams& 
     *st->h_exec_params = ep;
 }
 
+static bool gpu_sample_d4_inline_ep_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_D4_V05");
+        if (v != nullptr && v[0] != '\0') return (std::atoi(v) & 2) != 0;
+        return true;
+    }();
+    return on;
+}
+
 bool gpu_sample_sm75_launch_graphed(GpuSampleState* st, float* d_logits, int n_vocab, int n_rows, void* stream) {
     if (!st || !st->ready || !d_logits || !st->d_exec_params || !st->h_exec_params ||
         n_vocab <= 0 || n_rows <= 0 || n_rows > st->max_rows)
         return false;
     const cudaStream_t cs = static_cast<cudaStream_t>(stream);
-    if (cudaMemcpyAsync(st->d_exec_params, st->h_exec_params, sizeof(GpuSampleExecParams),
-                        cudaMemcpyHostToDevice, cs) != cudaSuccess) return false;
+    const bool inline_ep = gpu_sample_d4_inline_ep_on();
+    if (!inline_ep) {
+        if (cudaMemcpyAsync(st->d_exec_params, st->h_exec_params, sizeof(GpuSampleExecParams),
+                            cudaMemcpyHostToDevice, cs) != cudaSuccess) return false;
+    }
 
     const dim3 grid_scan{static_cast<unsigned>(kGridBlocks), static_cast<unsigned>(n_rows), 1u};
     gpu_sample_row_max_kernel<<<grid_scan, 256, 0, cs>>>(
-        d_logits, n_vocab, st->d_blk_max, st->d_cand_cnt, st->d_hist, st->d_sum_exp);
+        d_logits, n_vocab, st->d_blk_max, st->d_cand_cnt, st->d_hist, st->d_sum_exp,
+        inline_ep ? st->d_exec_params : nullptr, inline_ep ? st->h_exec_params : nullptr);
     gpu_sample_filter_kernel<<<grid_scan, 256, 0, cs>>>(
         d_logits, n_vocab, st->d_blk_max, st->d_cand_val, st->d_cand_id,
         st->d_cand_cnt, st->d_hist, st->d_sum_exp, st->d_exec_params);

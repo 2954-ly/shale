@@ -939,6 +939,8 @@ void Qwen4::alloc_caches() {
         d_gdn_s_ptrs_[0] = (float**) dmalloc((size_t) n_gdn_ * sizeof(float*), "GDN bank0 ptrs");
         d_gdn_s_ptrs_[1] = (float**) dmalloc((size_t) n_gdn_ * sizeof(float*), "GDN bank1 ptrs");
         d_small_dst_ptrs_ = (float**) dmalloc((size_t) (1 + n_gdn_) * sizeof(float*), "GDN small dst ptrs");
+        d_gdn_bank_ = (int*) dmalloc(sizeof(int), "GDN active bank flag");
+        zero_vram(d_gdn_bank_, sizeof(int));
         ck(cudaMemcpy(d_gdn_s_ptrs_[0], h_s0.data(), (size_t) n_gdn_ * sizeof(float*), cudaMemcpyHostToDevice), "gdn s0 ptrs");
         ck(cudaMemcpy(d_gdn_s_ptrs_[1], h_s1.data(), (size_t) n_gdn_ * sizeof(float*), cudaMemcpyHostToDevice), "gdn s1 ptrs");
         ck(cudaMemcpy(d_small_dst_ptrs_, h_small.data(), (size_t) (1 + n_gdn_) * sizeof(float*), cudaMemcpyHostToDevice), "gdn small ptrs");
@@ -1106,6 +1108,27 @@ void Qwen4::begin_step(const int32_t* tokens, int n) {
     if (df2_ && df2_active_ && df2_pending_n_ > 0 && !df2_in_replay_) flush_df2_pending();
     if (!has_ple_ || !runs(ple_layer_)) return;
     prepare_ple(tokens, n, n >= kStageRows, n < kStageRows);
+    ple_prepared_rows_ = n;
+}
+
+bool Qwen4::defer_begin_step_after_first(int n) const {
+#if defined(STRATA_GPU_METAL)
+    (void) n;
+    return false;
+#else
+    return (q4_d4_v05_mask() & 4) && has_ple_ && runs(ple_layer_) && ple_layer_ == 1 &&
+           lo_ == 0 && n < kStageRows && !rows_of_ && !opt_.dump && (windowed_ || eval_wants_logits_);
+#endif
+}
+
+void Qwen4::on_after_first_part(const int32_t* tokens, int n) {
+    if (df2_ && df2_active_ && df2_pending_n_ > 0 && !df2_in_replay_) flush_df2_pending();
+    if (!has_ple_ || !runs(ple_layer_)) return;
+    prepare_ple(tokens, n, /*async_stream=*/true, /*direct_metal=*/false);
+    if (ple_wait_needed_) {
+        ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_ple_, 0), "wait ple");
+        ple_wait_needed_ = false;
+    }
     ple_prepared_rows_ = n;
 }
 
@@ -1427,13 +1450,7 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
     }
 
     const size_t bytes = (size_t) n * (size_t) ple_dim_ * sizeof(float);
-    if (n < kStageRows) {
-        copy2(h_ple_emb_, ple_emb_, n * ple_dim_, nullptr, nullptr, 0, st_);
-        ck(cudaEventRecord((cudaEvent_t) ev_ple_, cs(st_)), "ev_ple");
-        ple_inflight_ = true;
-        ple_wait_needed_ = false;
-        ple_used_pending_ = false;
-    } else if (async_stream && ple_stream_) {
+    if (async_stream && ple_stream_) {
         if (ple_used_pending_ && ev_ple_used_) {
             ck(cudaStreamWaitEvent(cs(ple_stream_), (cudaEvent_t) ev_ple_used_, 0), "wait ple_used");
             ple_used_pending_ = false;
@@ -1442,6 +1459,12 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
         ck(cudaEventRecord((cudaEvent_t) ev_ple_, cs(ple_stream_)), "ev_ple");
         ple_inflight_ = true;
         ple_wait_needed_ = true;
+    } else if (n < kStageRows) {
+        copy2(h_ple_emb_, ple_emb_, n * ple_dim_, nullptr, nullptr, 0, st_);
+        ck(cudaEventRecord((cudaEvent_t) ev_ple_, cs(st_)), "ev_ple");
+        ple_inflight_ = true;
+        ple_wait_needed_ = false;
+        ple_used_pending_ = false;
     } else {
         ck(cudaMemcpyAsync(ple_emb_, h_ple_emb_, bytes, cudaMemcpyHostToDevice, cs(st_)), "ple h2d");
         ck(cudaEventRecord((cudaEvent_t) ev_ple_, cs(st_)), "ev_ple");
@@ -1618,24 +1641,39 @@ void Qwen4::gdn(Block& B, int n) {
                           !(mmq_ && n >= kStageRows && Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in)) &&
                           (d_inner_ % 32 == 0);
         if (gdn_pp_active_ && B.gdn_idx >= 0 && n <= gdn_pp_max_win_) {
+            const bool use_ind = (q4_d4_v05_mask() & 1) && d_gdn_bank_ != nullptr;
             if (windowed_ && n > 1) {
-                const int b_in = gdn_active_bank_;
-                const int b_out = 1 - b_in;
                 const size_t past_n = size_t(3) * (size_t) conv_dim_;
                 float* qkv_log_g = gdn_qkv_log_ + (size_t) B.gdn_idx * (size_t) gdn_pp_max_win_ * (size_t) conv_dim_;
                 float* alpha_log_g = gdn_alpha_log_ + (size_t) B.gdn_idx * (size_t) gdn_pp_max_win_ * (size_t) v_heads_;
                 float* beta_log_g = gdn_beta_log_ + (size_t) B.gdn_idx * (size_t) gdn_pp_max_win_ * (size_t) v_heads_;
                 float* snap_past_g = gdn_small_snap_ + small_snap_ple_n_ + (size_t) B.gdn_idx * past_n;
                 const unsigned snaps_past = (1u << (n - 1)) - 1u;
-                q4_gdn_decode_fused_pp(qkv_gate_, beta_alpha_, fp(B.conv), B.past, qkv_log_g, alpha_log_g, beta_log_g,
-                                       fp(B.dt), fp(B.a), (b_in == 0) ? B.s : B.s_alt, (b_out == 0) ? B.s : B.s_alt,
-                                       fp(B.o_norm), gated_, q_wo ? q8_ : nullptr, s_dim_, v_heads_, k_heads_, n,
-                                       rms_eps_, st_, snap_past_g, small_snap_stride_, snaps_past);
+                if (use_ind) {
+                    q4_gdn_decode_fused_pp_ind(qkv_gate_, beta_alpha_, fp(B.conv), B.past, qkv_log_g, alpha_log_g, beta_log_g,
+                                               fp(B.dt), fp(B.a), B.s, B.s_alt, d_gdn_bank_, true,
+                                               fp(B.o_norm), gated_, q_wo ? q8_ : nullptr, s_dim_, v_heads_, k_heads_, n,
+                                               rms_eps_, st_, snap_past_g, small_snap_stride_, snaps_past);
+                } else {
+                    const int b_in = gdn_active_bank_;
+                    const int b_out = 1 - b_in;
+                    q4_gdn_decode_fused_pp(qkv_gate_, beta_alpha_, fp(B.conv), B.past, qkv_log_g, alpha_log_g, beta_log_g,
+                                           fp(B.dt), fp(B.a), (b_in == 0) ? B.s : B.s_alt, (b_out == 0) ? B.s : B.s_alt,
+                                           fp(B.o_norm), gated_, q_wo ? q8_ : nullptr, s_dim_, v_heads_, k_heads_, n,
+                                           rms_eps_, st_, snap_past_g, small_snap_stride_, snaps_past);
+                }
             } else {
-                float* s_cur = (gdn_active_bank_ == 0) ? B.s : B.s_alt;
-                q4_gdn_decode_fused_pp(qkv_gate_, beta_alpha_, fp(B.conv), B.past, qkv_, alpha_, beta_,
-                                       fp(B.dt), fp(B.a), s_cur, s_cur, fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
-                                       s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, nullptr, 0, 0u);
+                if (use_ind) {
+                    q4_gdn_decode_fused_pp_ind(qkv_gate_, beta_alpha_, fp(B.conv), B.past, qkv_, alpha_, beta_,
+                                               fp(B.dt), fp(B.a), B.s, B.s_alt, d_gdn_bank_, false,
+                                               fp(B.o_norm), gated_, q_wo ? q8_ : nullptr, s_dim_, v_heads_, k_heads_, n,
+                                               rms_eps_, st_, nullptr, 0, 0u);
+                } else {
+                    float* s_cur = (gdn_active_bank_ == 0) ? B.s : B.s_alt;
+                    q4_gdn_decode_fused_pp(qkv_gate_, beta_alpha_, fp(B.conv), B.past, qkv_, alpha_, beta_,
+                                           fp(B.dt), fp(B.a), s_cur, s_cur, fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
+                                           s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, nullptr, 0, 0u);
+                }
             }
             lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
             return;
@@ -2526,6 +2564,7 @@ int Qwen4::head_key(int il, int n) const {
     if (blocks_[(size_t) il].gdn) {
         if (gdn_pp_active_) {
             const int is_win = (windowed_ && n > 1 && n <= gdn_pp_max_win_) ? 2 : 0;
+            if ((q4_d4_v05_mask() & 1) && d_gdn_bank_ != nullptr) return is_win;
             return is_win | gdn_active_bank_;
         }
         return 0;
@@ -3387,6 +3426,7 @@ bool Qwen4::on_keep_fast(int n, int win) {
     if (win <= 1) return true;
     if (n == win) {
         gdn_active_bank_ = 1 - gdn_active_bank_;
+        if ((q4_d4_v05_mask() & 1) && d_gdn_bank_) q4_set_i32(d_gdn_bank_, gdn_active_bank_, st_);
         return true;
     }
     const size_t past_n = size_t(3) * (size_t) conv_dim_;
@@ -3404,10 +3444,12 @@ void Qwen4::on_state_barrier() {
     const size_t s_n = (size_t) v_heads_ * (size_t) s_dim_ * (size_t) s_dim_;
     q4_gdn_copy_bank(d_gdn_s_ptrs_[0], d_gdn_s_ptrs_[1], n_gdn_, s_n, st_);
     gdn_active_bank_ = 0;
+    if ((q4_d4_v05_mask() & 1) && d_gdn_bank_) q4_set_i32(d_gdn_bank_, 0, st_);
 }
 
 void Qwen4::on_reset() {
     gdn_active_bank_ = 0;
+    if (gdn_pp_active_ && (q4_d4_v05_mask() & 1) && d_gdn_bank_) q4_set_i32(d_gdn_bank_, 0, st_);
     for (Block& B : blocks_) {
         B.h_kv_synced = 0;
         B.ring_wrapped = false;
@@ -3821,6 +3863,7 @@ void Qwen4::save_extra_layer(int il, int64_t pos, uint8_t* dst) {
 
 void Qwen4::load_extra(const uint8_t* src, int64_t pos) {
     gdn_active_bank_ = 0;
+    if (gdn_pp_active_ && (q4_d4_v05_mask() & 1) && d_gdn_bank_) q4_set_i32(d_gdn_bank_, 0, st_);
     if (has_ple_ && runs(ple_layer_)) {
         const int n_prev = ple_ngram_ - 1;
         int32_t prev[8];

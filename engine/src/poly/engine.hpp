@@ -813,6 +813,10 @@ protected:
     /// Above 0: a call's whole pass (run()) is recorded as two graphs, the first of this many layers' runs, so that
     /// the card starts on it while the host launches the second.
     virtual int whole_first_layers() const { return 0; }
+    /// Shale v0.5 D4-3: true if begin_step() (e.g. PLE host lookup) can be deferred until after part 0 launches.
+    virtual bool defer_begin_step_after_first(int n) const { (void) n; return false; }
+    /// Shale v0.5 D4-3: called right after part 0 graph launches and before part 1 launches, overlapping host prep with Layer 0.
+    virtual void on_after_first_part(const int32_t* tokens, int n) { (void) tokens; (void) n; }
     /// Whether layer `il` can participate in a whole-pass CUDA graph for `n` tokens at the current pos_.
     virtual bool layer_fixed_for_whole(int il, int n) const {
         (void) n;

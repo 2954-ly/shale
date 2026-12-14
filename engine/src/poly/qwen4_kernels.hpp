@@ -171,6 +171,25 @@ void q4_split_2d(const float* in, float* out_a, float* out_b, int na, int nb, in
 /// Shale v0.5 D3: GDN zero-snapshot ping-pong + lightweight replay switch (env STRATA_GDN_V05, default 1 on sm_75, 0 = off).
 bool q4_gdn_v05_enabled();
 
+/// Shale v0.5 D4: host-GPU bubble & graph overhead control mask (env STRATA_D4_V05, default 15 on CUDA, 0 = off).
+/// bit0(1): single-graph indirect GDN ping-pong bank swap (reclaims ~150 MiB VRAM + 28 ms capture)
+/// bit1(2): 1x embed float4 broadcast + fused at_ copy + zero-memcpy gpu_sample tail
+/// bit2(4): first-layer-first whole graph split (hides PLE lookup + 39-layer GraphLaunch behind Layer 0)
+/// bit3(8): cudaDeviceScheduleSpin low-latency sync when cpu_share == 0
+int q4_d4_v05_mask();
+
+/// Shale v0.5 D4-1: stream-ordered 1-int device write (0-spill, compute-engine safe).
+void q4_set_i32(int* dst, int val, void* stream);
+
+/// Shale v0.5 D4-1: Single-graph indirect ping-pong fused GDN decode (reads bank from *d_bank).
+void q4_gdn_decode_fused_pp_ind(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                                float* past, float* qkv_log, float* alpha_log, float* beta_log,
+                                const float* dt, const float* a, float* s_bank0, float* s_bank1,
+                                const int* d_bank, bool windowed_swap,
+                                const float* o_norm, float* out, void* out_xq, int s_dim, int v_heads,
+                                int k_heads, int rows, float eps, void* stream, float* snap_past,
+                                size_t past_stride, unsigned snaps_past);
+
 /// Shale v0.5 D3: Zero-snapshot ping-pong fused GDN decode (reads s_in, writes s_out, zero state snapshots).
 void q4_gdn_decode_fused_pp(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
                             float* past, float* qkv_log, float* alpha_log, float* beta_log,

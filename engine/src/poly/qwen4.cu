@@ -2205,6 +2205,81 @@ q4_gdn_state_reg_kernel(const float* qkv, const float* decay,
     for (int k = 0; k < PER; ++k) col[lane + k * WARP] = c[k];
 }
 
+// Shale v0.5 D4-1: Stream-ordered 1-int device write (no copy-engine switch, 0 spills).
+__global__ void __launch_bounds__(32)
+q4_set_i32_kernel(int* __restrict__ dst, int val) {
+    if (threadIdx.x == 0) *dst = val;
+}
+
+// Shale v0.5 D4-1: Single-graph indirect ping-pong GDN state update.
+// Reads active bank index (0 or 1) from device memory *d_bank so ONE CUDA graph covers both ping-pong banks!
+template <int PER>
+__global__ void __launch_bounds__(128)
+q4_gdn_state_reg_pp_ind_kernel(const float* __restrict__ qkv, const float* __restrict__ decay,
+                               const float* __restrict__ share, float* s_bank0, float* s_bank1,
+                               const int* __restrict__ d_bank, int windowed_swap,
+                               float* __restrict__ out, int dim, int n_head, int k_heads, int rows) {
+    pdl_trigger();
+    pdl_wait();
+    const int b_in = *d_bank;
+    const float* s_in = b_in ? s_bank1 : s_bank0;
+    float* s_out = (windowed_swap ? (b_in ? s_bank0 : s_bank1) : (b_in ? s_bank1 : s_bank0));
+
+    const int per_head = dim / int(blockDim.x / WARP);
+    const int h = (int) blockIdx.x / per_head, hk = h % k_heads;
+    const int j = ((int) blockIdx.x % per_head) * int(blockDim.x / WARP) + int(threadIdx.x / WARP);
+    const int lane = (int) threadIdx.x & (WARP - 1);
+    if (j >= dim) return;
+    const size_t keys = (size_t) dim * (size_t) k_heads;
+    const size_t d_inner = (size_t) dim * (size_t) n_head;
+    const size_t row_n = 2 * keys + d_inner;
+    const size_t mine = ((size_t) h * (size_t) dim + (size_t) j) * (size_t) dim;
+    const float* col_in = s_in + mine;
+    float* col_out = s_out + mine;
+    float c[PER];
+#pragma unroll
+    for (int k = 0; k < PER; ++k) c[k] = col_in[lane + k * WARP];
+
+    float qa[PER], ka[PER], va = 0.0f, da = 0.0f, sa = 0.0f;
+    auto fetch = [&](int row, float* q, float* kk, float& v, float& dc, float& sh) {
+        const float* x = qkv + (size_t) row * row_n;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            q[k] = x[(size_t) hk * (size_t) dim + lane + k * WARP];
+            kk[k] = x[keys + (size_t) hk * (size_t) dim + lane + k * WARP];
+        }
+        v = x[2 * keys + (size_t) h * (size_t) dim + j];
+        dc = decay[(size_t) row * (size_t) n_head + h];
+        sh = share[(size_t) row * (size_t) n_head + h];
+    };
+    if (rows > 0) fetch(0, qa, ka, va, da, sa);
+    for (int row = 0; row < rows; ++row) {
+        float qb[PER], kb[PER], vb = 0.0f, db = 0.0f, sb = 0.0f;
+        if (row + 1 < rows) fetch(row + 1, qb, kb, vb, db, sb);
+        float sk = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) sk = fmaf(da * c[k], ka[k], sk);
+        sk = warp_sum(sk);
+        const float delta = (va - sk) * sa;
+        float o = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const float nv = fmaf(da, c[k], ka[k] * delta);
+            c[k] = nv;
+            o = fmaf(nv, qa[k], o);
+        }
+        o = warp_sum(o);
+        if (lane == 0) out[(size_t) row * d_inner + (size_t) h * (size_t) dim + j] = o;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) qa[k] = qb[k], ka[k] = kb[k];
+        va = vb;
+        da = db;
+        sa = sb;
+    }
+#pragma unroll
+    for (int k = 0; k < PER; ++k) col_out[lane + k * WARP] = c[k];
+}
+
 // Shale v0.5 D3: Zero-snapshot ping-pong GDN state update (reads s_in, writes s_out; safe when s_in == s_out).
 // Eliminates up to 252 MB/round of write-only snapshot traffic in the inner loop (0-ULP identical recurrence!).
 template <int PER>
@@ -4342,6 +4417,61 @@ bool q4_gdn_v05_enabled() {
 #else
     return false;
 #endif
+}
+
+int q4_d4_v05_mask() {
+#if !defined(__HIPCC__)
+    static const int mask = [] {
+        const char* v = std::getenv("STRATA_D4_V05");
+        if (v != nullptr && v[0] != '\0') return std::atoi(v);
+        return 15;
+    }();
+    return mask;
+#else
+    return 0;
+#endif
+}
+
+void q4_set_i32(int* dst, int val, void* stream) {
+    if (!dst) return;
+    q4_set_i32_kernel<<<1, 32, 0, cs(stream)>>>(dst, val);
+    launched("q4_set_i32");
+}
+
+void q4_gdn_decode_fused_pp_ind(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                                float* past, float* qkv_log, float* alpha_log, float* beta_log,
+                                const float* dt, const float* a, float* s_bank0, float* s_bank1,
+                                const int* d_bank, bool windowed_swap,
+                                const float* o_norm, float* out, void* out_xq, int s_dim, int v_heads,
+                                int k_heads, int rows, float eps, void* stream, float* snap_past,
+                                size_t past_stride, unsigned snaps_past) {
+    if (rows <= 0) return;
+    if (s_dim != 128)
+        throw std::invalid_argument("q4_gdn_decode_fused_pp_ind: requires s_dim == 128");
+    const int conv_heads = 2 * k_heads + v_heads;
+    const int conv_dim = conv_heads * s_dim;
+    const unsigned sn_p = snap_past ? snaps_past : 0u;
+
+    launch_pdl(q4_gdn_conv_l2_gates_kernel, dim3(conv_heads + 1), dim3(s_dim), 0, cs(stream),
+               qkv_gate, beta_alpha, conv_w, past, qkv_log, alpha_log, beta_log, dt, a,
+               s_dim, k_heads, v_heads, rows, eps, snap_past, past_stride, sn_p);
+    launched("q4_gdn_conv_l2_gates");
+
+    const int columns = std::min(s_dim, 128 / WARP);
+    const int blocks = v_heads * ((s_dim + columns - 1) / columns);
+    const int threads = columns * WARP;
+    launch_pdl(q4_gdn_state_reg_pp_ind_kernel<4>, dim3(blocks), dim3(threads), 0, cs(stream),
+               qkv_log, alpha_log, beta_log, s_bank0, s_bank1, d_bank, windowed_swap ? 1 : 0,
+               out, s_dim, v_heads, k_heads, rows);
+    launched("q4_gdn_state_reg_pp_ind");
+
+    if (out_xq)
+        launch_pdl(q4_gdn_out_sigmoid_quant_kernel<true>, dim3(rows * v_heads), dim3(s_dim), 0, cs(stream),
+                   out, qkv_gate, o_norm, (QB*) out_xq, s_dim, v_heads, conv_dim, eps);
+    else
+        launch_pdl(q4_gdn_out_sigmoid_quant_kernel<false>, dim3(rows * v_heads), dim3(s_dim), 0, cs(stream),
+                   out, qkv_gate, o_norm, (QB*) nullptr, s_dim, v_heads, conv_dim, eps);
+    launched("q4_gdn_out_sigmoid_quant");
 }
 
 void q4_gdn_decode_fused_pp(const float* qkv_gate, const float* beta_alpha, const float* conv_w,

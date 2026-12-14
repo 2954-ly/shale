@@ -2594,6 +2594,18 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     if (dev_ids.empty() && !o.layer_split.empty()) ck(cudaGetDeviceCount(&devices), "cudaGetDeviceCount");
     devices = std::max(devices, 1);
     if (!dev_ids.empty()) ck(cudaSetDevice(dev_ids[0]), "cudaSetDevice");   // the engine's first device
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    {
+        static const int d4_mask = [] {
+            const char* v = std::getenv("STRATA_D4_V05");
+            if (v != nullptr && v[0] != '\0') return std::atoi(v);
+            return 15;
+        }();
+        if (o.cpu_share == 0 && (d4_mask & 8)) {
+            if (cudaSetDeviceFlags(cudaDeviceScheduleSpin) != cudaSuccess) (void) cudaGetLastError();
+        }
+    }
+#endif
     cards = o.layer_split.empty() ? 1 : devices;
     // STRATA_POLY_CARDS=N: a split's N parts on the devices there are, in turn, so that a split is tried on one card
     if (const char* v = std::getenv("STRATA_POLY_CARDS"); v && !o.layer_split.empty()) cards = std::max(1, std::atoi(v));
@@ -5897,6 +5909,8 @@ bool Engine::input(int32_t token, int64_t row, float* dst) const {
 // What the model reads at rows [pos, pos + n): input()'s, scaled as the model scales token embeddings, and copied to
 // every residual stream.  A row is a dequantized row of the embeddings: on one thread a 2,048-token call's rows
 // took 5-9 ms of Qwen3.6's, which the card waited out, so the CPU threads take a row each (0.4-0.7 ms).
+void embed_broadcast_at_v4(float* dst_r, const float* src_h1, long long* dst_at, const long long* src_hat,
+                           int n_embd, int streams, int rows, void* stream);
 void broadcast_streams_f32(float* dst, const float* src, int n_embd, int streams, int rows, void* stream);
 void broadcast_streams_f16_to_f32(float* dst, const void* src_f16, int n_embd, int streams, int rows, void* stream);
 bool gemm_bf16_f16tc_sm75(void* blas, const uint16_t* w_bf16, const float* x_f32, float* y_f32,
@@ -10071,6 +10085,21 @@ void Engine::run(const int32_t* tokens, int n) {
         follow(n < kStageRows ? n : 0);
     }
     tok_ = tokens;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    static const int d4_mask = [] {
+        const char* v = std::getenv("STRATA_D4_V05");
+        if (v != nullptr && v[0] != '\0') return std::atoi(v);
+        return 15;
+    }();
+#else
+    constexpr int d4_mask = 0;
+#endif
+    bool replay = opt_.graphs && can_record(n) && n <= opt_.window && (windowed_ || block_pass_ || n == 1) &&
+                  !opt_.dump && !prompt_scratch_;
+    for (int t = 0; t < n && replay; ++t) replay = !image_at(pos_ + t);
+    if (replay && n == 1 && !layer_records() && !card_routes() && !bell_on(n)) replay = false;
+
+    bool at_copied = false;
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row;
     if (!pass_ && streams() > 1 && n >= kStageRows && (pf_m6_opt_mask() & 8)) {
         clear_mq_i8m();
@@ -10104,6 +10133,17 @@ void Engine::run(const int32_t* tokens, int n) {
         } else {
             broadcast_streams_f32(r_, xn_, n_embd_, streams(), n, st_);
         }
+    } else if (!pass_ && n < kStageRows && (n_embd_ & 3) == 0 && (d4_mask & 2)) {
+        embed_rows_1stream(tokens, pos_, n, h_r_);
+        if (replay) {
+            for (int t = 0; t < n; ++t) {
+                h_at_[2 * t] = pos_ + t;
+                h_at_[2 * t + 1] = turn(pos_ + t);
+            }
+            at_copied = true;
+        }
+        embed_broadcast_at_v4(r_, h_r_, at_copied ? at_ : nullptr, at_copied ? h_at_ : nullptr,
+                              n_embd_, streams(), n, st_);
     } else {
         if (pass_)   // a later card: the card before it left the rows
             std::memcpy(h_r_, pass_ + (size_t) (pos_ - pass_at_) * r_row, (size_t) n * r_row * sizeof(float));
@@ -10113,7 +10153,19 @@ void Engine::run(const int32_t* tokens, int n) {
         else ck(cudaMemcpyAsync(r_, h_r_, (size_t) n * r_row * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
     }
     carry_in(pos_ - pass_at_, n);
-    begin_step(tokens, n);
+
+    int split_first = whole_first_layers();
+    if (split_first == 0 && (d4_mask & 4) && !block_pass_ && hi_ - lo_ > 4 && !bell_on(n)) split_first = 1;
+    bool defer_begin = false;
+    if (split_first > 0 && replay && n < kStageRows && !bell_on(n) && card_moe(n) && defer_begin_step_after_first(n)) {
+        bool all_ok = true;
+        for (int il = lo_; il < hi_ && all_ok; ++il) {
+            const Layer& L = layers_[(size_t) il];
+            all_ok = layer_fixed_for_whole(il, n) && (!L.moe || L.card == 1);
+        }
+        defer_begin = all_ok;
+    }
+    if (!defer_begin) begin_step(tokens, n);
 
     // A token alone, or a window of guessed ones, hands the card the same launches every time, some thirty a
     // layer up to the router, and they cost this thread more than the card.  They are recorded once, a graph a
@@ -10122,10 +10174,6 @@ void Engine::run(const int32_t* tokens, int n) {
     // when the rows outgrow what it was sized for (head_key()).  A prompt's few tokens are not a window: they
     // leave no snapshots of the recurrent state, so their launches are others.
     // (never with the scratch in a prompt batch's layout: the recordings hold the few tokens' buffers)
-    bool replay = opt_.graphs && can_record(n) && n <= opt_.window && (windowed_ || block_pass_ || n == 1) &&
-                  !opt_.dump && !prompt_scratch_;
-    for (int t = 0; t < n && replay; ++t) replay = !image_at(pos_ + t);
-    if (replay && n == 1 && !layer_records() && !card_routes() && !bell_on(n)) replay = false;   // a token's own launches
     const auto replayed = [&](std::vector<void*>& made, size_t key, auto&& work) {
         if (made.size() <= key) made.resize(key + 1, nullptr);
         if (!made[key]) made[key] = record(work);
@@ -10134,7 +10182,7 @@ void Engine::run(const int32_t* tokens, int n) {
             ck(cudaGraphLaunch((cudaGraphExec_t) made[key], cs(st_)), "layer graph");   // null: run
         }
     };
-    if (replay) {   // a pair a token: a window's tokens may go one by one, each from its own
+    if (replay && !at_copied) {   // a pair a token: a window's tokens may go one by one, each from its own
         for (int t = 0; t < n; ++t) {
             h_at_[2 * t] = pos_ + t;
             h_at_[2 * t + 1] = turn(pos_ + t);
@@ -10309,7 +10357,7 @@ void Engine::run(const int32_t* tokens, int n) {
         for (int il = lo_; il < hi_; ++il) key.push_back(head_key(il, n));
         // Two recordings where the family asks for it: the card starts on the first few layers while this thread
         // still hands it the rest (a launch takes this thread about 0.1 us a kernel).
-        const int first = whole_first_layers();
+        const int first = split_first;
         int il = lo_;
         prev_il = -1;
         prev_pass = 0;
@@ -10395,6 +10443,10 @@ void Engine::run(const int32_t* tokens, int n) {
             on_graph_launch();
             ck(cudaGraphLaunch((cudaGraphExec_t) pass, cs(st_)), "layer graph");
         }
+        if (defer_begin) {
+            on_after_first_part(tokens, n);
+            defer_begin = false;
+        }
         if (rest && *rest) {
             on_graph_launch();
             ck(cudaGraphLaunch((cudaGraphExec_t) *rest, cs(st_)), "layer graph");
@@ -10404,6 +10456,10 @@ void Engine::run(const int32_t* tokens, int n) {
         runs_done();
         if (bell_) bell_serve();
         return;
+    }
+    if (defer_begin) {
+        begin_step(tokens, n);
+        defer_begin = false;
     }
     DeferState pending;
     struct DeferGuard {

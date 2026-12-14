@@ -91,6 +91,8 @@ protected:
     int streams() const override { return hc_; }
     void reset_call() override;
     void begin_step(const int32_t* tokens, int n) override;
+    bool defer_begin_step_after_first(int n) const override;
+    void on_after_first_part(const int32_t* tokens, int n) override;
     void on_copy_seq(int from, int to) override;
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
@@ -407,6 +409,7 @@ private:
     float* gdn_beta_log_ = nullptr;
     float** d_gdn_s_ptrs_[2] = {nullptr, nullptr};
     float** d_small_dst_ptrs_ = nullptr;
+    int* d_gdn_bank_ = nullptr;
 };
 
 }  // namespace strata::poly

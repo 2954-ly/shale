@@ -6704,7 +6704,37 @@ broadcast_streams_f16_to_f32_v4_kernel(float* __restrict__ dst, const __half* __
         }
     }
 }
+// Shale v0.5 D4-2: 128-bit float4 zero-copy pinned 1-stream embed -> multi-stream broadcast + fused at_ copy.
+// Cuts decode embed PCIe traffic & host memcpy by `streams`x (4x on Qwen4) and eliminates separate copy2(h_at_).
+__global__ void __launch_bounds__(256)
+embed_broadcast_at_v4_kernel(float* __restrict__ dst_r, const float* __restrict__ src_h1,
+                             long long* __restrict__ dst_at, const long long* __restrict__ src_hat,
+                             int n4_embd, int streams, int rows, int copy_at) {
+    const int t = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    if (copy_at && t == 0 && tid < 2 * rows) {
+        dst_at[tid] = src_hat[tid];
+    }
+    const float4* const s4 = reinterpret_cast<const float4*>(src_h1) + (size_t) t * (size_t) n4_embd;
+    float4* const d4_base = reinterpret_cast<float4*>(dst_r) + (size_t) t * (size_t) streams * (size_t) n4_embd;
+    for (int j4 = tid; j4 < n4_embd; j4 += 256) {
+        const float4 v = s4[j4];
+        for (int c = 0; c < streams; ++c) {
+            d4_base[(size_t) c * (size_t) n4_embd + (size_t) j4] = v;
+        }
+    }
+}
 }  // namespace
+
+void embed_broadcast_at_v4(float* dst_r, const float* src_h1, long long* dst_at, const long long* src_hat,
+                           int n_embd, int streams, int rows, void* stream) {
+    if (rows <= 0 || streams <= 0 || n_embd <= 0) return;
+    const int copy_at = (dst_at != nullptr && src_hat != nullptr) ? 1 : 0;
+    embed_broadcast_at_v4_kernel<<<(unsigned) rows, 256, 0, cs(stream)>>>(
+        dst_r, src_h1, dst_at, src_hat, n_embd >> 2, streams, rows, copy_at);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("embed_broadcast_at_v4: ") + cudaGetErrorString(e));
+}
 
 void broadcast_streams_f32(float* dst, const float* src, int n_embd, int streams, int rows, void* stream) {
     if (rows <= 0 || streams <= 0 || n_embd <= 0) return;
