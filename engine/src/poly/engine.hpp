@@ -607,6 +607,9 @@ protected:
     virtual void on_read_done(int64_t pos0, int n) { (void) pos0; (void) n; }
     virtual void on_keep(int64_t pos0, int n) { (void) pos0; (void) n; }
     virtual void on_keep_replay(bool active) { (void) active; }
+    virtual bool gdn_pingpong_enabled() const { return false; }
+    virtual bool on_keep_fast(int n, int win) { (void) n; (void) win; return false; }
+    virtual void on_state_barrier() {}
     virtual void on_reset() {}
     /// Whether the model has a top-level output_norm.weight tensor (false for Qwen4, which uses output_hc_*).
     virtual bool has_output_norm() const { return true; }

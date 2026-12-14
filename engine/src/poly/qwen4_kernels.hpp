@@ -168,6 +168,30 @@ void q4_split_2d(const float* in, float* out_a, float* out_b, int na, int nb, in
 
 // ---- 5. Fused GDN Decode (conv4+SiLU+L2+gates, register state update, strided sigmoid output+Q8_1) ----
 
+/// Shale v0.5 D3: GDN zero-snapshot ping-pong + lightweight replay switch (env STRATA_GDN_V05, default 1 on sm_75, 0 = off).
+bool q4_gdn_v05_enabled();
+
+/// Shale v0.5 D3: Zero-snapshot ping-pong fused GDN decode (reads s_in, writes s_out, zero state snapshots).
+void q4_gdn_decode_fused_pp(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                            float* past, float* qkv_log, float* alpha_log, float* beta_log,
+                            const float* dt, const float* a, const float* s_in, float* s_out,
+                            const float* o_norm, float* out, void* out_xq, int s_dim, int v_heads,
+                            int k_heads, int rows, float eps, void* stream, float* snap_past,
+                            size_t past_stride, unsigned snaps_past);
+
+/// Shale v0.5 D3: Single-launch all-layer 0-ULP GDN state replay for partial speculative acceptance (1 <= n_replay < win).
+void q4_gdn_replay_all_layers(const float* qkv_log, const float* alpha_log, const float* beta_log,
+                              float* const* s_ptrs, int n_gdn, int max_win, int s_dim, int v_heads,
+                              int k_heads, int n_replay, void* stream);
+
+/// Shale v0.5 D3: Single-launch vectorized restore of tiny conv states (ple_hist + 30x B.past) from small_snap.
+void q4_restore_small_snap(float* const* dst_ptrs, const float* src_snap,
+                           size_t ple_n, size_t past_n, int n_gdn, void* stream);
+
+/// Shale v0.5 D3: Single-launch vectorized copy of all GDN state matrices between ping-pong banks.
+void q4_gdn_copy_bank(float* const* dst_ptrs, float* const* src_ptrs,
+                      int n_gdn, size_t s_n, void* stream);
+
 /// Fused Qwen4 GDN decode path for merged qkv_gate [rows, conv_dim + d_inner] and beta_alpha [rows, 2 * v_heads]:
 /// replaces 2x q4_split_2d + conv4_silu + gdn_norm + gdn_gates + gdn_state + gdn_out + Q8_1 quant (8 launches -> 3).
 /// When out_xq != nullptr (requires d_inner % 32 == 0), writes Q8_1 blocks of `out` into out_xq for B.wo.

@@ -2205,6 +2205,159 @@ q4_gdn_state_reg_kernel(const float* qkv, const float* decay,
     for (int k = 0; k < PER; ++k) col[lane + k * WARP] = c[k];
 }
 
+// Shale v0.5 D3: Zero-snapshot ping-pong GDN state update (reads s_in, writes s_out; safe when s_in == s_out).
+// Eliminates up to 252 MB/round of write-only snapshot traffic in the inner loop (0-ULP identical recurrence!).
+template <int PER>
+__global__ void __launch_bounds__(128)
+q4_gdn_state_reg_pp_kernel(const float* __restrict__ qkv, const float* __restrict__ decay,
+                           const float* __restrict__ share, const float* s_in, float* s_out,
+                           float* __restrict__ out, int dim, int n_head, int k_heads, int rows) {
+    pdl_trigger();
+    pdl_wait();
+    const int per_head = dim / int(blockDim.x / WARP);
+    const int h = (int) blockIdx.x / per_head, hk = h % k_heads;
+    const int j = ((int) blockIdx.x % per_head) * int(blockDim.x / WARP) + int(threadIdx.x / WARP);
+    const int lane = (int) threadIdx.x & (WARP - 1);
+    if (j >= dim) return;
+    const size_t keys = (size_t) dim * (size_t) k_heads;
+    const size_t d_inner = (size_t) dim * (size_t) n_head;
+    const size_t row_n = 2 * keys + d_inner;
+    const size_t mine = ((size_t) h * (size_t) dim + (size_t) j) * (size_t) dim;
+    const float* col_in = s_in + mine;
+    float* col_out = s_out + mine;
+    float c[PER];
+#pragma unroll
+    for (int k = 0; k < PER; ++k) c[k] = col_in[lane + k * WARP];
+
+    float qa[PER], ka[PER], va = 0.0f, da = 0.0f, sa = 0.0f;
+    auto fetch = [&](int row, float* q, float* kk, float& v, float& dc, float& sh) {
+        const float* x = qkv + (size_t) row * row_n;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            q[k] = x[(size_t) hk * (size_t) dim + lane + k * WARP];
+            kk[k] = x[keys + (size_t) hk * (size_t) dim + lane + k * WARP];
+        }
+        v = x[2 * keys + (size_t) h * (size_t) dim + j];
+        dc = decay[(size_t) row * (size_t) n_head + h];
+        sh = share[(size_t) row * (size_t) n_head + h];
+    };
+    if (rows > 0) fetch(0, qa, ka, va, da, sa);
+    for (int row = 0; row < rows; ++row) {
+        float qb[PER], kb[PER], vb = 0.0f, db = 0.0f, sb = 0.0f;
+        if (row + 1 < rows) fetch(row + 1, qb, kb, vb, db, sb);
+        float sk = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) sk = fmaf(da * c[k], ka[k], sk);
+        sk = warp_sum(sk);
+        const float delta = (va - sk) * sa;
+        float o = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const float nv = fmaf(da, c[k], ka[k] * delta);
+            c[k] = nv;
+            o = fmaf(nv, qa[k], o);
+        }
+        o = warp_sum(o);
+        if (lane == 0) out[(size_t) row * d_inner + (size_t) h * (size_t) dim + j] = o;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) qa[k] = qb[k], ka[k] = kb[k];
+        va = vb;
+        da = db;
+        sa = sb;
+    }
+#pragma unroll
+    for (int k = 0; k < PER; ++k) col_out[lane + k * WARP] = c[k];
+}
+
+// Shale v0.5 D3: Single-launch all-layer 0-ULP GDN state replay for partial speculative acceptance (1 <= n_replay < win).
+// Grid: (blocks_per_layer, n_gdn), Block: 128 threads. Exact same FMA recurrence as q4_gdn_state_reg_kernel!
+template <int PER>
+__global__ void __launch_bounds__(128)
+q4_gdn_replay_all_layers_kernel(const float* __restrict__ qkv_log,
+                                const float* __restrict__ alpha_log,
+                                const float* __restrict__ beta_log,
+                                float* const* __restrict__ s_ptrs,
+                                int max_win, int dim, int n_head, int k_heads, int n_replay) {
+    const int g = (int) blockIdx.y;
+    const int per_head = dim / int(blockDim.x / WARP);
+    const int h = (int) blockIdx.x / per_head, hk = h % k_heads;
+    const int j = ((int) blockIdx.x % per_head) * int(blockDim.x / WARP) + int(threadIdx.x / WARP);
+    const int lane = (int) threadIdx.x & (WARP - 1);
+    if (j >= dim) return;
+
+    const size_t keys = (size_t) dim * (size_t) k_heads;
+    const size_t d_inner = (size_t) dim * (size_t) n_head;
+    const size_t row_n = 2 * keys + d_inner;
+    const float* qkv = qkv_log + (size_t) g * (size_t) max_win * row_n;
+    const float* decay = alpha_log + (size_t) g * (size_t) max_win * (size_t) n_head;
+    const float* share = beta_log + (size_t) g * (size_t) max_win * (size_t) n_head;
+    const size_t mine = ((size_t) h * (size_t) dim + (size_t) j) * (size_t) dim;
+    float* col = s_ptrs[g] + mine;
+
+    float c[PER];
+#pragma unroll
+    for (int k = 0; k < PER; ++k) c[k] = col[lane + k * WARP];
+
+    float ka[PER], va = 0.0f, da = 0.0f, sa = 0.0f;
+    auto fetch = [&](int row, float* kk, float& v, float& dc, float& sh) {
+        const float* x = qkv + (size_t) row * row_n;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) kk[k] = x[keys + (size_t) hk * (size_t) dim + lane + k * WARP];
+        v = x[2 * keys + (size_t) h * (size_t) dim + j];
+        dc = decay[(size_t) row * (size_t) n_head + h];
+        sh = share[(size_t) row * (size_t) n_head + h];
+    };
+    if (n_replay > 0) fetch(0, ka, va, da, sa);
+    for (int row = 0; row < n_replay; ++row) {
+        float kb[PER], vb = 0.0f, db = 0.0f, sb = 0.0f;
+        if (row + 1 < n_replay) fetch(row + 1, kb, vb, db, sb);
+        float sk = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) sk = fmaf(da * c[k], ka[k], sk);
+        sk = warp_sum(sk);
+        const float delta = (va - sk) * sa;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) c[k] = fmaf(da, c[k], ka[k] * delta);
+#pragma unroll
+        for (int k = 0; k < PER; ++k) ka[k] = kb[k];
+        va = vb;
+        da = db;
+        sa = sb;
+    }
+#pragma unroll
+    for (int k = 0; k < PER; ++k) col[lane + k * WARP] = c[k];
+}
+
+// Shale v0.5 D3: Vectorized single-launch restore of tiny conv states (ple_hist + n_gdn * past).
+__global__ void __launch_bounds__(256)
+q4_restore_small_snap_kernel(float* const* __restrict__ dst_ptrs, const float* __restrict__ src_snap,
+                             size_t ple_n, size_t past_n) {
+    const int idx = (int) blockIdx.y;
+    float* dst = dst_ptrs[idx];
+    if (!dst) return;
+    const size_t n = (idx == 0) ? ple_n : past_n;
+    const float* src = (idx == 0) ? src_snap : (src_snap + ple_n + (size_t) (idx - 1) * past_n);
+    const size_t n4 = n >> 2;
+    float4* d4 = reinterpret_cast<float4*>(dst);
+    const float4* s4 = reinterpret_cast<const float4*>(src);
+    const size_t stride = (size_t) gridDim.x * (size_t) blockDim.x;
+    for (size_t i = (size_t) blockIdx.x * (size_t) blockDim.x + (size_t) threadIdx.x; i < n4; i += stride) {
+        d4[i] = s4[i];
+    }
+}
+
+// Shale v0.5 D3: Vectorized single-launch copy between ping-pong GDN state banks (barrier only).
+__global__ void __launch_bounds__(256)
+q4_gdn_copy_bank_kernel(float* const* __restrict__ dst_ptrs, float* const* __restrict__ src_ptrs, size_t s_n4) {
+    const int g = (int) blockIdx.y;
+    float4* d4 = reinterpret_cast<float4*>(dst_ptrs[g]);
+    const float4* s4 = reinterpret_cast<const float4*>(src_ptrs[g]);
+    const size_t stride = (size_t) gridDim.x * (size_t) blockDim.x;
+    for (size_t i = (size_t) blockIdx.x * (size_t) blockDim.x + (size_t) threadIdx.x; i < s_n4; i += stride) {
+        d4[i] = s4[i];
+    }
+}
+
 // Fused per-head RMSNorm + strided sigmoid(z) gate + optional Q8_1 quantization directly into out_xq for B.wo.
 // Grid: rows * v_heads, Block: s_dim (128 = 4 full warps).
 template <bool QUANT>
@@ -4172,6 +4325,91 @@ void q4_split_2d(const float* in, float* out_a, float* out_b, int na, int nb, in
     const size_t total = (size_t) rows * (na + nb);
     q4_split_2d_kernel<<<grid_div(total, 256), 256, 0, cs(stream)>>>(in, out_a, out_b, na, nb, rows);
     launched("q4_split_2d");
+}
+
+bool q4_gdn_v05_enabled() {
+#if !defined(__HIPCC__)
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_GDN_V05");
+        if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
+        int dev = 0, major = 0, minor = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        return major == 7 && minor == 5;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
+void q4_gdn_decode_fused_pp(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                            float* past, float* qkv_log, float* alpha_log, float* beta_log,
+                            const float* dt, const float* a, const float* s_in, float* s_out,
+                            const float* o_norm, float* out, void* out_xq, int s_dim, int v_heads,
+                            int k_heads, int rows, float eps, void* stream, float* snap_past,
+                            size_t past_stride, unsigned snaps_past) {
+    if (rows <= 0) return;
+    if (s_dim != 128)
+        throw std::invalid_argument("q4_gdn_decode_fused_pp: requires s_dim == 128");
+    const int conv_heads = 2 * k_heads + v_heads;
+    const int conv_dim = conv_heads * s_dim;
+    const unsigned sn_p = snap_past ? snaps_past : 0u;
+
+    launch_pdl(q4_gdn_conv_l2_gates_kernel, dim3(conv_heads + 1), dim3(s_dim), 0, cs(stream),
+               qkv_gate, beta_alpha, conv_w, past, qkv_log, alpha_log, beta_log, dt, a,
+               s_dim, k_heads, v_heads, rows, eps, snap_past, past_stride, sn_p);
+    launched("q4_gdn_conv_l2_gates");
+
+    const int columns = std::min(s_dim, 128 / WARP);
+    const int blocks = v_heads * ((s_dim + columns - 1) / columns);
+    const int threads = columns * WARP;
+    launch_pdl(q4_gdn_state_reg_pp_kernel<4>, dim3(blocks), dim3(threads), 0, cs(stream),
+               qkv_log, alpha_log, beta_log, s_in, s_out, out, s_dim, v_heads, k_heads, rows);
+    launched("q4_gdn_state_reg_pp");
+
+    if (out_xq)
+        launch_pdl(q4_gdn_out_sigmoid_quant_kernel<true>, dim3(rows * v_heads), dim3(s_dim), 0, cs(stream),
+                   out, qkv_gate, o_norm, (QB*) out_xq, s_dim, v_heads, conv_dim, eps);
+    else
+        launch_pdl(q4_gdn_out_sigmoid_quant_kernel<false>, dim3(rows * v_heads), dim3(s_dim), 0, cs(stream),
+                   out, qkv_gate, o_norm, (QB*) nullptr, s_dim, v_heads, conv_dim, eps);
+    launched("q4_gdn_out_sigmoid_quant");
+}
+
+void q4_gdn_replay_all_layers(const float* qkv_log, const float* alpha_log, const float* beta_log,
+                              float* const* s_ptrs, int n_gdn, int max_win, int s_dim, int v_heads,
+                              int k_heads, int n_replay, void* stream) {
+    if (n_replay <= 0 || n_gdn <= 0) return;
+    if (s_dim != 128)
+        throw std::invalid_argument("q4_gdn_replay_all_layers: requires s_dim == 128");
+    const int columns = std::min(s_dim, 128 / WARP);
+    const int blocks_per_layer = v_heads * ((s_dim + columns - 1) / columns);
+    const int threads = columns * WARP;
+    q4_gdn_replay_all_layers_kernel<4><<<dim3((unsigned) blocks_per_layer, (unsigned) n_gdn), threads, 0, cs(stream)>>>(
+        qkv_log, alpha_log, beta_log, s_ptrs, max_win, s_dim, v_heads, k_heads, n_replay);
+    launched("q4_gdn_replay_all_layers");
+}
+
+void q4_restore_small_snap(float* const* dst_ptrs, const float* src_snap,
+                           size_t ple_n, size_t past_n, int n_gdn, void* stream) {
+    if (n_gdn <= 0) return;
+    const size_t max_n4 = std::max(ple_n, past_n) >> 2;
+    const unsigned blocks = (unsigned) std::min<size_t>(32, (max_n4 + 255) / 256);
+    q4_restore_small_snap_kernel<<<dim3(std::max(1u, blocks), (unsigned) (1 + n_gdn)), 256, 0, cs(stream)>>>(
+        dst_ptrs, src_snap, ple_n, past_n);
+    launched("q4_restore_small_snap");
+}
+
+void q4_gdn_copy_bank(float* const* dst_ptrs, float* const* src_ptrs,
+                      int n_gdn, size_t s_n, void* stream) {
+    if (n_gdn <= 0 || s_n == 0) return;
+    const size_t s_n4 = s_n >> 2;
+    const unsigned blocks = (unsigned) std::min<size_t>(256, (s_n4 + 255) / 256);
+    q4_gdn_copy_bank_kernel<<<dim3(std::max(1u, blocks), (unsigned) n_gdn), 256, 0, cs(stream)>>>(
+        dst_ptrs, src_ptrs, s_n4);
+    launched("q4_gdn_copy_bank");
 }
 
 void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const float* conv_w,

@@ -45,6 +45,9 @@ protected:
     void on_read_done(int64_t pos0, int n) override;
     void on_keep(int64_t pos0, int n) override;
     void on_keep_replay(bool active) override;
+    bool gdn_pingpong_enabled() const override;
+    bool on_keep_fast(int n, int win) override;
+    void on_state_barrier() override;
     void on_reset() override;
     void set_df2_active(bool on) override;
     bool has_dflash2() const override { return df2_ != nullptr; }
@@ -153,6 +156,8 @@ private:
         Dev conv, dt, a, o_norm;
         float* past = nullptr;     ///< 3 * conv_dim in state_
         float* s = nullptr;        ///< v_heads * s_dim * s_dim in state_
+        float* s_alt = nullptr;    ///< Shale v0.5 D3: ping-pong secondary bank
+        int gdn_idx = -1;          ///< 0..n_gdn_-1 index for D3 replay logs
 
         // PLE (blk.1)
         Dev ple_key, ple_value, ple_norm_key, ple_norm_query, ple_norm_conv, ple_conv1d;
@@ -388,6 +393,20 @@ private:
     bool df2_active_ = true;   ///< set_df2_active(): off skips the tap/drafter setup, the plain forward
     bool full_snaps_ = false;
     bool all_moe_ids_supported_ = false;
+
+    // Shale v0.5 D3: GDN Zero-Snapshot Ping-Pong + Lightweight 0-ULP Replay (STRATA_GDN_V05)
+    bool gdn_pp_active_ = false;
+    int gdn_active_bank_ = 0;
+    int gdn_pp_max_win_ = 0;
+    size_t small_snap_ple_n_ = 0;
+    size_t small_snap_stride_ = 0;
+    float* gdn_s_alt_ = nullptr;
+    float* gdn_small_snap_ = nullptr;
+    float* gdn_qkv_log_ = nullptr;
+    float* gdn_alpha_log_ = nullptr;
+    float* gdn_beta_log_ = nullptr;
+    float** d_gdn_s_ptrs_[2] = {nullptr, nullptr};
+    float** d_small_dst_ptrs_ = nullptr;
 };
 
 }  // namespace strata::poly

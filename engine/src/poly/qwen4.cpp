@@ -905,6 +905,50 @@ void Qwen4::alloc_caches() {
     zero_vram(gr_q8_cnt_, cnt_bytes);
     if (hc_lr_ % 32 == 0)
         gr_lo_q8_ = dmalloc(8 * kernels::native_q8_1_bytes(hc_lr_), "GR lo Q8_1 scratch");
+
+    if (gdn_pingpong_enabled()) {
+        gdn_pp_active_ = true;
+        gdn_active_bank_ = 0;
+        gdn_pp_max_win_ = opt_.window;
+        small_snap_ple_n_ = (has_ple_ && runs(ple_layer_)) ? ple_n : 0;
+        small_snap_stride_ = small_snap_ple_n_ + (size_t) n_gdn_ * past_n;
+        gdn_s_alt_ = (float*) dmalloc((size_t) n_gdn_ * s_n * sizeof(float), "GDN ping-pong alt state");
+        gdn_small_snap_ = (float*) dmalloc((size_t) (gdn_pp_max_win_ - 1) * small_snap_stride_ * sizeof(float),
+                                           "GDN small conv snaps");
+        gdn_qkv_log_ = (float*) dmalloc((size_t) n_gdn_ * (size_t) gdn_pp_max_win_ * (size_t) conv_dim_ * sizeof(float),
+                                        "GDN replay qkv log");
+        gdn_alpha_log_ = (float*) dmalloc((size_t) n_gdn_ * (size_t) gdn_pp_max_win_ * (size_t) v_heads_ * sizeof(float),
+                                          "GDN replay alpha log");
+        gdn_beta_log_ = (float*) dmalloc((size_t) n_gdn_ * (size_t) gdn_pp_max_win_ * (size_t) v_heads_ * sizeof(float),
+                                         "GDN replay beta log");
+        std::vector<float*> h_s0((size_t) n_gdn_, nullptr);
+        std::vector<float*> h_s1((size_t) n_gdn_, nullptr);
+        std::vector<float*> h_small((size_t) (1 + n_gdn_), nullptr);
+        if (small_snap_ple_n_ > 0) h_small[0] = blocks_[(size_t) ple_layer_].ple_hist;
+        int g = 0;
+        for (int il = 0; il < (int) blocks_.size(); ++il) {
+            Block& B = blocks_[(size_t) il];
+            if (!runs(il) || !B.gdn) continue;
+            B.gdn_idx = g;
+            B.s_alt = gdn_s_alt_ + (size_t) g * s_n;
+            h_s0[(size_t) g] = B.s;
+            h_s1[(size_t) g] = B.s_alt;
+            h_small[(size_t) (1 + g)] = B.past;
+            ++g;
+        }
+        d_gdn_s_ptrs_[0] = (float**) dmalloc((size_t) n_gdn_ * sizeof(float*), "GDN bank0 ptrs");
+        d_gdn_s_ptrs_[1] = (float**) dmalloc((size_t) n_gdn_ * sizeof(float*), "GDN bank1 ptrs");
+        d_small_dst_ptrs_ = (float**) dmalloc((size_t) (1 + n_gdn_) * sizeof(float*), "GDN small dst ptrs");
+        ck(cudaMemcpy(d_gdn_s_ptrs_[0], h_s0.data(), (size_t) n_gdn_ * sizeof(float*), cudaMemcpyHostToDevice), "gdn s0 ptrs");
+        ck(cudaMemcpy(d_gdn_s_ptrs_[1], h_s1.data(), (size_t) n_gdn_ * sizeof(float*), cudaMemcpyHostToDevice), "gdn s1 ptrs");
+        ck(cudaMemcpy(d_small_dst_ptrs_, h_small.data(), (size_t) (1 + n_gdn_) * sizeof(float*), cudaMemcpyHostToDevice), "gdn small ptrs");
+        const double pp_mib = (double) ((size_t) n_gdn_ * s_n + (size_t) (gdn_pp_max_win_ - 1) * small_snap_stride_ +
+                                        (size_t) n_gdn_ * (size_t) gdn_pp_max_win_ * (size_t) (conv_dim_ + 2 * v_heads_)) *
+                              sizeof(float) / 1048576.0;
+        std::fprintf(stderr,
+                     "strata-poly: Shale v0.5 D3 GDN zero-snapshot ping-pong enabled (%d layers, win<=%d, %.1f MiB vs 252.4 MiB snaps)\n",
+                     n_gdn_, gdn_pp_max_win_, pp_mib);
+    }
 #endif
     all_moe_ids_supported_ = true;
     for (const Layer& L : layers_) {
@@ -1452,8 +1496,14 @@ void Qwen4::ple(Block& B, int n) {
             }
         }
     } else {
-        q4_ple_conv_res(ple_conv_in_, ple_gated_, fp(B.ple_conv1d), B.ple_hist, r_, hc_dim_, ple_conv_k_, ple_dil_,
-                        n, st_, snap_bits_ ? snap_at_ + (B.ple_hist - state_) : nullptr, rec_n_, snap_bits_);
+        if (gdn_pp_active_ && windowed_ && n > 1 && n <= gdn_pp_max_win_) {
+            const unsigned snaps_small = (1u << (n - 1)) - 1u;
+            q4_ple_conv_res(ple_conv_in_, ple_gated_, fp(B.ple_conv1d), B.ple_hist, r_, hc_dim_, ple_conv_k_, ple_dil_,
+                            n, st_, gdn_small_snap_, small_snap_stride_, snaps_small);
+        } else {
+            q4_ple_conv_res(ple_conv_in_, ple_gated_, fp(B.ple_conv1d), B.ple_hist, r_, hc_dim_, ple_conv_k_, ple_dil_,
+                            n, st_, snap_bits_ ? snap_at_ + (B.ple_hist - state_) : nullptr, rec_n_, snap_bits_);
+        }
     }
 }
 
@@ -1567,6 +1617,29 @@ void Qwen4::gdn(Block& B, int n) {
         const bool q_wo = B.wo.p && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
                           !(mmq_ && n >= kStageRows && Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in)) &&
                           (d_inner_ % 32 == 0);
+        if (gdn_pp_active_ && B.gdn_idx >= 0 && n <= gdn_pp_max_win_) {
+            if (windowed_ && n > 1) {
+                const int b_in = gdn_active_bank_;
+                const int b_out = 1 - b_in;
+                const size_t past_n = size_t(3) * (size_t) conv_dim_;
+                float* qkv_log_g = gdn_qkv_log_ + (size_t) B.gdn_idx * (size_t) gdn_pp_max_win_ * (size_t) conv_dim_;
+                float* alpha_log_g = gdn_alpha_log_ + (size_t) B.gdn_idx * (size_t) gdn_pp_max_win_ * (size_t) v_heads_;
+                float* beta_log_g = gdn_beta_log_ + (size_t) B.gdn_idx * (size_t) gdn_pp_max_win_ * (size_t) v_heads_;
+                float* snap_past_g = gdn_small_snap_ + small_snap_ple_n_ + (size_t) B.gdn_idx * past_n;
+                const unsigned snaps_past = (1u << (n - 1)) - 1u;
+                q4_gdn_decode_fused_pp(qkv_gate_, beta_alpha_, fp(B.conv), B.past, qkv_log_g, alpha_log_g, beta_log_g,
+                                       fp(B.dt), fp(B.a), (b_in == 0) ? B.s : B.s_alt, (b_out == 0) ? B.s : B.s_alt,
+                                       fp(B.o_norm), gated_, q_wo ? q8_ : nullptr, s_dim_, v_heads_, k_heads_, n,
+                                       rms_eps_, st_, snap_past_g, small_snap_stride_, snaps_past);
+            } else {
+                float* s_cur = (gdn_active_bank_ == 0) ? B.s : B.s_alt;
+                q4_gdn_decode_fused_pp(qkv_gate_, beta_alpha_, fp(B.conv), B.past, qkv_, alpha_, beta_,
+                                       fp(B.dt), fp(B.a), s_cur, s_cur, fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
+                                       s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, nullptr, 0, 0u);
+            }
+            lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
+            return;
+        }
         q4_gdn_decode_fused(qkv_gate_, beta_alpha_, fp(B.conv), B.past, qkv_, alpha_, beta_,
                             fp(B.dt), fp(B.a), B.s, fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
                             s_dim_, v_heads_, k_heads_, n, rms_eps_, st_,
@@ -2450,7 +2523,13 @@ void Qwen4::attn_run_stream(Block& B, int il, int64_t pos, int n) {
 }
 
 int Qwen4::head_key(int il, int n) const {
-    if (blocks_[(size_t) il].gdn) return 0;
+    if (blocks_[(size_t) il].gdn) {
+        if (gdn_pp_active_) {
+            const int is_win = (windowed_ && n > 1 && n <= gdn_pp_max_win_) ? 2 : 0;
+            return is_win | gdn_active_bank_;
+        }
+        return 0;
+    }
     if (basinkv_on() && basinkv_) {
         return pos_ < basinkv_->resident_tokens() ? room_key(n) : 30;
     }
@@ -3289,7 +3368,46 @@ void Qwen4::on_keep(int64_t pos0, int n) {
     df2_pending_n_ = n;
 }
 
+bool Qwen4::gdn_pingpong_enabled() const {
+#if defined(STRATA_GPU_METAL)
+    return false;
+#else
+    if (!q4_gdn_v05_enabled() || opt_.window <= 1 || opt_.window > 8 || opt_.batch > 0 || n_gdn_ <= 0 || s_dim_ != 128)
+        return false;
+    for (int il = 0; il < (int) blocks_.size(); ++il) {
+        if (!runs(il) || !blocks_[(size_t) il].gdn) continue;
+        if (!blocks_[(size_t) il].wqkv_gate.p || !blocks_[(size_t) il].beta_alpha.p) return false;
+    }
+    return true;
+#endif
+}
+
+bool Qwen4::on_keep_fast(int n, int win) {
+    if (!gdn_pp_active_) return false;
+    if (win <= 1) return true;
+    if (n == win) {
+        gdn_active_bank_ = 1 - gdn_active_bank_;
+        return true;
+    }
+    const size_t past_n = size_t(3) * (size_t) conv_dim_;
+    const float* snap_slot = gdn_small_snap_ + (size_t) (n - 1) * small_snap_stride_;
+    q4_restore_small_snap(d_small_dst_ptrs_, snap_slot, small_snap_ple_n_, past_n, n_gdn_, st_);
+    q4_gdn_replay_all_layers(gdn_qkv_log_, gdn_alpha_log_, gdn_beta_log_,
+                             d_gdn_s_ptrs_[gdn_active_bank_], n_gdn_, gdn_pp_max_win_,
+                             s_dim_, v_heads_, k_heads_, n, st_);
+    on_keep_truncate(pos_ + n, n, win);
+    return true;
+}
+
+void Qwen4::on_state_barrier() {
+    if (!gdn_pp_active_ || gdn_active_bank_ == 0) return;
+    const size_t s_n = (size_t) v_heads_ * (size_t) s_dim_ * (size_t) s_dim_;
+    q4_gdn_copy_bank(d_gdn_s_ptrs_[0], d_gdn_s_ptrs_[1], n_gdn_, s_n, st_);
+    gdn_active_bank_ = 0;
+}
+
 void Qwen4::on_reset() {
+    gdn_active_bank_ = 0;
     for (Block& B : blocks_) {
         B.h_kv_synced = 0;
         B.ring_wrapped = false;
@@ -3702,6 +3820,7 @@ void Qwen4::save_extra_layer(int il, int64_t pos, uint8_t* dst) {
 }
 
 void Qwen4::load_extra(const uint8_t* src, int64_t pos) {
+    gdn_active_bank_ = 0;
     if (has_ple_ && runs(ple_layer_)) {
         const int n_prev = ple_ngram_ - 1;
         int32_t prev[8];

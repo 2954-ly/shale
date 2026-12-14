@@ -2087,6 +2087,7 @@ void Engine::bind(int s) {
 void Engine::copy_seq(int from, int to) {
     if (from < 0 || from >= sequences() || to < 0 || to >= sequences()) throw std::logic_error("copy_seq: no such sequence");
     if (win_ > 0) throw std::logic_error("copy_seq: a window's tokens are not kept yet");
+    on_state_barrier();
     if (from != to) {
         OnCard here(device_, split_);
         const int home = bound_;
@@ -4957,9 +4958,13 @@ void Engine::alloc() {
 #endif
     if (block_guess_) h_block_ = (Likeliest*) hmalloc((size_t) opt_.window * sizeof(Likeliest), "pinned memory");
     // window(): the state after tokens of it, for keep(), and every token's logits
-    snap_places_ = snaps_spread() ? std::min(opt_.window - 1, kSnapPlaces) : opt_.window - 1;
-    if (snap_places_ > 0)
-        snap_ = (float*) dmalloc(size_t(snap_places_) * rec_n_ * sizeof(float), "the recurrent state");
+    if (gdn_pingpong_enabled()) {
+        snap_places_ = 0;
+    } else {
+        snap_places_ = snaps_spread() ? std::min(opt_.window - 1, kSnapPlaces) : opt_.window - 1;
+        if (snap_places_ > 0)
+            snap_ = (float*) dmalloc(size_t(snap_places_) * rec_n_ * sizeof(float), "the recurrent state");
+    }
     // step() with guesses: every sequence's state after its first row
     if (opt_.batch_mtp && opt_.batch > 0 && rec_n_ > 0)
         step_snap_ = (float*) dmalloc(size_t(opt_.batch + 1) * rec_n_ * sizeof(float), "the recurrent state");
@@ -5345,6 +5350,7 @@ void Engine::refreeze_experts() {
 // a 4,833-token prompt (a conversation's checkpoints).
 void Engine::save_state(uint8_t* dst) {
     OnCard here(device_, split_);
+    on_state_barrier();
     const size_t bytes = card_state_bytes();
     if (h_state_bytes_ < bytes) {
         hfree(h_state_);
@@ -10028,6 +10034,7 @@ void Engine::trim_step_graphs(size_t keep, bool all) {
 // n tokens from pos() through every layer.  The sequence is not longer for it: the caller says by how much.
 void Engine::run(const int32_t* tokens, int n) {
     if (n < 1 || n > rows_) throw std::logic_error("eval takes 1 to max_rows() tokens");
+    if (n > opt_.window || halves_) on_state_barrier();
     lock_idle_.store(false, std::memory_order_relaxed);
     if (!block_pass_) mind_card_vram(/*allow_grow=*/false);
     if (n >= kStageRows) take_prompt();
@@ -10465,6 +10472,7 @@ bool Engine::steps_guesses() const {
 int Engine::step_rows_alone() const { return std::min(rows_, kStageRows - 1); }
 
 void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* guesses) {
+    on_state_barrier();
     // step_picks() asks this step only: taken first, so a step that throws (KvFull below) leaves no ask for the next
     const bool picks = std::exchange(step_picks_, false) && d_picks_;
     ++step_no_;   // (step_replay()'s clock)
@@ -11510,6 +11518,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 eval(tokens + call.at, call.m, false);
             }
             if (call.mark >= 0 && marks[call.mark].state && behind_states) {
+                on_state_barrier();
                 settle.now();   // the copy before is done: h_state_ is free
                 stage_to = marks[call.mark].state;
                 bool async_snap_ok = false;
@@ -11922,10 +11931,10 @@ void Engine::window(const int32_t* tokens, int t) {
     // The halves go through the layers one after the other in order, each at its own rows of r_ (run()), so not
     // where the layers keep rows of their own or do not run in order (reads_by_layer()): Inkling 2's looped core
     // ran once a token in halves, and its answers lost words.
-    if (timed && !freeze_experts_) halves_ = ahead_slots_ == 0 && reads_by_layer() && pick_way(t);
+    if (timed && !freeze_experts_ && !gdn_pingpong_enabled()) halves_ = ahead_slots_ == 0 && reads_by_layer() && pick_way(t);
     const Clock::time_point t0 = Clock::now();
     windowed_ = true;
-    snap_bits_ = snap_tokens(t);
+    snap_bits_ = snap_places_ > 0 ? snap_tokens(t) : 0u;
     snap_at_ = snap_;
     if (want_fuse && block_guess_)
         cover(std::min<int64_t>(opt_.max_context, pos_ + t + draft_block_cap()));
@@ -12088,7 +12097,9 @@ void Engine::keep(int n) {
     OnCard here(device_, split_);
     // The next card reads the window's rows again for the tokens it puts through its layers again: a right token's
     // row is the same, whatever came after it.
-    if (n < win_) {
+    if (on_keep_fast(n, win_)) {
+        // Fast GDN ping-pong + lightweight replay already handled state restoration and on_keep_truncate.
+    } else if (n < win_) {
         // The state after the last right token, when that token left it.  Else the one of the last token before
         // it that did, and the right tokens after that one go through the layers again: they come out as they
         // did, and the state with them.
