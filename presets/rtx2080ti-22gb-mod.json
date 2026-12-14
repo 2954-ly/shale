@@ -5,6 +5,11 @@
   "tokenizer": "/path/to/qwen4/tokenizer",
   "host": "127.0.0.1",
   "port": 8080,
+  "sampling": {
+    "temperature": 0.7,
+    "top_p": 0.9
+  },
+  "reasoning_loop_recovery": "recover",
   "env": {
     "STRATA_PF_I8MMA_TURING": "1",
     "STRATA_Q8_V70": "1",

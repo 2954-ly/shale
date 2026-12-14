@@ -35,6 +35,7 @@ if [[ -n "${MTP_SIDECAR}" ]]; then
   EXTRA_ARGS+=(--draft-model "${MTP_SIDECAR}")
 fi
 
+# Default non-greedy sampling avoids 256K+ greedy loops; pass --temperature 0 to override for deterministic runs.
 exec "${SHALE_BIN}" \
   --model "${MODEL_PATH}" \
   --kv q8_0 \
@@ -47,5 +48,7 @@ exec "${SHALE_BIN}" \
   --expert-swaps 0 \
   --cpu-share 0 \
   --draft-vocab-file "${DRAFT_VOCAB}" \
+  --temperature 0.7 \
+  --top-p 0.9 \
   "${EXTRA_ARGS[@]}" \
   "$@"

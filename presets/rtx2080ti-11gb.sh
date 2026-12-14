@@ -26,6 +26,7 @@ export STRATA_LMHEAD_PRUNE_SM75=0
 export STRATA_PF_SM75_COMPACT=1
 export STRATA_DECODE_V02_SM75=1
 
+# Default non-greedy sampling avoids long-context greedy loops; pass --temperature 0 to override for deterministic runs.
 exec "${SHALE_BIN}" \
   --model "${MODEL_PATH}" \
   --kv q8_0 \
@@ -36,4 +37,6 @@ exec "${SHALE_BIN}" \
   --window 4 \
   --vram-pool \
   --draft-vocab-file "${DRAFT_VOCAB}" \
+  --temperature 0.7 \
+  --top-p 0.9 \
   "$@"
