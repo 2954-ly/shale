@@ -6678,14 +6678,7 @@ static bool gdn_mma_step_impl(float* qkv, float* alpha, float* beta, const float
     if (!kernels::gdn_mma_shape(dim, n_head, k_heads, rows, snapshots)) return false;
     const size_t keys = size_t(k_heads) * dim, row = (2 * size_t(k_heads) + n_head) * dim;
     const bool use_conv_fuse = (conv_x && conv_state && conv_w && dim == 128 && !snapshots);
-    static const bool gdn_is_sm75 = [] {
-        int dev = 0, maj = 0, min = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) return false;
-        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
-        if (cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) return false;
-        return maj == 7 && min == 5;
-    }();
-    const bool eff_qkv_f16 = qkv_out_f16 && use_conv_fuse && gdn_is_sm75;
+    const bool eff_qkv_f16 = qkv_out_f16 && use_conv_fuse && kernels::gdn_mma_supports_qkv_f16(dim, n_head, k_heads);
     kernels::GdnMmaArgs args{};
     if (eff_qkv_f16) {
         const __half* const qkv_h = reinterpret_cast<const __half*>(qkv);

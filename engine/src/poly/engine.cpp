@@ -6210,10 +6210,8 @@ bool Engine::can_i8m_prompt(const Dev& w, int n) const {
 
 void Engine::lin_i8m(const Dev& w, const float* x, float* y, int n, const void* x_i8m, int rows_per_x) {
 #if !defined(STRATA_GPU_METAL)
-    if ((rows_per_x == 0 || rows_per_x == w.n_out) && try_lin_fp16tc(w, x, y, n)) {
-        if (w.scale != 1.0f) axpy(y, w.scale, y, n * w.n_out, false, st_);
-        return;
-    }
+    // Callers with a pre-quantized x_i8m buffer (e.g. fused gdn_out / mul_sigmoid_i8m) may intentionally skip
+    // writing/gating the FP32 `x` buffer; never hijack `x_i8m` into `try_lin_fp16tc(w, x, ...)`.
     if (x_i8m && can_i8m_prompt(w, n)) {
         mmq_->mul(w.p, (int) w.type, w.n_out, w.n_in, 0, 1, x_i8m, nullptr, nullptr, n, n, y, w.n_out, st_, nullptr,
                   w.soa == 1 ? 3 : w.soa == 2 ? 4 : 0);

@@ -1631,6 +1631,17 @@ bool gdn_mma_available(int dim, int heads, int key_heads) {
     if (cudaGetDevice(&device) != cudaSuccess) { (void) cudaGetLastError(); return false; }
     return gdn_mma_prepare(device, gdn_mma_device_path(device, heads));
 }
+bool gdn_mma_supports_qkv_f16(int dim, int heads, int key_heads) {
+#if defined(__HIPCC__)
+    (void) dim; (void) heads; (void) key_heads;
+    return false;
+#else
+    if (!gdn_mma_available(dim, heads, key_heads)) return false;
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= GGML_CUDA_MAX_DEVICES) return false;
+    return gdn_mma_device_path(device, heads) == GdnMmaPath::slice32_one_block && gdn_mma_sm75_2cta_ready[device];
+#endif
+}
 bool gdn_mma_supported(const GdnMmaArgs& a) {
     if (!gdn_mma_shape(a.dim, a.heads, a.key_heads, a.rows, false) ||
         !a.q || !a.k || !a.v || !a.log_decay || !a.beta || !a.state || !a.output || !a.state_out ||
@@ -1650,6 +1661,16 @@ bool gdn_mma_try(const GdnMmaArgs& a, void* stream) {
     if (cudaGetDevice(&device) != cudaSuccess) throw std::runtime_error("GDN MMA: current CUDA device unavailable");
     const auto path = gdn_mma_device_path(device, a.heads);
     if (!gdn_mma_prepare(device, path)) return false;
+    if (a.qkv_is_f16) {
+#if defined(__HIPCC__)
+        return false;
+#else
+        if (path != GdnMmaPath::slice32_one_block || device < 0 || device >= GGML_CUDA_MAX_DEVICES ||
+            !gdn_mma_sm75_2cta_ready[device]) {
+            return false;
+        }
+#endif
+    }
     ggml_cuda_gdn_mma_args raw{};
     raw.q=a.q; raw.k=a.k; raw.v=a.v; raw.g=a.log_decay; raw.beta=a.beta;
     raw.state=a.state; raw.state_out=a.state_out; raw.dst=a.output;
@@ -1691,6 +1712,7 @@ void gdn_mma_launch(const ggml_cuda_gdn_mma_args& a, GdnMmaPath path, cudaStream
                 break;
             }
 #endif
+            if (a.qkv_is_f16) throw std::invalid_argument("GDN MMA: qkv_is_f16 requires sm_75 2-CTA kernel");
             gdn_single<16,32,1><<<a.H*a.n_seqs*4,dim3(32,8),sizeof(shared<16,32>),stream>>>(a);
             break;
         }
