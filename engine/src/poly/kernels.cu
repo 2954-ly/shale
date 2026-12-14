@@ -261,6 +261,55 @@ __global__ void gemv_rows_bf16_sm75_kernel(const uint16_t* __restrict__ w1, cons
     }
 }
 
+// Shale v0.5 D1-B: Low-register uint2 Split-K BF16 GEMV for medium-small outputs (e.g. router 257x2048 at M=5..8).
+template<int NCOLS, int K_WARPS>
+__launch_bounds__(K_WARPS * 32, 8)
+__global__ void gemv_rows_bf16_u2_splitk_kernel(const uint16_t* __restrict__ w1, const uint16_t* __restrict__ w2,
+                                                const float* __restrict__ x, float* __restrict__ y1, float* __restrict__ y2,
+                                                int n_in, int n_out1, int n_out2) {
+    const int warp = int(threadIdx.x >> 5);
+    const int lane = int(threadIdx.x & 31);
+    const int o_all = int(blockIdx.x);
+    if (o_all >= n_out1 + n_out2) return;
+    const bool second = o_all >= n_out1;
+    const int o = second ? (o_all - n_out1) : o_all;
+    const int n_out = second ? n_out2 : n_out1;
+    const int n4 = n_in >> 2;
+    const uint2* wrow = reinterpret_cast<const uint2*>((second ? w2 : w1) + size_t(o) * n_in);
+    float acc[NCOLS];
+#pragma unroll
+    for (int t = 0; t < NCOLS; ++t) acc[t] = 0.0f;
+    for (int j = warp * 32 + lane; j < n4; j += K_WARPS * 32) {
+        const uint2 wv = __ldcs(wrow + j);
+        const float w0 = __uint_as_float(wv.x << 16);
+        const float w1f = __uint_as_float(wv.x & 0xffff0000u);
+        const float w2f = __uint_as_float(wv.y << 16);
+        const float w3 = __uint_as_float(wv.y & 0xffff0000u);
+#pragma unroll
+        for (int t = 0; t < NCOLS; ++t) {
+            const float4 xa = __ldg(reinterpret_cast<const float4*>(x + size_t(t) * n_in) + j);
+            acc[t] = fmaf(w0, xa.x, acc[t]);
+            acc[t] = fmaf(w1f, xa.y, acc[t]);
+            acc[t] = fmaf(w2f, xa.z, acc[t]);
+            acc[t] = fmaf(w3, xa.w, acc[t]);
+        }
+    }
+    __shared__ float s_part[K_WARPS][NCOLS];
+#pragma unroll
+    for (int t = 0; t < NCOLS; ++t) {
+        const float s = warp_sum(acc[t]);
+        if (lane == 0) s_part[warp][t] = s;
+    }
+    __syncthreads();
+    if (warp == 0 && lane < NCOLS) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < K_WARPS; ++w) sum += s_part[w][lane];
+        float* const yo = second ? y2 : y1;
+        yo[size_t(lane) * n_out + o] = sum;
+    }
+}
+
 static bool poly_decode_kernels_sm75_on() {
 #if !defined(__HIPCC__)
     static const bool on = [] {
@@ -309,12 +358,36 @@ static bool poly_decode_v02_sm75_on() {
 #endif
 }
 
+static bool poly_dense_v05_on() {
+#if !defined(__HIPCC__)
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_DENSE_V05");
+        if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
+        return poly_decode_kernels_sm75_on();
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
 static bool try_gemv_rows_bf16_sm75(const uint16_t* w1, const uint16_t* w2, const float* x,
                                     float* y1, float* y2, int n_in, int n_out1, int n_out2,
                                     int rows, cudaStream_t s) {
     if (!poly_decode_kernels_sm75_on() || rows < 2 || rows > 8 || (n_in & 127) != 0) return false;
     if ((((uintptr_t) w1 | (uintptr_t) w2) & 7u) != 0u || (((uintptr_t) x) & 15u) != 0u) return false;
-    if (n_out1 + n_out2 > 320)
+    const int n_tot = n_out1 + n_out2;
+    if (poly_dense_v05_on() && rows >= 5 && rows <= 8 && n_in >= 1024 && n_tot > 128 && n_tot <= 320) {
+        switch (rows) {
+        case 5: gemv_rows_bf16_u2_splitk_kernel<5, 2><<<(unsigned) n_tot, 64, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+        case 6: gemv_rows_bf16_u2_splitk_kernel<6, 2><<<(unsigned) n_tot, 64, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+        case 7: gemv_rows_bf16_u2_splitk_kernel<7, 2><<<(unsigned) n_tot, 64, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+        case 8: gemv_rows_bf16_u2_splitk_kernel<8, 2><<<(unsigned) n_tot, 64, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2); break;
+        default: break;
+        }
+        return true;
+    }
+    if (n_tot > 320)
         launch_gemv_rows_bf16_sm75_w<4>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows, s);
     else
         launch_gemv_rows_bf16_sm75_w<2>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows, s);
