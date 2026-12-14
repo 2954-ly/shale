@@ -11224,6 +11224,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     const bool do_sample = !next_ && !picks && std::exchange(eval_sample_, false) && want_logits && n == 1 &&
                            gpu_sample_.ready && eval_sample_params_.temperature > 0.0f;
     sampled_ok_ = false;
+    sampled_penalized_ = false;
     sampled_n_ = 0;
     OnCard here(device_, split_);
     struct WantsLogits {
@@ -11279,6 +11280,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
             if (do_sample &&
                 kernels::gpu_sample_sm75_launch(&gpu_sample_, logits_, n_vocab_, 1, eval_sample_params_, st_)) {
                 sampled_ok_ = true;
+                sampled_penalized_ = (eval_sample_params_.n_pen > 0);
                 sampled_n_ = 1;
                 return;
             }
@@ -12018,6 +12020,7 @@ void Engine::window(const int32_t* tokens, int t) {
     const bool do_sample = !picks && std::exchange(eval_sample_, false) && gpu_sample_.ready &&
                            eval_sample_params_.temperature > 0.0f && t >= 1 && t <= gpu_sample_.max_rows;
     sampled_ok_ = false;
+    sampled_penalized_ = false;
     sampled_n_ = 0;
     const bool raw_h = draft_ && draft_h_from_residual();
     float* h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
@@ -12036,11 +12039,15 @@ void Engine::window(const int32_t* tokens, int t) {
         if (picks && lmhead_prune_.ready && output_.scale == 1.0f) tail_mode = 2;
         else if (picks) tail_mode = 3;
         else if (do_sample && eval_sample_params_.n_pen == 0) tail_mode = 1;
+        else if (do_sample && eval_sample_params_.n_pen > 0 &&
+                 eval_sample_params_.n_pen <= kernels::kGpuSampleMaxPen &&
+                 kernels::gpu_penalty_v05_enabled()) tail_mode = 4;
     }
     if (tail_mode != 0) {
-        if (tail_mode == 1) {
+        if (tail_mode == 1 || tail_mode == 4) {
             kernels::gpu_sample_sm75_set_exec_params(&gpu_sample_, eval_sample_params_);
             sampled_ok_ = true;
+            sampled_penalized_ = (tail_mode == 4);
             sampled_n_ = t;
         }
         const std::vector<int> tkey{INT_MIN + 3, t, tail_mode, raw_h ? 1 : 0, (prompt_lent_ || work_lent_) ? 1 : 0};
@@ -12066,7 +12073,8 @@ void Engine::window(const int32_t* tokens, int t) {
                                            cs(st_)),
                            "logits");
                     } else {
-                        kernels::gpu_sample_sm75_launch_graphed(&gpu_sample_, wlogits_, n_vocab_, t, st_);
+                        kernels::gpu_sample_sm75_launch_graphed(&gpu_sample_, wlogits_, n_vocab_, t, st_,
+                                                                /*with_penalty=*/tail_mode == 4);
                     }
                 }
             });
@@ -12099,6 +12107,7 @@ void Engine::window(const int32_t* tokens, int t) {
             } else if (do_sample &&
                        kernels::gpu_sample_sm75_launch(&gpu_sample_, wlogits_, n_vocab_, t, eval_sample_params_, st_)) {
                 sampled_ok_ = true;
+                sampled_penalized_ = (eval_sample_params_.n_pen > 0);
                 sampled_n_ = t;
             } else {
                 ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,

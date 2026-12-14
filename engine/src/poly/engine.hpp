@@ -454,6 +454,10 @@ public:
         if (next_) return next_->has_sampled(i);
         return sampled_ok_ && i >= 0 && i < sampled_n_ && gpu_sample_.h_sampled && gpu_sample_.h_sampled[i] >= 0;
     }
+    bool sampled_penalized() const {
+        if (next_) return next_->sampled_penalized();
+        return sampled_penalized_;
+    }
     int32_t sampled(int i) const {
         if (next_) return next_->sampled(i);
         return gpu_sample_.h_sampled[i];
@@ -1337,6 +1341,7 @@ protected:
     kernels::GpuSampleState gpu_sample_;           ///< Arch 5B: GPU T > 0 full-vocab sampler (STRATA_GPU_SAMPLE=1)
     bool eval_sample_ = false;
     bool sampled_ok_ = false;
+    bool sampled_penalized_ = false;
     int sampled_n_ = 0;
     kernels::GpuSampleParams eval_sample_params_{};
     void* dense_soa_scratch_ = nullptr;            ///< transient <= 24 MiB GPU scratch for load-time in-place SoA repack

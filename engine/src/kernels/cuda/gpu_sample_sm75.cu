@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace strata::kernels {
 namespace {
@@ -18,6 +19,7 @@ namespace {
 constexpr int kGridBlocks = 64;
 constexpr int kMaxCand    = 2048;
 constexpr int kMaxPen     = 2048;
+constexpr int kPenBlocks  = (kGpuSampleMaxPen + 255) / 256;
 constexpr int kHistBins    = 64;
 constexpr float kInitMargin = 12.0f;  // initial candidate filter margin
 constexpr float kHistRange  = 32.0f;  // 0.5 logit/bin across [0, 32.0) for exact over+under refilter
@@ -42,7 +44,7 @@ __device__ __forceinline__ bool cand_better(float va, int32_t ia, float vb, int3
     return (va > vb) || (va == vb && ia < ib);
 }
 
-// Optional Pass 0: apply repeat / frequency / presence penalty in-place on row 0..n_rows-1.
+// Optional Pass 0: apply repeat / frequency / presence penalty in-place on row 0..n_rows-1 (legacy non-graph path).
 __global__ void __launch_bounds__(256)
 gpu_sample_penalty_kernel(float* __restrict__ logits, int n_vocab, int n_rows,
                           const int32_t* __restrict__ pen_ids, const int32_t* __restrict__ pen_cnt,
@@ -58,6 +60,50 @@ gpu_sample_penalty_kernel(float* __restrict__ logits, int n_vocab, int n_rows,
         float& l = logits[size_t(r) * size_t(n_vocab) + size_t(id)];
         l = (l <= 0.0f) ? (l * p_rep) : (l / p_rep);
         l -= sub;
+    }
+}
+
+// Shale v0.5 D6-D: Graph-capturable exact multi-row sliding-window repeat/frequency/presence penalty kernel.
+// Reads dynamic n_pen, penalty params, win_add/win_drop, and deduplicated (pen_ids, pen_cnt) directly from
+// mapped pinned host memory (0 B extra VRAM, zero H2D cudaMemcpyAsync inside the Verify-Tail CUDA Graph).
+// Grid = (kPenBlocks, 1, 1), Block = 256. Idle blocks beyond n_pen exit on instruction 1; 0 B STACK/LOCAL.
+__global__ void __launch_bounds__(256, 4)
+gpu_sample_penalty_sliding_kernel(float* __restrict__ logits, int n_vocab, int n_rows,
+                                  const int32_t* __restrict__ pen_ids,
+                                  const int32_t* __restrict__ pen_cnt,
+                                  const GpuSampleExecParams* __restrict__ h_ep) {
+    const int n_pen = h_ep->n_pen;
+    const int base = int(blockIdx.x) * 256;
+    if (base >= n_pen) return;
+    const int tid = int(threadIdx.x);
+    const int i = base + tid;
+
+    __shared__ int32_t s_add[7];
+    __shared__ int32_t s_drop[7];
+    if (tid < 7) {
+        s_add[tid]  = h_ep->win_add[tid];
+        s_drop[tid] = h_ep->win_drop[tid];
+    }
+    __syncthreads();
+
+    if (i >= n_pen) return;
+    const int32_t id = pen_ids[i];
+    if (id < 0 || id >= n_vocab) return;
+    int32_t c = pen_cnt[i];
+    const float p_rep  = h_ep->penalty_repeat;
+    const float p_freq = h_ep->penalty_freq;
+    const float p_pres = h_ep->penalty_present;
+
+    for (int r = 0; r < n_rows; ++r) {
+        if (r > 0) {
+            if (id == s_add[r - 1])  ++c;
+            if (id == s_drop[r - 1]) --c;
+        }
+        if (c > 0) {
+            float& l = logits[size_t(r) * size_t(n_vocab) + size_t(id)];
+            l = (l <= 0.0f) ? (l * p_rep) : (l / p_rep);
+            l -= float(c) * p_freq + p_pres;
+        }
     }
 }
 
@@ -517,6 +563,15 @@ bool spec_reject_enabled() {
     return on;
 }
 
+bool gpu_penalty_v05_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_GPU_PENALTY_V05");
+        if (v && v[0] != '\0') return std::atoi(v) != 0;
+        return true;
+    }();
+    return on;
+}
+
 bool gpu_sample_sm75_init(GpuSampleState* st, int max_rows) {
     if (!st || max_rows <= 0 || max_rows > 8) return false;
     gpu_sample_sm75_free(st);
@@ -535,6 +590,8 @@ bool gpu_sample_sm75_init(GpuSampleState* st, int max_rows) {
     if (cudaMalloc(&st->d_draft_spec,  sizeof(DraftSpecParams)) != cudaSuccess) return fail();
     if (cudaMalloc(&st->d_exec_params, sizeof(GpuSampleExecParams)) != cudaSuccess) return fail();
     if (cudaHostAlloc(&st->h_sampled,     size_t(max_rows) * sizeof(int32_t), cudaHostAllocMapped) != cudaSuccess) return fail();
+    if (cudaHostAlloc(&st->h_pen_ids,     size_t(kGpuSampleMaxPen) * sizeof(int32_t), cudaHostAllocMapped) != cudaSuccess) return fail();
+    if (cudaHostAlloc(&st->h_pen_cnt,     size_t(kGpuSampleMaxPen) * sizeof(int32_t), cudaHostAllocMapped) != cudaSuccess) return fail();
     if (cudaHostAlloc(&st->h_draft_spec,  sizeof(DraftSpecParams), cudaHostAllocMapped) != cudaSuccess) return fail();
     if (cudaHostAlloc(&st->h_exec_params, sizeof(GpuSampleExecParams), cudaHostAllocMapped) != cudaSuccess) return fail();
     *st->h_draft_spec  = DraftSpecParams{};
@@ -561,6 +618,8 @@ void gpu_sample_sm75_free(GpuSampleState* st) {
     if (st->d_draft_spec)  cudaFree(st->d_draft_spec);
     if (st->d_exec_params) cudaFree(st->d_exec_params);
     if (st->h_sampled)     cudaFreeHost(st->h_sampled);
+    if (st->h_pen_ids)     cudaFreeHost(st->h_pen_ids);
+    if (st->h_pen_cnt)     cudaFreeHost(st->h_pen_cnt);
     if (st->h_draft_spec)  cudaFreeHost(st->h_draft_spec);
     if (st->h_exec_params) cudaFreeHost(st->h_exec_params);
     *st = GpuSampleState{};
@@ -569,15 +628,30 @@ void gpu_sample_sm75_free(GpuSampleState* st) {
 void gpu_sample_sm75_set_exec_params(GpuSampleState* st, const GpuSampleParams& params) {
     if (!st || !st->ready || !st->h_exec_params) return;
     GpuSampleExecParams ep{};
-    ep.temperature   = params.temperature;
-    ep.top_p         = params.top_p;
-    ep.min_p         = params.min_p;
-    ep.top_k         = params.top_k;
-    ep.n_draft_slots = (params.n_draft_slots > 0 && params.draft_slots) ? params.n_draft_slots : 0;
-    ep.need_full_sum = (params.top_k == 0 && params.top_p < 1.0f) ? 1 : 0;
+    ep.temperature     = params.temperature;
+    ep.top_p           = params.top_p;
+    ep.min_p           = params.min_p;
+    ep.top_k           = params.top_k;
+    ep.n_draft_slots   = (params.n_draft_slots > 0 && params.draft_slots) ? params.n_draft_slots : 0;
+    ep.need_full_sum   = (params.top_k == 0 && params.top_p < 1.0f) ? 1 : 0;
+    ep.penalty_repeat  = params.penalty_repeat;
+    ep.penalty_freq    = params.penalty_freq;
+    ep.penalty_present = params.penalty_present;
+    if (params.n_pen > 0 && params.n_pen <= kGpuSampleMaxPen && params.pen_ids && params.pen_cnt &&
+        st->h_pen_ids && st->h_pen_cnt) {
+        ep.n_pen = params.n_pen;
+        std::memcpy(st->h_pen_ids, params.pen_ids, size_t(params.n_pen) * sizeof(int32_t));
+        std::memcpy(st->h_pen_cnt, params.pen_cnt, size_t(params.n_pen) * sizeof(int32_t));
+    } else {
+        ep.n_pen = 0;
+    }
     for (int i = 0; i < 8; ++i) {
         ep.u[i]     = params.u[i];
         ep.u_acc[i] = params.u_acc[i];
+    }
+    for (int i = 0; i < 7; ++i) {
+        ep.win_add[i]  = params.win_add[i];
+        ep.win_drop[i] = params.win_drop[i];
     }
     *st->h_exec_params = ep;
 }
@@ -591,11 +665,17 @@ static bool gpu_sample_d4_inline_ep_on() {
     return on;
 }
 
-bool gpu_sample_sm75_launch_graphed(GpuSampleState* st, float* d_logits, int n_vocab, int n_rows, void* stream) {
+bool gpu_sample_sm75_launch_graphed(GpuSampleState* st, float* d_logits, int n_vocab, int n_rows, void* stream,
+                                    bool with_penalty) {
     if (!st || !st->ready || !d_logits || !st->d_exec_params || !st->h_exec_params ||
         n_vocab <= 0 || n_rows <= 0 || n_rows > st->max_rows)
         return false;
     const cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    if (with_penalty) {
+        if (!st->h_pen_ids || !st->h_pen_cnt) return false;
+        gpu_sample_penalty_sliding_kernel<<<unsigned(kPenBlocks), 256, 0, cs>>>(
+            d_logits, n_vocab, n_rows, st->h_pen_ids, st->h_pen_cnt, st->h_exec_params);
+    }
     const bool inline_ep = gpu_sample_d4_inline_ep_on();
     if (!inline_ep) {
         if (cudaMemcpyAsync(st->d_exec_params, st->h_exec_params, sizeof(GpuSampleExecParams),
@@ -628,8 +708,15 @@ bool gpu_sample_sm75_launch(GpuSampleState* st, float* d_logits, int n_vocab, in
                             const GpuSampleParams& params, void* stream) {
     if (!st || !st->ready || !d_logits || n_vocab <= 0 || n_rows <= 0 || n_rows > st->max_rows || params.temperature <= 0.0f)
         return false;
-    if (params.n_pen > kMaxPen) return false;
+    const bool pen_v05 = gpu_penalty_v05_enabled();
+    const int max_pen = pen_v05 ? kGpuSampleMaxPen : kMaxPen;
+    if (params.n_pen > max_pen) return false;
     const cudaStream_t cs = static_cast<cudaStream_t>(stream);
+
+    if (pen_v05 && params.n_pen > 0 && params.pen_ids && params.pen_cnt) {
+        gpu_sample_sm75_set_exec_params(st, params);
+        return gpu_sample_sm75_launch_graphed(st, d_logits, n_vocab, n_rows, stream, /*with_penalty=*/true);
+    }
 
     if (params.n_pen > 0 && params.pen_ids && params.pen_cnt) {
         if (cudaMemcpyAsync(st->d_pen_ids, params.pen_ids, size_t(params.n_pen) * sizeof(int32_t),
@@ -643,7 +730,7 @@ bool gpu_sample_sm75_launch(GpuSampleState* st, float* d_logits, int n_vocab, in
     }
 
     gpu_sample_sm75_set_exec_params(st, params);
-    return gpu_sample_sm75_launch_graphed(st, d_logits, n_vocab, n_rows, stream);
+    return gpu_sample_sm75_launch_graphed(st, d_logits, n_vocab, n_rows, stream, /*with_penalty=*/false);
 }
 
 }  // namespace strata::kernels
