@@ -10,6 +10,7 @@
     "top_p": 0.9
   },
   "answer_room": false,
+  "min_max_tokens": 32768,
   "reasoning_loop_recovery": "recover",
   "env": {
     "STRATA_PF_I8MMA_TURING": "1",
