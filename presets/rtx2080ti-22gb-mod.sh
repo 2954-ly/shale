@@ -2,8 +2,8 @@
 # Shale v0.5 Preset: Modded NVIDIA RTX 2080 Ti 22GB (sm_75, 616 GB/s, 320W)
 # Status: HARDWARE-VERIFIED on physical RTX 2080 Ti 22GB (7400 MHz MEM / +90 MHz GR) + Xeon E5-2698B v3
 # Verified footprint (Qwen4-35B-A3B SC117 GSQ-RCO IQ3_XXS + 1207 MTP + 131K EN/ZH draft vocab):
-#   10,496 / 10,496 routed experts 100% VRAM-resident, 128K pure VRAM hot ring + 512K UVA hybrid ring,
-#   steady peak ~19.3 GiB, 0 CPU spill.
+#   10,496 / 10,496 routed experts 100% VRAM-resident, 256K pure VRAM hot ring + 512K UVA hybrid ring,
+#   steady peak ~20.9 GiB (~1.0 GiB free headroom), 0 CPU spill.
 #   16K Cold Prefill: 5,711-5,737 tok/s steady (5,941.6 peak) | 4K Code Decode (T=0.7): 534.1 tok/s |
 #   16K Code Decode (T=0): 505.8-511.1 tok/s | 40-Turn 3D Task Avg: 245.93 tok/s (peak 315.3).
 set -euo pipefail
@@ -53,7 +53,7 @@ fi
 exec "${SHALE_BIN}" \
   --model "${MODEL_PATH}" \
   --kv q8_0 \
-  --kv-resident 131072 \
+  --kv-resident 262144 \
   --max-context 524288 \
   --prompt-batch 2048 \
   --lookup 3 \

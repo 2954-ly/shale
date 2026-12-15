@@ -9,6 +9,7 @@
     "temperature": 0.7,
     "top_p": 0.9
   },
+  "answer_room": false,
   "reasoning_loop_recovery": "recover",
   "env": {
     "STRATA_PF_I8MMA_TURING": "1",
@@ -38,7 +39,7 @@
   },
   "args": [
     "--kv", "q8_0",
-    "--kv-resident", "131072",
+    "--kv-resident", "262144",
     "--max-context", "524288",
     "--prompt-batch", "2048",
     "--lookup", "3",
