@@ -10,6 +10,8 @@
 
 > **Generating `qwen4-draft-80512-bilingual.bin`**: Use [`tools/build_draft_vocab.py`](../tools/build_draft_vocab.py) with `--k 80512 --mode bilingual-balanced --wave-align 2176` to build the compact `80,512`-row wave-aligned EN+ZH+Code draft vocabulary (saving `84 MiB` VRAM and cutting Draft Head time by `-34.6%` vs 131K), or omit `--draft-vocab-file` and pass `--draft-vocab 151552`.
 
+> **Quantized Model & Anti-Reasoning-Loop Notice**: For best stability, match the verified **`GSQ-RCO IQ3_XXS` (`3.25 bpw` mixed-precision)** quant (or use a higher-bit quant like `Q4_K_M` / `UD-Q4_K_XL` if VRAM permits) — other aggressive `IQ3_XXS` builds (e.g., `UD-IQ3_XXS`) are far more prone to repetitive thinking and CoT collapse. Always keep non-greedy sampling (`T=0.7, top_p=0.9`) and `"reasoning_loop_recovery": "recover"` enabled in server mode; avoid high default `presence_penalty` unless troubleshooting an alternative quant.
+
 > **Preventing Client 4K/8K Truncation (`min_max_tokens`)**: Many OpenAI-compatible frontends send small default `max_tokens` (e.g. `4096` or `8192`), which silently truncates long `<think>` + code responses. Setting `"min_max_tokens": 32768` and `"answer_room": false` in the server JSON automatically raises client requests with `256 <= max_tokens < 32768` up to `min(32768, remaining_context)` while leaving short probes (`< 256`) untouched.
 
 > **Clock Sweet Spot (Modded 2080 Ti 22GB)**: In P2 compute state, `MEM=+1200` (~7,400 MHz effective) + `GR=+90 MHz` delivers the best sustained throughput without thermal throttling. Higher core offsets (`GR=+120 MHz`) hit 75–77°C under sustained load and throttle below `+90 MHz`.

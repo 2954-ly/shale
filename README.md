@@ -55,6 +55,21 @@ Seeing `IQ3` in the filename often triggers skepticism about severe accuracy los
 - **`Q8_0` (`280` tensors) & `Q6_K / Q5_K / Q4_K` (`78` tensors)**: Shared experts, GR attention projections, and the LM Head (`output.weight: Q6_K`) stay at high precision; Gumbel-Softmax optimized codebooks (`IQ3/IQ2`) compress only the redundant 256-way routed MoE experts.
 - **Verified Fidelity + Zero Refusal**: Official ISTA-DASLab benchmark average is **`76.08` vs `75.91` native BF16 (`100.2%` retention)**; `Shale v0.6` against unmodified upstream `strata-poly` passes `63K` real long-session KLD at **`Top-1 = 64/64 (100.00%)`** (`meanKLD = 7.421e-04`) and `352K` cross-256K 3-needle NIAH at `100%` recall.
 
+### Important Notice: Model Quantization & Preventing Reasoning Loops / CoT Collapse
+
+> **Please read before deploying**: Most community reports of **repetitive thinking loops, chain-of-thought (CoT) collapse, or empty/truncated answers** are caused by mismatched ultra-low-bit quantizations or client-side sampling/token limits rather than kernel drift.
+
+1. **Use the same quantized model whenever possible (`GSQ-RCO IQ3_XXS`)**:
+   - Not all `IQ3_XXS` GGUFs are equal. Different quantization recipes assign wildly different bitwidths to attention, norms, shared experts, and the LM head.
+   - Our verified stability and speed benchmarks use **ISTA-DASLab's `GSQ-RCO IQ3_XXS` (`3.25 bpw`, non-uniform mixed precision)** (specifically the `SC117` abliterated build). Other aggressive `IQ3_XXS` builds (such as standard/dynamic `UD-IQ3_XXS` variants with heavier compression on sensitive tensors) are noticeably more prone to CoT repetition and reasoning collapse on long multi-turn tasks.
+   - If you cannot use `GSQ-RCO IQ3_XXS`, prefer a higher-precision quant (such as `Q4_K_M` / `UD-Q4_K_XL` if VRAM permits) rather than an arbitrary `IQ3_XXS` file.
+2. **Built-in Anti-Loop & CoT Collapse Mitigations (`v0.6` Recommended Config)**:
+   - **Avoid greedy decoding (`T=0`) for daily/long reasoning**: Always use non-greedy sampling (`"temperature": 0.7`, `"top_p": 0.9`). Greedy decoding (`T=0`) on long context or multi-turn agent loops easily enters degenerate repetition.
+   - **Enable `"reasoning_loop_recovery": "recover"`** in server JSON (pre-enabled in [`presets/rtx2080ti-22gb-mod.json`](./presets/rtx2080ti-22gb-mod.json)): If a reasoning chain ever falls into a repetitive loop, `serve.server` automatically detects it, closes the stuck `<think>` block, and recovers cleanly into the final answer.
+   - **Avoid high default `presence_penalty`**: We tested `presence_penalty=0.6` and intentionally removed it from the default preset because it degrades complex coding/3D geometry accuracy; only apply a mild penalty (e.g., `0.2–0.4`, accelerated by `STRATA_GPU_PENALTY_V05=1`) if an alternative quant still loops.
+   - **Prevent silent 4K/8K client truncation**: Keep `"answer_room": false` and `"min_max_tokens": 32768` in server config so frontends sending small default `max_tokens` (e.g., `4096`/`8192`) do not cut off the model mid-`<think>` and produce empty answers.
+   - **Engine-level fixes included in `v0.6`**: Fixed the `gpu_sample` `top_k=0` flat fallback edge case and `Engine::load_state()` async sync reset, eliminating sampling-path anomalies across long sessions.
+
 ---
 
 ## Version Evolution (`v0.1` → `v0.6`)
