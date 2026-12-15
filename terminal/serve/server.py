@@ -11426,6 +11426,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.engine != "strata" or (poly_engine(cfg) and cfg.get("arch") != "qwen4exp"):
         svc.model_arch = None
     svc.answer_room = cfg.get("answer_room") is not False
+    mmt = cfg.get("min_max_tokens")
+    svc.min_max_tokens = int(mmt) if isinstance(mmt, int) and not isinstance(mmt, bool) and mmt > 0 else 0
     if svc.min_max_tokens > 0:
         print(f"[strata] min_max_tokens: {svc.min_max_tokens} (client requests with max_tokens >= 256 are raised to at least this floor)", flush=True)
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
