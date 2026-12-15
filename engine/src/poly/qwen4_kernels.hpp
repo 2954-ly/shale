@@ -349,6 +349,22 @@ void q4_qsa_cold_gather_remap(int32_t* sel_ids, const int32_t* sel_count, int se
                               const int8_t* h_kc, const uint16_t* h_ks, const int8_t* h_vc, const uint16_t* h_vs,
                               int8_t* dst_kc, uint16_t* dst_ks, int8_t* dst_vc, uint16_t* dst_vs,
                               int kv_stride, int sc_stride, void* stream);
+
+/// Shale v0.6 512K long-context decode control mask (env STRATA_DEC_512K_V06, default 3 on CUDA, 0 = off).
+/// bit0(1): 0-extra-VRAM per-layer GPU cross-step cold-block cache (CUDA-Graph safe, 0-ULP).
+/// bit1(2): 15-bit focused-range QSA Top-K p12 binning + vectorized fallback (eliminates 512K cand_cnt overflow).
+int q4_dec_512k_v06_mask();
+
+/// Shale v0.6 512K Decode: GPU-resident set-associative cold-block lookup, miss fill (coalesced PCIe burst),
+/// and in-place 0x40000000-flagged remap of `sel_ids`. Fixed-grid, zero CPU sync, 100% CUDA Graph capturable.
+void q4_qsa_dec_cache_lookup_fill(int32_t* sel_ids, const int32_t* sel_count, int sel_cap, int rows,
+                                  int top_blocks, int idx_block,
+                                  int64_t pos, const long long* at, int hot_margin, int ring,
+                                  int32_t* dec_tags, uint32_t* dec_rr, int n_sets, int ways, int layer_slot_base,
+                                  int32_t* miss_blk, int32_t* miss_slot, int miss_cap, int32_t* d_n_miss,
+                                  const int8_t* h_kc, const uint16_t* h_ks, const int8_t* h_vc, const uint16_t* h_vs,
+                                  int8_t* dst_kc, uint16_t* dst_ks, int8_t* dst_vc, uint16_t* dst_vs,
+                                  int kv_stride, int sc_stride, void* stream);
 #endif
 
 }  // namespace strata::poly

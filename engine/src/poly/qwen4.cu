@@ -1832,6 +1832,16 @@ q4_qsa_topk_2pass_sm75_kernel(const float* __restrict__ score, int score_stride,
     if (tid == 0) sel_count[qi] = top_blocks * idx_block + n_tail;
 }
 
+// Shale v0.6 512K Decode Bit 1: 15-bit focused-range monotonic bin map for QSA scores.
+// Maps IEEE-754 exponents [120..150] ([2^-7, 2^24) = [0.0078, 16.7M)) with 6-bit mantissa precision
+// (64 bins/octave = 16x finer than top-11-bit raw key) into bins [1..1984]; bin 0 for < 2^-7, bin 1985 for >= 2^24.
+__device__ __forceinline__ uint32_t qsa_p12_bin(uint32_t k) {
+    if (k < 0xbc000000u) return 0u;
+    if (k >= 0xcb800000u) return 1985u;
+    return 1u + ((k - 0xbc000000u) >> 17);
+}
+
+template <bool FINE_BIN = false>
 __global__ void __launch_bounds__(256)
 q4_qsa_topk_p12_kernel(const float* __restrict__ score, int score_stride,
                        Q4QsaTopkRowWs* __restrict__ ws, int S,
@@ -1855,20 +1865,25 @@ q4_qsa_topk_p12_kernel(const float* __restrict__ score, int score_stride,
     const int b1 = min(nv, b0 + chunk);
     const float* sc = score + (size_t) qi * score_stride;
 
+    auto to_bin = [](uint32_t k) -> uint32_t {
+        if constexpr (FINE_BIN) return qsa_p12_bin(k);
+        else return k >> 21;
+    };
+
     const int mis = (int) ((((uintptr_t) (sc + b0)) & 15u) >> 2);
     const int b_al0 = min(b1, b0 + ((4 - mis) & 3));
     const int b_al1 = b_al0 + ((b1 - b_al0) & ~3);
-    for (int b = b0 + tid; b < b_al0; b += 256) atomicAdd(&sh[order_key(sc[b]) >> 21], 1);
+    for (int b = b0 + tid; b < b_al0; b += 256) atomicAdd(&sh[to_bin(order_key(sc[b]))], 1);
     const float4* sc4 = reinterpret_cast<const float4*>(sc + b_al0);
     const int n4 = (b_al1 - b_al0) >> 2;
     for (int i = tid; i < n4; i += 256) {
         const float4 v = sc4[i];
-        q4_warp_hist_add(sh, order_key(v.x) >> 21, lane);
-        q4_warp_hist_add(sh, order_key(v.y) >> 21, lane);
-        q4_warp_hist_add(sh, order_key(v.z) >> 21, lane);
-        q4_warp_hist_add(sh, order_key(v.w) >> 21, lane);
+        q4_warp_hist_add(sh, to_bin(order_key(v.x)), lane);
+        q4_warp_hist_add(sh, to_bin(order_key(v.y)), lane);
+        q4_warp_hist_add(sh, to_bin(order_key(v.z)), lane);
+        q4_warp_hist_add(sh, to_bin(order_key(v.w)), lane);
     }
-    for (int b = b_al1 + tid; b < b1; b += 256) atomicAdd(&sh[order_key(sc[b]) >> 21], 1);
+    for (int b = b_al1 + tid; b < b1; b += 256) atomicAdd(&sh[to_bin(order_key(sc[b]))], 1);
     __syncthreads();
 
     Q4QsaTopkRowWs& row = ws[qi];
@@ -1916,12 +1931,14 @@ q4_qsa_topk_p12_kernel(const float* __restrict__ score, int score_stride,
         row.d0 = (uint32_t) d;
         row.above0 = (uint32_t) cum;
         row.cand_cnt = sh[d];
-        row.fast_mode = (sh[d] <= (uint32_t) kQsaTopkCandCap) ? 1u : 0u;
+        const bool bin_ok = FINE_BIN ? (d >= 1 && d <= 1984) : true;
+        row.fast_mode = (bin_ok && sh[d] <= (uint32_t) kQsaTopkCandCap) ? 1u : 0u;
         row.cand_write = 0;
         row.done_p12 = 0;
     }
 }
 
+template <bool FINE_BIN = false>
 __global__ void __launch_bounds__(256)
 q4_qsa_topk_p34_kernel(const float* __restrict__ score, int score_stride,
                        Q4QsaTopkRowWs* __restrict__ ws, int S,
@@ -1957,7 +1974,7 @@ q4_qsa_topk_p34_kernel(const float* __restrict__ score, int score_stride,
     const int b_al1 = b_al0 + ((b1 - b_al0) & ~3);
 
     auto handle_k = [&](uint32_t k) {
-        const uint32_t bin = k >> 21;
+        const uint32_t bin = FINE_BIN ? qsa_p12_bin(k) : (k >> 21);
         if (bin > d0) ++local_gt;
         const bool is_eq = (bin == d0);
         const unsigned am = __activemask();
@@ -2004,16 +2021,18 @@ q4_qsa_topk_p34_kernel(const float* __restrict__ score, int score_stride,
     if (!s_is_last) return;
 
     const int n_cand = (int) __ldcg(&row.cand_cnt);
-    uint32_t prefix = d0 << 21;
+    uint32_t prefix = FINE_BIN ? (0xbc000000u + ((d0 - 1u) << 17)) : (d0 << 21);
     int above = (int) __ldcg(&row.above0);
 #pragma unroll
     for (int pass = 0; pass < 2; ++pass) {
-        const int shift = (pass == 0) ? 10 : 0;
-        const int nb    = (pass == 0) ? 2048 : 1024;
+        const int shift = FINE_BIN ? ((pass == 0) ? 8 : 0) : ((pass == 0) ? 10 : 0);
+        const int nb    = FINE_BIN ? ((pass == 0) ? 512 : 256) : ((pass == 0) ? 2048 : 1024);
         const uint32_t bmask = (uint32_t) (nb - 1);
         for (int i = tid; i < nb; i += 256) sh[i] = 0;
         __syncthreads();
-        const uint32_t hi_mask = (pass == 0) ? (0xffffffffu << 21) : (0xffffffffu << 10);
+        const uint32_t hi_mask = FINE_BIN
+            ? ((pass == 0) ? 0xfffe0000u : 0xffffff00u)
+            : ((pass == 0) ? (0xffffffffu << 21) : (0xffffffffu << 10));
         for (int i = tid; i < n_cand; i += 256) {
             const uint32_t k = __ldcg(&row.cand_k[i]);
             if ((k & hi_mask) == prefix) atomicAdd(&sh[(k >> shift) & bmask], 1);
@@ -2235,8 +2254,15 @@ __device__ __forceinline__ void load_k8(const uint16_t* keys, Kvq8 kq8, size_t r
         const int8_t* codes;
         const uint16_t* scales;
         if constexpr (HYBRID_UVA) {
-            if ((int) row >= hot_lo) {
-                eff_row = (size_t) ((int) row & ring_mask);
+            const int r_i = (int) row;
+            if (r_i & 0x40000000) {
+                eff_row = (size_t) (r_i & 0x3fffffff);
+                cs = kq8.h_rs ? kq8.h_rs : (size_t) n_kv * dim;
+                ss = kq8.h_ss ? kq8.h_ss : (cs >> 5);
+                codes = kq8.c_codes;
+                scales = kq8.c_scales;
+            } else if (r_i >= hot_lo) {
+                eff_row = (size_t) (r_i & ring_mask);
                 cs = kq8.rs ? kq8.rs : (size_t) n_kv * dim;
                 ss = kq8.ss ? kq8.ss : (cs >> 5);
                 codes = kq8.codes;
@@ -2281,8 +2307,15 @@ __device__ __forceinline__ float load_v1(const uint16_t* vals, Kvq8 vq8, size_t 
         const int8_t* codes;
         const uint16_t* scales;
         if constexpr (HYBRID_UVA) {
-            if ((int) row >= hot_lo) {
-                eff_row = (size_t) ((int) row & ring_mask);
+            const int r_i = (int) row;
+            if (r_i & 0x40000000) {
+                eff_row = (size_t) (r_i & 0x3fffffff);
+                cs = vq8.h_rs ? vq8.h_rs : (size_t) n_kv * dim;
+                ss = vq8.h_ss ? vq8.h_ss : (cs >> 5);
+                codes = vq8.c_codes;
+                scales = vq8.c_scales;
+            } else if (r_i >= hot_lo) {
+                eff_row = (size_t) (r_i & ring_mask);
                 cs = vq8.rs ? vq8.rs : (size_t) n_kv * dim;
                 ss = vq8.ss ? vq8.ss : (cs >> 5);
                 codes = vq8.codes;
@@ -5002,10 +5035,17 @@ void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel
     if (g_qsa_index_opt && g_qsa_score_tiled && ws != nullptr && rows >= 1 && rows <= 8) {
         auto* row_ws = static_cast<Q4QsaTopkRowWs*>(ws);
         const int S = (rows <= 2) ? 32 : 16;
-        q4_qsa_topk_p12_kernel<<<dim3(S, rows), 256, 0, cs(stream)>>>(
-            score, score_stride, row_ws, S, top_blocks, idx_block, (long long) pos, at);
-        q4_qsa_topk_p34_kernel<<<dim3(S, rows), 256, 0, cs(stream)>>>(
-            score, score_stride, row_ws, S, top_blocks, idx_block, (long long) pos, at);
+        if (q4_dec_512k_v06_mask() & 2) {
+            q4_qsa_topk_p12_kernel<true><<<dim3(S, rows), 256, 0, cs(stream)>>>(
+                score, score_stride, row_ws, S, top_blocks, idx_block, (long long) pos, at);
+            q4_qsa_topk_p34_kernel<true><<<dim3(S, rows), 256, 0, cs(stream)>>>(
+                score, score_stride, row_ws, S, top_blocks, idx_block, (long long) pos, at);
+        } else {
+            q4_qsa_topk_p12_kernel<false><<<dim3(S, rows), 256, 0, cs(stream)>>>(
+                score, score_stride, row_ws, S, top_blocks, idx_block, (long long) pos, at);
+            q4_qsa_topk_p34_kernel<false><<<dim3(S, rows), 256, 0, cs(stream)>>>(
+                score, score_stride, row_ws, S, top_blocks, idx_block, (long long) pos, at);
+        }
         q4_qsa_topk_p5_fast_kernel<<<dim3(S, rows), 256, 0, cs(stream)>>>(
             score, score_stride, row_ws, sel_ids, sel_cap, sel_count, S, top_blocks, idx_block, (long long) pos, at);
         q4_qsa_topk_fallback_kernel<<<rows, 256, 0, cs(stream)>>>(
@@ -7141,6 +7181,251 @@ void q4_qsa_cold_gather_remap(int32_t* sel_ids, const int32_t* sel_count, int se
     q4_qsa_cold_remap_kernel<<<(unsigned) rows, 256, 0, cs(stream)>>>(
         sel_ids, sel_count, blk_map, sel_cap, hot_lo, idx_block);
     launched("q4_qsa_cold_gather_remap");
+}
+
+// ---- Shale v0.6 512K Decode: 0-Extra-VRAM Per-Layer GPU Cross-Step Cold Block Cache ----
+
+int q4_dec_512k_v06_mask() {
+    static const int mask = [] {
+        const char* v = std::getenv("STRATA_DEC_512K_V06");
+        if (v == nullptr || v[0] == '\0') return 3;
+        const int x = std::atoi(v);
+        return x <= 0 ? 0 : x;
+    }();
+    return mask;
+}
+
+static constexpr int kDecCacheMaxMissRefs = 4096;
+
+__global__ void __launch_bounds__(256)
+q4_qsa_dec_cache_lookup_kernel(int32_t* __restrict__ sel_ids, const int32_t* __restrict__ sel_count,
+                               int sel_cap, int rows, int top_blocks, int idx_block,
+                               long long pos, const long long* __restrict__ at, int hot_margin, int ring,
+                               int32_t* __restrict__ dec_tags, uint32_t* __restrict__ dec_rr,
+                               int n_sets, int ways, int layer_slot_base,
+                               int32_t* __restrict__ miss_blk, int32_t* __restrict__ miss_slot,
+                               int miss_cap, int32_t* __restrict__ d_n_miss) {
+    __shared__ int32_t  s_tags[256 * 8];
+    __shared__ uint32_t s_rr[256];
+    __shared__ uint32_t s_pin[256];
+    __shared__ int32_t  s_head[256];
+    __shared__ int32_t  s_mref_b[kDecCacheMaxMissRefs];
+    __shared__ uint16_t s_mref_pos[kDecCacheMaxMissRefs];
+    __shared__ int16_t  s_mref_next[kDecCacheMaxMissRefs];
+    __shared__ int32_t  s_max_bi[16];
+    __shared__ int      s_mref_cnt;
+    __shared__ int      s_n_uniq_miss;
+
+    const int tid = (int) threadIdx.x;
+    const long long cur_pos = at ? *at : pos;
+    const long long lo = cur_pos + (long long) hot_margin - (long long) ring;
+    const int hot_lo = (lo > 0) ? (int) lo : 0;
+    const int hot_blk_lo = (idx_block == 4) ? (hot_lo >> 2) : (hot_lo / idx_block);
+    if (hot_blk_lo <= 0) {
+        if (tid == 0) *d_n_miss = 0;
+        return;
+    }
+
+    const int total_tags = n_sets * ways;
+    for (int i = tid; i < total_tags; i += 256) s_tags[i] = __ldg(dec_tags + i);
+    if (tid < n_sets) {
+        s_rr[tid] = __ldg(dec_rr + tid);
+        s_pin[tid] = 0u;
+        s_head[tid] = -1;
+    }
+    if (tid < rows && tid < 16) {
+        const int sc = sel_count[tid];
+        s_max_bi[tid] = (idx_block == 4) ? (sc >> 2) : (sc / idx_block);
+    }
+    if (tid == 0) {
+        s_mref_cnt = 0;
+        s_n_uniq_miss = 0;
+    }
+    __syncthreads();
+
+    const uint32_t set_mask = (uint32_t) (n_sets - 1);
+    const int total_blks = rows * top_blocks;
+    const bool tb_pow2 = (top_blocks & (top_blocks - 1)) == 0;
+    const int tb_shift = tb_pow2 ? (__ffs(top_blocks) - 1) : 0;
+    const int tb_mask  = top_blocks - 1;
+
+    // Phase 1: Parallel lock-free hit probe, in-place remap & per-set linked-list miss bucketing.
+    for (int idx = tid; idx < total_blks; idx += 256) {
+        const int qi = tb_pow2 ? (idx >> tb_shift) : (idx / top_blocks);
+        const int bi = tb_pow2 ? (idx & tb_mask) : (idx - qi * top_blocks);
+        if (bi >= s_max_bi[qi]) continue;
+        int32_t* const dst = sel_ids + (size_t) qi * (size_t) sel_cap + bi * idx_block;
+        const int c0 = dst[0];
+        if (c0 < 0 || c0 >= hot_lo) continue;
+        const int b = (idx_block == 4) ? (c0 >> 2) : (c0 / idx_block);
+        if (b >= hot_blk_lo) continue;
+
+        const uint32_t s = ((uint32_t) b ^ ((uint32_t) b >> 8)) & set_mask;
+        const int32_t* const stags = s_tags + (int) s * ways;
+        int hit_w = -1;
+        for (int w = 0; w < ways; ++w) {
+            if (stags[w] == b) { hit_w = w; break; }
+        }
+        if (hit_w >= 0) {
+            atomicOr(&s_pin[s], 1u << hit_w);
+            const int base_row = (layer_slot_base + (int) s * ways + hit_w) * idx_block;
+            if (idx_block == 4) {
+                dst[0] = 0x40000000 | (base_row + 0);
+                dst[1] = 0x40000000 | (base_row + 1);
+                dst[2] = 0x40000000 | (base_row + 2);
+                dst[3] = 0x40000000 | (base_row + 3);
+            } else {
+                for (int lane = 0; lane < idx_block; ++lane) {
+                    dst[lane] = 0x40000000 | (base_row + lane);
+                }
+            }
+        } else {
+            const int m = atomicAdd(&s_mref_cnt, 1);
+            if (m < kDecCacheMaxMissRefs) {
+                s_mref_b[m] = b;
+                s_mref_pos[m] = (uint16_t) ((qi << 10) | bi);
+                const int prev = atomicExch(&s_head[s], m);
+                s_mref_next[m] = (int16_t) prev;
+            }
+        }
+    }
+    __syncthreads();
+
+    // Phase 2: O(misses_in_set) bucketed walk — thread `tid` walks only its own set's miss chain!
+    if (tid < n_sets) {
+        int k = s_head[tid];
+        if (k >= 0) {
+            int32_t* const my_tags = s_tags + tid * ways;
+            uint32_t pin = s_pin[tid];
+            int rr = (int) s_rr[tid];
+            for (; k >= 0; k = (int) s_mref_next[k]) {
+                const int b = s_mref_b[k];
+                int hit_w = -1;
+                for (int w = 0; w < ways; ++w) {
+                    if (my_tags[w] == b) { hit_w = w; break; }
+                }
+                if (hit_w < 0) {
+                    int vic = -1;
+                    for (int j = 0; j < ways; ++j) {
+                        int cand = rr + j;
+                        if (cand >= ways) cand -= ways;
+                        if (my_tags[cand] < 0) { vic = cand; break; }
+                    }
+                    if (vic < 0) {
+                        for (int j = 0; j < ways; ++j) {
+                            int cand = rr + j;
+                            if (cand >= ways) cand -= ways;
+                            if ((pin & (1u << cand)) == 0u) { vic = cand; break; }
+                        }
+                    }
+                    if (vic >= 0) {
+                        const int mi = atomicAdd(&s_n_uniq_miss, 1);
+                        if (mi < miss_cap) {
+                            my_tags[vic] = b;
+                            hit_w = vic;
+                            rr = (vic + 1 < ways) ? (vic + 1) : 0;
+                            miss_blk[mi]  = b;
+                            miss_slot[mi] = layer_slot_base + tid * ways + vic;
+                        }
+                    }
+                }
+                if (hit_w >= 0) {
+                    pin |= (1u << hit_w);
+                    const uint16_t loc = s_mref_pos[k];
+                    const int qi = (int) (loc >> 10);
+                    const int bi = (int) (loc & 1023u);
+                    int32_t* const dst = sel_ids + (size_t) qi * (size_t) sel_cap + bi * idx_block;
+                    const int base_row = (layer_slot_base + tid * ways + hit_w) * idx_block;
+                    if (idx_block == 4) {
+                        dst[0] = 0x40000000 | (base_row + 0);
+                        dst[1] = 0x40000000 | (base_row + 1);
+                        dst[2] = 0x40000000 | (base_row + 2);
+                        dst[3] = 0x40000000 | (base_row + 3);
+                    } else {
+                        for (int lane = 0; lane < idx_block; ++lane) {
+                            dst[lane] = 0x40000000 | (base_row + lane);
+                        }
+                    }
+                }
+            }
+            s_rr[tid] = (uint32_t) rr;
+        }
+    }
+    __syncthreads();
+
+    const int n_miss = min(s_n_uniq_miss, miss_cap);
+    if (n_miss > 0) {
+        for (int i = tid; i < total_tags; i += 256) dec_tags[i] = s_tags[i];
+        if (tid < n_sets) dec_rr[tid] = s_rr[tid];
+    }
+    if (tid == 0) *d_n_miss = n_miss;
+}
+
+__global__ void __launch_bounds__(256)
+q4_qsa_dec_cache_fill_kernel(const int32_t* __restrict__ d_n_miss,
+                             const int32_t* __restrict__ miss_blk,
+                             const int32_t* __restrict__ miss_slot,
+                             const int8_t* __restrict__ h_kc, const uint16_t* __restrict__ h_ks,
+                             const int8_t* __restrict__ h_vc, const uint16_t* __restrict__ h_vs,
+                             int8_t* __restrict__ dst_kc, uint16_t* __restrict__ dst_ks,
+                             int8_t* __restrict__ dst_vc, uint16_t* __restrict__ dst_vs,
+                             int kv_stride, int sc_stride, int idx_block) {
+    const int n_miss = *d_n_miss;
+    if (n_miss <= 0) return;
+
+    const int tid = (int) threadIdx.x;
+    const bool is_v = (tid >= 128);
+    const int ltid = tid & 127;
+    const int n_u4 = (idx_block * kv_stride) >> 4;
+    const int n_sc = idx_block * sc_stride;
+
+    for (int mi = (int) blockIdx.x; mi < n_miss; mi += (int) gridDim.x) {
+        const int r_src0 = miss_blk[mi] * idx_block;
+        const int r_dst0 = miss_slot[mi] * idx_block;
+        const int8_t*   src_c = (is_v ? h_vc   : h_kc)   + (size_t) r_src0 * (size_t) kv_stride;
+        int8_t*         dst_c = (is_v ? dst_vc : dst_kc) + (size_t) r_dst0 * (size_t) kv_stride;
+        const uint16_t* src_s = (is_v ? h_vs   : h_ks)   + (size_t) r_src0 * (size_t) sc_stride;
+        uint16_t*       dst_s = (is_v ? dst_vs : dst_ks) + (size_t) r_dst0 * (size_t) sc_stride;
+
+        const uint4* sc4 = reinterpret_cast<const uint4*>(src_c);
+        uint4*       dc4 = reinterpret_cast<uint4*>(dst_c);
+        for (int i = ltid; i < n_u4; i += 128) {
+            dc4[i] = __ldg(sc4 + i);
+        }
+        if ((n_sc & 7) == 0 && (sc_stride & 7) == 0) {
+            const int n_su4 = n_sc >> 3;
+            const uint4* ss4 = reinterpret_cast<const uint4*>(src_s);
+            uint4*       ds4 = reinterpret_cast<uint4*>(dst_s);
+            for (int i = ltid; i < n_su4; i += 128) {
+                ds4[i] = __ldg(ss4 + i);
+            }
+        } else {
+            for (int i = ltid; i < n_sc; i += 128) {
+                dst_s[i] = __ldg(src_s + i);
+            }
+        }
+    }
+}
+
+void q4_qsa_dec_cache_lookup_fill(int32_t* sel_ids, const int32_t* sel_count, int sel_cap, int rows,
+                                  int top_blocks, int idx_block,
+                                  int64_t pos, const long long* at, int hot_margin, int ring,
+                                  int32_t* dec_tags, uint32_t* dec_rr, int n_sets, int ways, int layer_slot_base,
+                                  int32_t* miss_blk, int32_t* miss_slot, int miss_cap, int32_t* d_n_miss,
+                                  const int8_t* h_kc, const uint16_t* h_ks, const int8_t* h_vc, const uint16_t* h_vs,
+                                  int8_t* dst_kc, uint16_t* dst_ks, int8_t* dst_vc, uint16_t* dst_vs,
+                                  int kv_stride, int sc_stride, void* stream) {
+    if (rows <= 0 || top_blocks <= 0 || idx_block <= 0 || n_sets <= 0 || ways <= 0) return;
+    q4_qsa_dec_cache_lookup_kernel<<<1, 256, 0, cs(stream)>>>(
+        sel_ids, sel_count, sel_cap, rows, top_blocks, idx_block,
+        (long long) pos, at, std::max(16, hot_margin), ring,
+        dec_tags, dec_rr, n_sets, ways, layer_slot_base,
+        miss_blk, miss_slot, miss_cap, d_n_miss);
+    q4_qsa_dec_cache_fill_kernel<<<68, 256, 0, cs(stream)>>>(
+        d_n_miss, miss_blk, miss_slot,
+        h_kc, h_ks, h_vc, h_vs, dst_kc, dst_ks, dst_vc, dst_vs,
+        kv_stride, sc_stride, idx_block);
+    launched("q4_qsa_dec_cache_lookup_fill");
 }
 #endif
 

@@ -198,6 +198,7 @@ private:
         block_q4_0* h_v_q4 = nullptr;
         int next_attn = -1;
         int basin_layer = -1;
+        int cold_cache_layer = -1; ///< Shale v0.6 512K Decode: partition index [0..n_uva_qsa) inside cold_k_codes_
         int64_t h_kv_synced = 0;   ///< rows [0..h_kv_synced) already mirrored to h_* host KV buffers
         bool ring_wrapped = false; ///< true once store_ring() has written past kv_ring()
     };
@@ -392,6 +393,21 @@ private:
     int32_t* h_cold_u_ = nullptr;
     int cold_stage_cap_rows_ = 0;
     int cold_blk_map_cap_ = 0;
+
+    // Shale v0.6 512K Decode: 0-extra-VRAM per-layer GPU cross-step cold-block cache (aliases cold_stage + cold_blk_map_)
+    bool dec_cold_cache_ready_ = false;
+    bool dec_cold_cache_needs_clear_ = true;
+    int64_t dec_cache_max_pos_ = 0;
+    int dec_cache_sets_ = 0;
+    int dec_cache_ways_ = 0;
+    int dec_cache_layer_slots_ = 0;
+    int dec_cache_tags_n_ = 0;
+    int dec_cache_rr_n_ = 0;
+    int32_t* dec_cache_tags_ = nullptr;
+    uint32_t* dec_cache_rr_ = nullptr;
+    int32_t* dec_cache_miss_blk_ = nullptr;
+    int32_t* dec_cache_miss_slot_ = nullptr;
+    void maybe_clear_dec_cold_cache(int64_t cur_pos);
 
     // Opt-in BasinKV sparse KV-cache offload & lookahead prefetch (--basinkv)
     std::unique_ptr<BasinKvPool> basinkv_;
