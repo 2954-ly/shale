@@ -5470,6 +5470,8 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
     h2d(state_, src, state_n_ * sizeof(float));
     ck(cudaStreamSynchronize(cs(st_)), "load state");
     load_extra(src + state_n_ * sizeof(float), pos);
+    st_synced_ = false;
+    dr_buf_synced_ = false;
     pos_ = pos;
     ahead_pos_ = -1;
     if (next_) next_->load_state(src + card_state_bytes(), pos);
