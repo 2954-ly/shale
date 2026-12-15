@@ -37,7 +37,8 @@
     "STRATA_MOE_V05": "1",
     "STRATA_D6B_V05": "7",
     "STRATA_GPU_PENALTY_V05": "1",
-    "STRATA_PF_LONGCTX_V06": "3"
+    "STRATA_PF_LONGCTX_V06": "3",
+    "STRATA_MOE_CTA_V06": "1"
   },
   "args": [
     "--kv", "q8_0",

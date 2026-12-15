@@ -40,6 +40,10 @@ export STRATA_MOE_V05=1
 export STRATA_D6B_V05=7
 export STRATA_GPU_PENALTY_V05=1
 
+# Shale v0.6 universal sm_75 long-context prefill & SM-aware MoE CTA scheduling switches (=0 reverts to v0.5):
+export STRATA_PF_LONGCTX_V06=3
+export STRATA_MOE_CTA_V06=1
+
 EXTRA_ARGS=()
 if [[ -n "${MTP_SIDECAR}" ]]; then
   EXTRA_ARGS+=(--draft-model "${MTP_SIDECAR}")
