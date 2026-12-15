@@ -69,6 +69,10 @@ Seeing `IQ3` in the filename often triggers skepticism about severe accuracy los
    - **Avoid high default `presence_penalty`**: We tested `presence_penalty=0.6` and intentionally removed it from the default preset because it degrades complex coding/3D geometry accuracy; only apply a mild penalty (e.g., `0.2–0.4`, accelerated by `STRATA_GPU_PENALTY_V05=1`) if an alternative quant still loops.
    - **Prevent silent 4K/8K client truncation**: Keep `"answer_room": false` and `"min_max_tokens": 32768` in server config so frontends sending small default `max_tokens` (e.g., `4096`/`8192`) do not cut off the model mid-`<think>` and produce empty answers.
    - **Engine-level fixes included in `v0.6`**: Fixed the `gpu_sample` `top_k=0` flat fallback edge case and `Engine::load_state()` async sync reset, eliminating sampling-path anomalies across long sessions.
+3. **Do NOT enable the GPU Vision Tower (`"vision": { "gpu": true }`) yet**:
+   - Shale has **not yet developed or integrated a dedicated low-overhead GPU vision tower** for single-card 22GB deployments.
+   - Enabling `strata-vision --gpu` reserves an extra `~1.1 GiB` of VRAM alongside the text engine — on a 22GB RTX 2080 Ti running the `256K` pure-VRAM hot ring + 100% resident experts, this causes OOM or forces shrinking the KV hot ring and degrades sustained throughput.
+   - Keep `"vision": { "gpu": false }` (CPU vision encoder) when multimodal input is needed, or omit the `vision` section completely for pure text/code workloads.
 
 ---
 
