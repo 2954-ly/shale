@@ -101,7 +101,6 @@ void Qwen4::begin_pass() {
 }
 
 Qwen4::~Qwen4() {
-    stop_ple_warmer();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     if (prev_b6_rows_ >= 0) kernels::native_mmvq_set_b6_rows(prev_b6_rows_);
 #endif
@@ -814,7 +813,6 @@ void Qwen4::alloc_caches() {
         cudaEvent_t puev = nullptr;
         ck(cudaEventCreateWithFlags(&puev, cudaEventDisableTiming), "ev_ple_used");
         ev_ple_used_ = puev;
-        start_ple_warmer();
     }
 
     if (ring > 0) {
@@ -1539,6 +1537,23 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
     auto dequant_tok = [&](int t) {
         const int64_t* idx = ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_;
         float* dst = emb_dst + (size_t) t * (size_t) ple_dim_;
+        // Windows: the 16 PLE rows a token needs are scattered over the 38 GB shard; taking their
+        // pages one at a time costs ~2 ms a token on a cold mapping (see ngram.hpp). Issue them in
+        // one PrefetchVirtualMemory call so the faults overlap, as the original engine does.
+#if defined(_WIN32)
+        {
+            WIN32_MEMORY_RANGE_ENTRY ranges[16];
+            ULONG_PTR nr = 0;
+            const int nh = ple_n_heads_ < 16 ? ple_n_heads_ : 16;
+            for (int h = 0; h < nh; ++h) {
+                const size_t off = (size_t) idx[h] * ple_row_bytes_;
+                ranges[nr].VirtualAddress = (PVOID) (ple_table_ + off);
+                ranges[nr].NumberOfBytes = ple_row_bytes_;
+                ++nr;
+            }
+            if (nr > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), nr, ranges, 0);
+        }
+#endif
         for (int h = 0; h < ple_n_heads_; ++h) {
             const uint8_t* src = ple_table_ + (size_t) idx[h] * ple_row_bytes_;
             type_to_floats(ple_type_, src, dst + (size_t) h * (size_t) ple_head_dim_, ple_head_dim_);
@@ -1635,50 +1650,6 @@ void Qwen4::ple(Block& B, int n) {
 }
 
 // ---- PLE Background Page Warmup & Mixed-Type Projection Helper ----
-
-void Qwen4::start_ple_warmer() {
-    if (!has_ple_ || !ple_table_ || ple_table_rows_ == 0 || ple_row_bytes_ == 0 || ple_warmer_.joinable()) return;
-    const size_t total = (size_t) ple_table_rows_ * ple_row_bytes_;
-    size_t avail = 0;
-#if defined(_WIN32)
-    MEMORYSTATUSEX st{};
-    st.dwLength = sizeof(st);
-    if (GlobalMemoryStatusEx(&st)) avail = (size_t) st.ullAvailPhys;
-#elif defined(__linux__)
-    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
-        char line[128];
-        size_t kb = 0;
-        while (std::fgets(line, sizeof(line), f))
-            if (std::sscanf(line, "MemAvailable: %zu kB", &kb) == 1) break;
-        std::fclose(f);
-        avail = kb << 10;
-    }
-#endif
-    // Only warm when the host comfortably holds the entire PLE table plus >= 4 GiB headroom.
-    if (avail <= total + (size_t(4) << 30)) return;
-    ple_warm_stop_.store(false, std::memory_order_relaxed);
-    const uint8_t* base = ple_table_;
-    ple_warmer_ = std::thread([this, base, total] {
-        constexpr size_t kChunk = size_t(4) << 20;
-        volatile uint8_t sink = 0;
-        for (size_t off = 0; off < total; off += kChunk) {
-            if (ple_warm_stop_.load(std::memory_order_relaxed)) break;
-            const size_t len = std::min(kChunk, total - off);
-#if defined(__linux__)
-            const uintptr_t a = (uintptr_t) (base + off) & ~uintptr_t(4095);
-            const uintptr_t b = (uintptr_t) (base + off + len);
-            if (b > a) (void) madvise((void*) a, b - a, MADV_WILLNEED);
-#endif
-            for (size_t i = 0; i < len; i += 4096) sink ^= base[off + i];
-        }
-        (void) sink;
-    });
-}
-
-void Qwen4::stop_ple_warmer() {
-    ple_warm_stop_.store(true, std::memory_order_relaxed);
-    if (ple_warmer_.joinable()) ple_warmer_.join();
-}
 
 bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n) {
 #if defined(STRATA_GPU_METAL)

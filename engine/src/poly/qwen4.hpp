@@ -243,8 +243,6 @@ private:
     void attn_store(Block& B, int64_t pos, int n, bool kv_proj_done = false);
     void idx_store_pool(Block& B, int64_t pos, int n);
     bool lin_mixed(const Dev* const* ws, float* const* ys, int count, int n);
-    void start_ple_warmer();
-    void stop_ple_warmer();
     void store_ring(Block& B, int64_t pos, int n, const float* ks, const float* vs);
     void attn_run_stream(Block& B, int il, int64_t pos, int n);
     void attn_stream_dense(Block& B, int il, int64_t pos, int n, const float* q, float* out);
@@ -324,8 +322,6 @@ private:
     bool gr_deferred_write_ = false;
     bool gr_deferred_moe_persistent_ = false;
     bool gr_deferred_moe_det_ = false;
-    std::atomic<bool> ple_warm_stop_{false};
-    std::thread ple_warmer_;
     int prev_b6_rows_ = -1;
 
     // Image rotary axes
