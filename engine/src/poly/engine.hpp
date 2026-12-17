@@ -1261,7 +1261,17 @@ protected:
                            const std::vector<std::pair<int64_t, int64_t>>& ranges, Want want);
     Dev upload_cols_sliced(const TensorInfo* t, const std::string& name, int64_t full_in, int64_t n_out,
                            const std::vector<std::pair<int64_t, int64_t>>& ranges, Want want);
+    // SHALE_V08_TP2_PHASE2A
     void tp2_allreduce(void* buf, int n_rows, int cols, bool is_f16, uint32_t dec_call_id);
+    void tp2_allreduce_moe_persistent(float* fo, const float* sg, const void* d_buf, int n_embd, int n_rows,
+                                      bool det_int32, uint32_t dec_call_id);
+    void tp2_allreduce_moe_combine(float* fo, const float* sg, const float* d_buf, const float* d_wts,
+                                   const float* d_scale, const int32_t* d_ids, int n_embd, int n_used,
+                                   int n_rows, uint32_t dec_call_id);
+    void tp2_prefill_rs_half(void* buf, int n_rows, int cols, bool is_f16);
+    void tp2_prefill_ag_half_f32(float* buf, int n_rows, int cols);
+    void tp2_prefill_ag_raw_f32(float* buf, int n_rows, int cols);
+    void tp2_prefill_bcast_last_r(float* buf, int n_rows, int cols);
     int64_t read_draft_calls_ = 0;               ///< read_draft_calls_for_test()
     const float* pass_ = nullptr;
     int64_t pass_at_ = 0;

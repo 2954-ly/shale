@@ -20,6 +20,8 @@
 #endif
 #ifdef STRATA_POLY_GDN_MMA
 #include "gdn_mma.hpp"
+// SHALE_V08_TP2_PHASE2A
+#include "tp2_weight_slice.hpp"
 #endif
 
 #include <algorithm>
@@ -209,7 +211,7 @@ void Qwen4::load_geometry() {
     full_d_inner_ = d_inner_; full_conv_dim_ = conv_dim_;
     if (tp2()) {
         const char* tg = std::getenv("STRATA_TP2_GRAPHS");
-        if (!(tg && std::atoi(tg) != 0)) opt_.graphs = false;
+        if (tg && tg[0] != '\0' && std::atoi(tg) == 0) opt_.graphs = false;
         if ((full_n_head_ % 2) != 0 || (full_n_kv_ % 2) != 0 ||
             (full_k_heads_ % 2) != 0 || (full_v_heads_ % 2) != 0)
             throw std::runtime_error("Qwen4 TP=2 requires even Attention & GDN head counts");
@@ -557,7 +559,9 @@ void Qwen4::load_drafter() {
         const char* hq = std::getenv("STRATA_DRAFT_HEAD_Q4");
         draft_head_q4_ = !(hq != nullptr && hq[0] == '0');
         const bool mtp_active = opt_.draft && opt_.window != 1 && (opt_.draft_model.empty() || dg_ != nullptr);
-        if (draft_head_q4_ && mtp_active && output_.p) {
+        if (tp2() && tp_rank_ == 1) {
+            // Rank 1 runs TP=2 blk.40 Attn + MoE in lockstep with Rank 0 and skips the draft LM head.
+        } else if (draft_head_q4_ && mtp_active && output_.p) {
             if (!q4_draft_head_type_supported(output_.type))
                 throw std::runtime_error("qwen4: STRATA_DRAFT_HEAD_Q4 does not support output.weight GGUF type " +
                                          std::to_string(output_.type));
@@ -581,13 +585,35 @@ void Qwen4::load_drafter() {
                 mtp_head_split22_ ? q4_draft_head_split22_act_bytes(n_embd_) : q4_draft_head_act_bytes(n_embd_, 1);
             mtp_head_q4_ = dmalloc(q4_bytes, "Q4 draft head");
             mtp_head_q4_act_ = dmalloc(act_bytes, "Q4 draft head scratch");
-            if (mtp_head_split22_) {
-                q4_draft_head_split22_pack(output_.p, output_.type, n_embd_, n_vocab_, mtp_dvocab_, n_rows, mtp_head_q4_,
-                                           st_);
+            if (tp2()) {
+                // Gather selected rows directly from full GGUF output.weight into transient GPU buffer
+                const TensorInfo* hsrc = gg_->find("output.weight");
+                if (!hsrc) hsrc = gg_->find("token_embd.weight");
+                const size_t rb = shale::tp2::quant_row_bytes(hsrc->type, n_embd_);
+                const uint8_t* raw = gg_->data(*hsrc);
+                std::vector<uint8_t> h_tmp((size_t) n_rows * rb);
+                for (int64_t r = 0; r < n_rows; ++r) {
+                    const int64_t gid = !dv_ids.empty() ? (int64_t) dv_ids[(size_t) r] : r;
+                    std::memcpy(h_tmp.data() + (size_t) r * rb, raw + (size_t) gid * rb, rb);
+                }
+                void* d_tmp = nullptr;
+                ck(cudaMalloc(&d_tmp, h_tmp.size()), "TP2 draft head temp");
+                h2d(d_tmp, h_tmp.data(), h_tmp.size());
+                if (mtp_head_split22_)
+                    q4_draft_head_split22_pack(d_tmp, hsrc->type, n_embd_, (int) n_rows, nullptr, n_rows, mtp_head_q4_, st_);
+                else
+                    q4_draft_head_pack(d_tmp, hsrc->type, n_embd_, (int) n_rows, nullptr, n_rows, mtp_head_q4_, st_);
+                ck(cudaStreamSynchronize(cs(st_)), "TP2 Q4 draft head pack");
+                cudaFree(d_tmp);
             } else {
-                q4_draft_head_pack(output_.p, output_.type, n_embd_, n_vocab_, mtp_dvocab_, n_rows, mtp_head_q4_, st_);
+                if (mtp_head_split22_) {
+                    q4_draft_head_split22_pack(output_.p, output_.type, n_embd_, n_vocab_, mtp_dvocab_, n_rows, mtp_head_q4_,
+                                               st_);
+                } else {
+                    q4_draft_head_pack(output_.p, output_.type, n_embd_, n_vocab_, mtp_dvocab_, n_rows, mtp_head_q4_, st_);
+                }
+                ck(cudaStreamSynchronize(cs(st_)), "Q4 draft head pack");
             }
-            ck(cudaStreamSynchronize(cs(st_)), "Q4 draft head pack");
             mtp_head_rows_ = (int) n_rows;
             std::fprintf(stderr,
                          "strata-poly: qwen4: %s draft head %d/%d rows (src type %u, %.1f MiB; "
@@ -1518,11 +1544,11 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
             const int m4_mask = pf_m4_fuse_mask();
             const int m7_mask = pf_m7_opt_mask();
             const bool skip_mq = !need_mixed_i8m && (pf_m11_opt_mask() & 4) && (pf_m10_fp16tc_mask() & 3);
-            const bool fuse_gm_i8m = !skip_mq && (m4_mask & 2) && (m4_mask & 4) && out_mixed == xn_ &&
+            const bool fuse_gm_i8m = !tp_hc_split_now_ && !skip_mq && (m4_mask & 2) && (m4_mask & 4) && out_mixed == xn_ &&
                                      mmq_ && !prompt_lent_ && !work_lent_ && mq_ &&
                                      Mmq::q8_bytes(n, n_embd_) <= mq_bytes_;
             size_t mf16_off = 0;
-            void* const mixed_f16 = (((m7_mask & 1) && (m7_mask & 2)) || (pf_m10_fp16tc_mask() & 3)) && out_mixed == xn_
+            void* const mixed_f16 = (!tp_hc_split_now_ && (((m7_mask & 1) && (m7_mask & 2)) || (pf_m10_fp16tc_mask() & 3)) && out_mixed == xn_)
                                         ? xh_f16_buf((size_t) n * (size_t) n_embd_ * 2u, 0, &mf16_off)
                                         : nullptr;
             const bool write_f32 = !(skip_mixed_f32 && !fuse_gm_i8m && mixed_f16 != nullptr && !opt_.dump);
@@ -1584,11 +1610,11 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
         const int m4_mask = pf_m4_fuse_mask();
         const int m7_mask = pf_m7_opt_mask();
         const bool skip_mq = !need_mixed_i8m && (pf_m11_opt_mask() & 4) && (pf_m10_fp16tc_mask() & 3);
-        const bool fuse_gm_i8m = !skip_mq && (m4_mask & 2) && (m4_mask & 4) && out_mixed == xn_ &&
+        const bool fuse_gm_i8m = !tp_hc_split_now_ && !skip_mq && (m4_mask & 2) && (m4_mask & 4) && out_mixed == xn_ &&
                                  mmq_ && !prompt_lent_ && !work_lent_ && mq_ &&
                                  Mmq::q8_bytes(n, n_embd_) <= mq_bytes_;
         size_t mf16_off = 0;
-        void* const mixed_f16 = (((m7_mask & 1) && (m7_mask & 2)) || (pf_m10_fp16tc_mask() & 3)) && out_mixed == xn_
+        void* const mixed_f16 = (!tp_hc_split_now_ && (((m7_mask & 1) && (m7_mask & 2)) || (pf_m10_fp16tc_mask() & 3)) && out_mixed == xn_)
                                     ? xh_f16_buf((size_t) n * (size_t) n_embd_ * 2u, 0, &mf16_off)
                                     : nullptr;
         const bool write_f32 = !(skip_mixed_f32 && !fuse_gm_i8m && mixed_f16 != nullptr && !opt_.dump);
@@ -4191,7 +4217,17 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     if (il == lo_) {
         gr_deferred_write_ = false;
         gr_deferred_moe_persistent_ = false;
+        tp_hc_r_sharded_ = false;
+        tp_hc_split_now_ = false;
     }
+    static const bool tp2_hc_split_env = [] {
+        const char* v = std::getenv("STRATA_TP2_HC_SPLIT");
+        return !(v != nullptr && v[0] != '\0' && std::atoi(v) == 0);
+    }();
+    const bool hc_half = tp2() && tp2_hc_split_env && il >= 1 && !opt_.dump && !rows_of_ && !recording_ &&
+                         n >= 512 && (n & 1) == 0 && (!tp_rt_ || !tp_rt_->wire_f32_exact);
+    const int hc_mid = n >> 1;
+    const int hc_r0 = tp_rank_ * hc_mid;
     const bool deferred = gr_deferred_write_;
     gr_deferred_write_ = false;
     const bool deferred_moe = std::exchange(gr_deferred_moe_persistent_, false);
@@ -4247,7 +4283,20 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
         gr_finish(B.hc_attn, q_first, xn_, eff_xq, gr_inj_attn_, n, nullptr, false, false, skip_attn_f32);
     } else
 #endif
-    if (deferred) gr_read_after_write(B.hc_attn, r_, fo_, gr_inj_ffn_, xn_, eff_xq, gr_inj_attn_, n, false, skip_attn_f32);
+    if (hc_half) {
+        tp_hc_r_sharded_ = true;
+        tp_hc_split_now_ = true;
+        float* r_own = r_ + (size_t) hc_r0 * (size_t) hc_dim_;
+        float* xn_own = xn_ + (size_t) hc_r0 * (size_t) n_embd_;
+        float* ia_own = gr_inj_attn_ + (size_t) hc_r0 * (size_t) hc_;
+        float* if_own = gr_inj_ffn_ + (size_t) hc_r0 * (size_t) hc_;
+        if (deferred) gr_read_after_write(B.hc_attn, r_own, fo_, if_own, xn_own, nullptr, ia_own, hc_mid, false, false);
+        else gr_read(B.hc_attn, r_own, xn_own, nullptr, ia_own, hc_mid, false, false);
+        tp_hc_split_now_ = false;
+        tp2_prefill_ag_half_f32(xn_, n, n_embd_);
+        clear_mq_i8m();
+        clear_xh_f16();
+    } else if (deferred) gr_read_after_write(B.hc_attn, r_, fo_, gr_inj_ffn_, xn_, eff_xq, gr_inj_attn_, n, false, skip_attn_f32);
     else gr_read(B.hc_attn, r_, xn_, eff_xq, gr_inj_attn_, n, false, skip_attn_f32);
     dbg("attn_in", il, xn_, n_embd_);
     if (df2_head_slot >= 0) {
@@ -4313,15 +4362,59 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     else attn(B, il, pos_, n);
     const bool ao_f16 = std::exchange(ao_is_f16_, false);
     want_ao_f16_ = false;
-    if (tp2()) tp2_allreduce(ao_, n, n_embd_, ao_f16, (uint32_t) (2 * il));
-    if (!ao_f16) dbg("attn", il, ao_, n_embd_);
-    gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, eff_xq, gr_inj_ffn_, n, true, false, ao_f16);
+    if (hc_half) {
+        tp2_prefill_rs_half(ao_, n, n_embd_, ao_f16);
+        tp_hc_split_now_ = true;
+        float* r_own = r_ + (size_t) hc_r0 * (size_t) hc_dim_;
+        float* xn_own = xn_ + (size_t) hc_r0 * (size_t) n_embd_;
+        float* ia_own = gr_inj_attn_ + (size_t) hc_r0 * (size_t) hc_;
+        float* if_own = gr_inj_ffn_ + (size_t) hc_r0 * (size_t) hc_;
+        gr_read_after_write(B.hc_ffn, r_own, ao_, ia_own, xn_own, nullptr, if_own, hc_mid, false, false, ao_f16);
+        tp_hc_split_now_ = false;
+        tp2_prefill_ag_half_f32(xn_, n, n_embd_);
+        clear_mq_i8m();
+        clear_xh_f16();
+    } else {
+        if (tp2()) tp2_allreduce(ao_, n, n_embd_, ao_f16, (uint32_t) (2 * il));
+        if (!ao_f16) dbg("attn", il, ao_, n_embd_);
+        gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, eff_xq, gr_inj_ffn_, n, true, false, ao_f16);
+    }
     dbg("ffn_in", il, xn_, n_embd_);
     if (!batched(L, n)) moe_router(L, n);
 }
 
 void Qwen4::layer_tail(Layer&, int il, int n) {
-    if (tp2()) tp2_allreduce(fo_, n, n_embd_, false, (uint32_t) (2 * il + 1));
+    if (tp2()) {
+        if (tp_hc_r_sharded_) {
+            tp2_prefill_rs_half(fo_, n, n_embd_, false);
+            const bool can_defer_hc = !opt_.dump && !shared_ahead_ && il + 1 < hi_ && !blocks_[(size_t) (il + 1)].has_ple;
+            if (can_defer_hc) {
+                gr_deferred_write_ = true;
+                return;
+            }
+            const int hc_mid = n >> 1;
+            const int hc_r0 = tp_rank_ * hc_mid;
+            q4_gr_write(r_ + (size_t) hc_r0 * (size_t) hc_dim_, fo_, gr_inj_ffn_ + (size_t) hc_r0 * (size_t) hc_,
+                        n_embd_, hc_, hc_mid, st_);
+            if (draft_) tp2_prefill_ag_raw_f32(r_, n, hc_dim_);
+            else if (eval_wants_logits_) tp2_prefill_bcast_last_r(r_, n, hc_dim_);
+            tp_hc_r_sharded_ = false;
+            return;
+        }
+#if !defined(STRATA_GPU_METAL)
+        if (std::exchange(moe_left_, false)) {
+            if (std::exchange(moe_left_persistent_, false)) {
+                tp2_allreduce_moe_persistent(fo_, sg_, d_, n_embd_, n, moe_left_det_, (uint32_t) (2 * il + 1));
+            } else {
+                tp2_allreduce_moe_combine(fo_, sg_, d_, d_wts_, moe_left_scale_, d_ids_, n_embd_, n_used_, n,
+                                          (uint32_t) (2 * il + 1));
+            }
+        } else
+#endif
+        {
+            tp2_allreduce(fo_, n, n_embd_, false, (uint32_t) (2 * il + 1));
+        }
+    }
     bool tap_done = false;
     const bool df2_skip_early = in_read_ && read_end_ > 0 && df2_ && df2_->config().use_sliding_window &&
                                 (pos_ + n <= read_end_ - kDf2Ring);
@@ -4872,6 +4965,7 @@ bool Qwen4::draft_step_picks(int32_t token, int i, Likeliest* out) {
     float* own = hn_ + hc_dim_;
     draft_input_q4(&token, pos_ + i, i == 0 ? hn_ : own, 1, /*synced_metal=*/true);
     block_attend(pos_ + i, 1);
+    if (tp2()) tp2_allreduce(ao_, 1, n_embd_, false, (uint32_t) (2 * n_layer_));
     gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, xq_, gr_inj_ffn_, 1);
     moe_router(L, 1);
 #if defined(STRATA_GPU_METAL)
@@ -4893,6 +4987,21 @@ bool Qwen4::draft_step_picks(int32_t token, int i, Likeliest* out) {
         if (draft_card) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
         if (moe(L, n_layer_, 1)) moe_add(1);
     }
+    if (tp2()) {
+#if !defined(STRATA_GPU_METAL)
+        if (std::exchange(moe_left_, false)) {
+            if (std::exchange(moe_left_persistent_, false)) {
+                tp2_allreduce_moe_persistent(fo_, sg_, d_, n_embd_, 1, moe_left_det_, (uint32_t) (2 * n_layer_ + 1));
+            } else {
+                tp2_allreduce_moe_combine(fo_, sg_, d_, d_wts_, moe_left_scale_, d_ids_, n_embd_, n_used_, 1,
+                                          (uint32_t) (2 * n_layer_ + 1));
+            }
+        } else
+#endif
+        {
+            tp2_allreduce(fo_, 1, n_embd_, false, (uint32_t) (2 * n_layer_ + 1));
+        }
+    }
 #if !defined(STRATA_GPU_METAL)
     if (std::exchange(moe_left_, false)) {
         if (std::exchange(moe_left_persistent_, false)) {
@@ -4909,6 +5018,7 @@ bool Qwen4::draft_step_picks(int32_t token, int i, Likeliest* out) {
     }
     // Save raw 4-stream residual for next chained draft step (i + 1)
     copy2(r_, own, hc_dim_, nullptr, nullptr, 0, st_);
+    if (tp2() && tp_rank_ == 1) return true;
     // Final MTP head collapses 4 streams via nextn.hc_head_* then projects via shared output.weight
     gr_read(d_hc_head_, r_, xn_, xq_, nullptr, 1);
     if (mtp_head_q4_) {

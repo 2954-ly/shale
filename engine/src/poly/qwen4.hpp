@@ -54,7 +54,9 @@ protected:
     void on_reset() override;
     void set_df2_active(bool on) override;
     bool has_dflash2() const override { return df2_ != nullptr; }
+    // SHALE_V08_TP2_PHASE2A
     bool output_is_sliced_at_runtime() const override {
+        if (tp2()) return false;
         return (has_dflash2() && !df2_->uses_own_head()) ||
                (!draft_head_q4_ && draft_ && opt_.window > 1 && !draft_head_.p && draft_rows() < n_vocab_);
     }
@@ -114,7 +116,6 @@ protected:
                               int n_embd) override;
     // SHALE_V08_TP2_PHASE1B
     bool moe_sum_later(int n) const override {
-        if (tp2()) return false;
 #if defined(STRATA_GPU_METAL)
         (void) n;
         return false;
@@ -142,6 +143,8 @@ private:
     // Shale v0.8 TP=2 full unsharded head dimensions (for GGUF slicing)
     int full_n_head_ = 0, full_n_kv_ = 0, full_k_heads_ = 0, full_v_heads_ = 0;
     int full_d_inner_ = 0, full_conv_dim_ = 0;
+    bool tp_hc_split_now_ = false;
+    bool tp_hc_r_sharded_ = false;
     static constexpr int kIdxRawRing = 32;
     static constexpr int kKvStageRows = 8192;
     static constexpr int kDf2Ring = DFlash2Drafter::kRing;

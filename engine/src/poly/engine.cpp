@@ -2752,10 +2752,11 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         const int dev1 = dev_ids.size() >= 2 ? dev_ids[1] : 1;
         if (ndev < 2 || dev0 == dev1)
             throw std::runtime_error("--tp 2 requires 2 visible CUDA GPUs");
+        // SHALE_V08_TP2_PHASE2A
+        setenv("STRATA_GDN_MMA_TURING", "1", 0);
         Options to = o;
-        // Phase 1B MVP: keep MTP draft off by default on --tp 2 until Phase 2 MTP-TP2
-        const char* allow_mtp = std::getenv("STRATA_TP2_MTP");
-        if (!(allow_mtp && std::atoi(allow_mtp) != 0)) {
+        const char* mtp_env = std::getenv("STRATA_TP2_MTP");
+        if (mtp_env && mtp_env[0] != '\0' && std::atoi(mtp_env) == 0) {
             to.draft = false;
             to.draft_model.clear();
             to.window = 1;
@@ -3118,6 +3119,70 @@ void Engine::tp2_allreduce(void* buf, int n_rows, int cols, bool is_f16, uint32_
 #endif
 }
 
+void Engine::tp2_allreduce_moe_persistent(float* fo, const float* sg, const void* d_buf, int n_embd, int n_rows,
+                                          bool det_int32, uint32_t dec_call_id) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (!tp2() || !tp_rt_) return;
+    tp_rt_->allreduce_decode_moe_persistent(tp_rank_, fo, sg, d_buf, n_embd, n_rows, det_int32, dec_call_id, cs(st_));
+#else
+    (void) fo; (void) sg; (void) d_buf; (void) n_embd; (void) n_rows; (void) det_int32; (void) dec_call_id;
+#endif
+}
+
+void Engine::tp2_allreduce_moe_combine(float* fo, const float* sg, const float* d_buf, const float* d_wts,
+                                       const float* d_scale, const int32_t* d_ids, int n_embd, int n_used,
+                                       int n_rows, uint32_t dec_call_id) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (!tp2() || !tp_rt_) return;
+    tp_rt_->allreduce_decode_moe_combine(tp_rank_, fo, sg, d_buf, d_wts, d_scale, d_ids,
+                                         n_embd, n_used, n_rows, dec_call_id, cs(st_));
+#else
+    (void) fo; (void) sg; (void) d_buf; (void) d_wts; (void) d_scale; (void) d_ids;
+    (void) n_embd; (void) n_used; (void) n_rows; (void) dec_call_id;
+#endif
+}
+
+void Engine::tp2_prefill_rs_half(void* buf, int n_rows, int cols, bool is_f16) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (!tp2() || !tp_rt_) return;
+    const uint32_t seq = ++tp_pf_seq_;
+    if (is_f16) tp_rt_->prefill_rs_half_f16(tp_rank_, buf, n_rows, cols, seq, cs(st_));
+    else tp_rt_->prefill_rs_half_f32(tp_rank_, static_cast<float*>(buf), n_rows, cols, seq, cs(st_));
+#else
+    (void) buf; (void) n_rows; (void) cols; (void) is_f16;
+#endif
+}
+
+void Engine::tp2_prefill_ag_half_f32(float* buf, int n_rows, int cols) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (!tp2() || !tp_rt_) return;
+    const uint32_t seq = ++tp_pf_seq_;
+    tp_rt_->prefill_ag_half_f32_sym16(tp_rank_, buf, n_rows, cols, seq, cs(st_));
+#else
+    (void) buf; (void) n_rows; (void) cols;
+#endif
+}
+
+void Engine::tp2_prefill_ag_raw_f32(float* buf, int n_rows, int cols) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (!tp2() || !tp_rt_) return;
+    const uint32_t seq = ++tp_pf_seq_;
+    tp_rt_->prefill_ag_half_raw_f32(tp_rank_, buf, n_rows, cols, seq, cs(st_));
+#else
+    (void) buf; (void) n_rows; (void) cols;
+#endif
+}
+
+void Engine::tp2_prefill_bcast_last_r(float* buf, int n_rows, int cols) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (!tp2() || !tp_rt_) return;
+    const uint32_t seq = ++tp_pf_seq_;
+    tp_rt_->prefill_bcast_last_row_f32(tp_rank_, buf, n_rows, cols, seq, cs(st_));
+#else
+    (void) buf; (void) n_rows; (void) cols;
+#endif
+}
+
 int64_t Engine::vram_free_mib() const {
     OnCard here(device_, split_);
     size_t free_b = 0, total_b = 0;
@@ -3367,7 +3432,7 @@ void Engine::fill_expert_cache() {
     for (Layer& L : layers_) { L.gu_soa = false; L.d_soa = false; }
     const bool do_iq3_soa =
 #if !defined(STRATA_GPU_METAL)
-        (kernels::iq3_soa_enabled() || kernels::iq2_soa_enabled() || kernels::kq_soa_enabled()) && !split_ && taken.size() == cands.size() &&
+        (kernels::iq3_soa_enabled() || kernels::iq2_soa_enabled() || kernels::kq_soa_enabled()) && (!split_ || tp2()) && taken.size() == cands.size() &&
         kernels::iq3_soa_dims_supported(n_embd_, n_ff_exp_);
 #else
         false;
@@ -3435,7 +3500,7 @@ void Engine::fill_expert_cache() {
                         }
                     }
                     kernels::repack_iq3_gate_up_soa_gpu((int) L.gu_type, d_soa_tmp, d_soa_tmp + (size_t) b * L.gu_bytes,
-                                                        dst0, L.slot_bytes, b, st_);
+                                                        dst0, L.slot_bytes, b, st_, n_ff_exp_);
                     ck(cudaStreamSynchronize(cs(st_)), "iq3_soa repack gate_up");
                 } else {
                     for (int j = 0; j < b; ++j) {
@@ -3447,7 +3512,7 @@ void Engine::fill_expert_cache() {
                 }
                 if (want_d_soa) {
                     h2d(d_soa_tmp, L.exp_down + (size_t) e0 * L.d_bytes, (size_t) b * L.d_bytes);
-                    kernels::repack_iq3_down_soa_gpu((int) L.d_type, d_soa_tmp, dst0 + L.gu2(), L.slot_bytes, b, st_);
+                    kernels::repack_iq3_down_soa_gpu((int) L.d_type, d_soa_tmp, dst0 + L.gu2(), L.slot_bytes, b, st_, n_ff_exp_);
                     ck(cudaStreamSynchronize(cs(st_)), "iq3_soa repack down");
                 } else {
                     for (int j = 0; j < b; ++j) {
@@ -10225,7 +10290,8 @@ void* Engine::record(F&& work, bool run_if_not) {
 #endif
     cudaGraph_t g = nullptr;
     on_before_capture();
-    ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
+    ck(cudaStreamBeginCapture(cs(st_), tp2() ? cudaStreamCaptureModeRelaxed : cudaStreamCaptureModeThreadLocal),
+       "cudaStreamBeginCapture");
     recording_ = recorded_ = true;
     try {
         work();
@@ -10440,7 +10506,8 @@ void* Engine::record_step(const std::function<void()>& work) {
         return v ? std::max(0, std::atoi(v)) : 0;
     }();
     cudaGraph_t g = nullptr;
-    ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
+    ck(cudaStreamBeginCapture(cs(st_), tp2() ? cudaStreamCaptureModeRelaxed : cudaStreamCaptureModeThreadLocal),
+       "cudaStreamBeginCapture");
     recording_ = recorded_ = true;
     try {
         work();
@@ -13155,6 +13222,29 @@ bool Engine::mtp_graph_enabled() {
 
 int32_t Engine::draft(int32_t token, int i, float* prob) {
     if (next_) return next_->draft(token, i, prob);   // the last card has the draft block
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (tp2_master() && !tp_in_dispatch_) {
+        tp_rt_->next_decode_step_tag();
+        int32_t out_tok = 0;
+        float out_prob = 0.f;
+        tp_in_dispatch_ = true;
+        try {
+            tp_coord_->run([&](int r) {
+                if (r == 0) {
+                    out_tok = this->draft(token, i, &out_prob);
+                } else {
+                    float dummy_p = 0.f;
+                    (void) tp_peer_->draft(token, i, &dummy_p);
+                }
+            });
+        } catch (...) { tp_in_dispatch_ = false; throw; }
+        tp_in_dispatch_ = false;
+        if (const uint32_t eb = tp_rt_->check_errors(); eb != 0)
+            throw std::runtime_error("TP=2 NVLink draft comm error bitmask=" + std::to_string(eb));
+        if (prob) *prob = out_prob;
+        return out_tok;
+    }
+#endif
     OnCard here(device_, split_);
     if (!draft_ && !block_guess_) throw std::logic_error("draft: this model has no block that guesses ahead");
     if (token < 0 || token >= n_vocab_) throw std::runtime_error("a token id is outside the vocabulary");
@@ -13167,6 +13257,9 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
     cover(pos_ + i + 1);
     st_synced_ = false;
     if (!decode_graph_sm75()) ck(cudaStreamSynchronize(cs(st_)), "draft");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (tp2() && tp_rt_) tp_rt_->upload_decode_step_tag(tp_rank_, cs(st_));
+#endif
     const bool spec_active = gpu_sample_.ready && gpu_sample_.d_draft_spec && gpu_sample_.h_draft_spec &&
                              kernels::spec_reject_enabled() && gpu_sample_.h_draft_spec->temperature > 0.0f;
 #if !defined(STRATA_GPU_METAL)
@@ -13254,6 +13347,11 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
     ck(cudaStreamSynchronize(cs(st_)), "draft");
     st_synced_ = true;
     dr_buf_synced_ = true;
+    if (tp2() && tp_rank_ == 1) {
+        if (i == 0) { ahead_pos_ = pos_; ahead_tok_ = token; }
+        if (prob) *prob = 0.f;
+        return 0;
+    }
     h_guess_->token = draft_real_id(h_guess_->token);   // compact index -> real token id
     if (i == 0) {
         ahead_pos_ = pos_;

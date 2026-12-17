@@ -1,5 +1,5 @@
-// tp2_runtime.hpp - Pure C++17 Header for Shale v0.8 (TP=2) Runtime & NVLink P2P API
-// Safe to #include from both g++/clang++ (.cpp: engine.cpp, qwen4.cpp, main.cpp) and nvcc (.cu).
+// tp2_runtime.hpp - Pure C++17 Header for Shale v0.8 (TP=2) Phase 2A Runtime & NVLink P2P API
+// Safe to #include from both g++-12 (.cpp: engine.cpp, qwen4.cpp, main.cpp) and nvcc 12.8 (.cu).
 // Place at: /root/polystrata/engine/src/poly/tp2_runtime.hpp
 #pragma once
 
@@ -18,34 +18,24 @@ namespace shale::tp2 {
 
 // ============================================================================
 // 1. Qwen4-35B-A3B TP=2 Sharding Plan
-//    Pure Head-Parallel Attention (8Q + 1KV / GPU, 0 attn merge)
-//    GDN Grouped-Head Split (8K + 16V / GPU)
-//    MoE + Shared Expert FF Split (256 / GPU = exact 1 QK_K superblock)
-//    Vocab-Parallel LM Head (124160 / GPU)
 // ============================================================================
 struct Qwen4Tp2Shard {
-    int rank = 0;           // 0 or 1
+    int rank = 0;
     int world_size = 2;
 
-    // Full Attention (GQA 16:2 -> 8Q + 1KV per GPU)
     int q_head_lo = 0, q_head_n = 0;
     int kv_head_lo = 0, kv_head_n = 0;
 
-    // GDN Recurrent (NKH=16, NVH=32 -> 8K + 16V per GPU)
     int gdn_k_lo = 0, gdn_k_n = 0;
-    std::vector<int> gdn_v_heads;       // global value head indices owned by this rank
-    std::vector<int> gdn_v_to_local_k;  // local key head index [0..gdn_k_n-1] for each local v head
-    bool gdn_v_contiguous = true;       // true if owned v_heads form a single contiguous range
+    std::vector<int> gdn_v_heads;
+    std::vector<int> gdn_v_to_local_k;
+    bool gdn_v_contiguous = true;
 
-    // MoE + Shared Expert (n_ff=512 -> 256 per GPU)
     int moe_ff_lo = 0, moe_ff_n = 0;
     int shared_ff_lo = 0, shared_ff_n = 0;
 
-    // Vocab-Parallel LM Head
     int vocab_lo = 0, vocab_n = 0;
 
-    // v_interleaved=false: v_head v belongs to key head v / vpk (contiguous blocks: [0..15] / [16..31])
-    // v_interleaved=true:  v_head v belongs to key head v % n_gdn_k (strided: [0..7, 16..23] / [8..15, 24..31])
     static Qwen4Tp2Shard make(int rank,
                               int n_q_head = 16,
                               int n_kv_head = 2,
@@ -54,7 +44,7 @@ struct Qwen4Tp2Shard {
                               int n_ff = 512,
                               int n_ff_shared = 512,
                               int n_vocab = 248320,
-                              bool v_interleaved = false) {
+                              bool v_interleaved = true) {
         if (rank != 0 && rank != 1) throw std::runtime_error("Qwen4Tp2Shard: rank must be 0 or 1");
         if (n_q_head % 2 != 0 || n_kv_head % 2 != 0)
             throw std::runtime_error("Qwen4Tp2Shard: attention heads not divisible by 2");
@@ -181,7 +171,7 @@ struct RankCommBuf {
     uint64_t* peer_dec_mbox = nullptr;
     uint32_t* step_tag = nullptr;
 
-    void* pf_recv = nullptr;       // uint4* [2][max_pf_u4]
+    void* pf_recv = nullptr;       // uint4* [2][max_pf_u4] (sized for full R AG too!)
     void* peer_pf_recv = nullptr;
     uint32_t* pf_flag = nullptr;   // [2]
     uint32_t* peer_pf_flag = nullptr;
@@ -198,40 +188,56 @@ struct Tp2Runtime {
     uint32_t* h_tag_pinned = nullptr;
     uint32_t dec_step_seq = 0;
     uint32_t pf_seq = 0;
-    bool wire_f32_exact = false;   // env STRATA_TP2_AR_F32=1 for exact L1 parity verification
+    bool wire_f32_exact = false;   // env STRATA_TP2_AR_F32=1
     bool initialized = false;
 
     void init(int dev0, int dev1, int max_dec_tokens, int max_pf_tokens, int hidden,
               int n_q_head = 16, int n_kv_head = 2, int n_gdn_k = 16, int n_gdn_v = 32,
               int n_ff = 512, int n_ff_shared = 512, int n_vocab = 248320,
-              bool gdn_v_interleaved = false);
+              bool gdn_v_interleaved = true);
     void destroy();
 
     // Decode Graph-safe step tag management
     uint32_t next_decode_step_tag();
     void upload_decode_step_tag(int rank, cudaStream_t st) const;
 
-    // Next Prefill sequence counter (call once per AllReduce site before dispatching both ranks)
-    uint32_t next_prefill_seq() { return ++pf_seq; }
-
     // Decode AllReduce (CUDA Graph safe, LL 64-bit self-tagged posted peer push)
     void allreduce_decode_f32(int rank, float* x, int n_elems, uint32_t call_id, cudaStream_t st) const;
     void allreduce_decode_f16(int rank, void* x_half, int n_elems, uint32_t call_id, cudaStream_t st) const;
 
-    // Prefill AllReduce (1-hop uint4 double-buffered push + local reduce)
+    // Phase 2A: Fused Decode Persistent-MoE (fo * sigmoid(sg) + d_routed) + LL-Push AllReduce
+    void allreduce_decode_moe_persistent(int rank, float* fo, const float* sg, const void* d_buf,
+                                         int n_embd, int n_rows, bool det_int32,
+                                         uint32_t call_id, cudaStream_t st) const;
+
+    // Phase 2A: Fused Decode Unfused-MoE Combine (fo * sigmoid(sg) + sum_k w[k]*d[k]) + LL-Push AllReduce
+    void allreduce_decode_moe_combine(int rank, float* fo, const float* sg, const float* d_buf,
+                                      const float* d_wts, const float* d_scale, const int32_t* d_ids,
+                                      int n_embd, int n_used, int n_rows,
+                                      uint32_t call_id, cudaStream_t st) const;
+
+    // Prefill Full AllReduce (1-hop uint4 double-buffered push + local reduce)
     void allreduce_prefill_f32(int rank, float* x, size_t n_elems, uint32_t seq, cudaStream_t st) const;
     void allreduce_prefill_f16(int rank, void* x_half, size_t n_elems, uint32_t seq, cudaStream_t st) const;
 
-    // Prefill Phase-2 HC Half-Row Split (Reduce-Scatter + AllGather = 8+8 MiB zero extra traffic)
-    void prefill_reduce_scatter_half_f16(int rank, const void* local_full_in, void* local_own_out,
-                                         int M_rows, int hidden, uint32_t seq, cudaStream_t st) const;
-    void prefill_allgather_half_f16(int rank, void* local_full_buf,
-                                    int M_rows, int hidden, uint32_t seq, cudaStream_t st) const;
+    // Phase 2A: Prefill HC Half-Row Split (Sequence-Parallel HC, zero extra NVLink bytes!)
+    // RS: reduces own half (rank 0: [0..mid), rank 1: [mid..n)) into local_buf[0..mid) in-place.
+    void prefill_rs_half_f32(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st) const;
+    void prefill_rs_half_f16(int rank, void* buf_half, int M_rows, int cols, uint32_t seq, cudaStream_t st) const;
 
-    // Vocab-Parallel LM Head Local Argmax (zero full-logit transfer)
+    // AG: rank 0 owns buf[0..mid), rank 1 owns buf[mid..n); exchanges via symmetric FP16 wire so both GPUs
+    // receive 100% bit-identical full buf[0..M_rows) (ensuring identical MoE routing on both GPUs!).
+    void prefill_ag_half_f32_sym16(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st) const;
+
+    // AG raw FP32 (for full 4-stream residual r_ sync when MTP draft_ is active after layer 39)
+    void prefill_ag_half_raw_f32(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st) const;
+
+    // Broadcast single last row buf[M_rows-1] from Rank 1 to Rank 0 (32 KB for hc_dim=8192, ~1 us)
+    void prefill_bcast_last_row_f32(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st) const;
+
+    // Vocab-Parallel LM Head Local Argmax
     void vocab_argmax(int rank, const float* logits, int T, float* best_v, int* best_i, cudaStream_t st) const;
 
-    // Query and clear device error flags across both GPUs (returns OR'd bitmask)
     uint32_t check_errors() const;
 };
 

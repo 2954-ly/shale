@@ -1,4 +1,4 @@
-// tp2_runtime.cu - CUDA Implementation of Shale v0.8 (TP=2) NVLink P2P Kernels
+// tp2_runtime.cu - CUDA Implementation of Shale v0.8 (TP=2) Phase 2A NVLink P2P Kernels
 // Compiled by nvcc (-arch=sm_75, verified 0 spill / 0 stack frame).
 // Place at: /root/polystrata/engine/src/poly/tp2_runtime.cu
 #include "tp2_runtime.hpp"
@@ -43,8 +43,12 @@ __device__ __forceinline__ uint4 ld_cv_v4_u32(const uint4* p) {
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
     return v;
 }
+__device__ __forceinline__ float tp2_sigmoid(float x) {
+    return 1.0f / (1.0f + __expf(-x));
+}
 
 constexpr float kFp16SafeMax = 65504.0f;
+constexpr float kMoeDetInvScale = 1.0f / 1048576.0f;
 constexpr long long kSpinTimeoutCycles = 4500000000LL;
 
 // ---------------- Decode LL 64-bit Self-Tagged Push Kernels ----------------
@@ -165,7 +169,191 @@ k_tp2_dec_ll_ar_f16(const __half2* __restrict__ in_buf,
     }
 }
 
-// ---------------- Prefill 1-Hop uint4 Push / Reduce / Copy Kernels ----------------
+// ---------------- Phase 2A: Fused Decode Persistent-MoE Combine + LL-Push AllReduce ----------------
+template <bool WIRE32, bool DET_I32>
+__global__ void __launch_bounds__(256)
+k_tp2_dec_ll_ar_moe_pers(float* __restrict__ fo,
+                         const float* __restrict__ sg,
+                         const void* __restrict__ d_buf,
+                         int n_embd,
+                         int n_rows,
+                         uint64_t* __restrict__ local_mbox,
+                         uint64_t* __restrict__ peer_mbox,
+                         const uint32_t* __restrict__ step_tag_ptr,
+                         uint32_t call_id,
+                         uint32_t* __restrict__ err_flag) {
+    const uint32_t tag = (*step_tag_ptr) * 256u + call_id + 1u;
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+
+    if constexpr (WIRE32) {
+        const int n_elems = n_rows * n_embd;
+        const size_t set_off = (size_t)(tag & 1u) * (size_t)n_elems;
+        uint64_t* my_in = local_mbox + set_off;
+        uint64_t* peer_in = peer_mbox + set_off;
+        const int32_t* di = reinterpret_cast<const int32_t*>(d_buf);
+        const float* df = reinterpret_cast<const float*>(d_buf);
+
+        for (int e = tid; e < n_elems; e += stride) {
+            const int t = e / n_embd;
+            const float g = tp2_sigmoid(sg[t]);
+            const float r = DET_I32 ? ((float)di[e] * kMoeDetInvScale) : df[e];
+            const float v = fmaf(fo[e], g, r);
+            if (!isfinite(v)) atomicOr(err_flag, 2u);
+            st_rel_sys_u64(peer_in + e, (uint64_t)__float_as_uint(v) | ((uint64_t)tag << 32));
+
+            const long long t0 = clock64();
+            uint64_t rw = 0;
+            for (;;) {
+                rw = ld_acq_sys_u64(my_in + e);
+                if ((uint32_t)(rw >> 32) == tag) break;
+                if (clock64() - t0 > kSpinTimeoutCycles) {
+                    atomicOr(err_flag, 1u);
+                    return;
+                }
+            }
+            fo[e] = v + __uint_as_float((uint32_t)rw);
+        }
+    } else {
+        const int n_pairs = (n_rows * n_embd) >> 1;
+        const int half_embd = n_embd >> 1;
+        const size_t set_off = (size_t)(tag & 1u) * (size_t)n_pairs;
+        uint64_t* my_in = local_mbox + set_off;
+        uint64_t* peer_in = peer_mbox + set_off;
+        float2* fo2 = reinterpret_cast<float2*>(fo);
+        const int2* di2 = reinterpret_cast<const int2*>(d_buf);
+        const float2* df2 = reinterpret_cast<const float2*>(d_buf);
+
+        for (int e = tid; e < n_pairs; e += stride) {
+            const int t = e / half_embd;
+            const float g = tp2_sigmoid(sg[t]);
+            const float2 f = fo2[e];
+            float2 r;
+            if constexpr (DET_I32) {
+                const int2 iv = di2[e];
+                r = make_float2((float)iv.x * kMoeDetInvScale, (float)iv.y * kMoeDetInvScale);
+            } else {
+                r = df2[e];
+            }
+            const float2 v = make_float2(fmaf(f.x, g, r.x), fmaf(f.y, g, r.y));
+            if (!(fabsf(v.x) <= kFp16SafeMax && fabsf(v.y) <= kFp16SafeMax)) atomicOr(err_flag, 2u);
+            const __half2 hv = __floats2half2_rn(v.x, v.y);
+            const uint32_t bits = *reinterpret_cast<const uint32_t*>(&hv);
+            st_rel_sys_u64(peer_in + e, (uint64_t)bits | ((uint64_t)tag << 32));
+
+            const long long t0 = clock64();
+            uint64_t rw = 0;
+            for (;;) {
+                rw = ld_acq_sys_u64(my_in + e);
+                if ((uint32_t)(rw >> 32) == tag) break;
+                if (clock64() - t0 > kSpinTimeoutCycles) {
+                    atomicOr(err_flag, 1u);
+                    return;
+                }
+            }
+            const uint32_t pbits = (uint32_t)rw;
+            const float2 a = __half22float2(hv);
+            const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&pbits));
+            fo2[e] = make_float2(a.x + b.x, a.y + b.y);
+        }
+    }
+}
+
+// ---------------- Phase 2A: Fused Decode Unfused-MoE Combine + LL-Push AllReduce ----------------
+template <bool WIRE32>
+__global__ void __launch_bounds__(256)
+k_tp2_dec_ll_ar_moe_comb(float* __restrict__ fo,
+                         const float* __restrict__ sg,
+                         const float* __restrict__ d_buf,
+                         const float* __restrict__ d_wts,
+                         const float* __restrict__ d_scale,
+                         const int32_t* __restrict__ d_ids,
+                         int n_embd,
+                         int n_used,
+                         int n_rows,
+                         uint64_t* __restrict__ local_mbox,
+                         uint64_t* __restrict__ peer_mbox,
+                         const uint32_t* __restrict__ step_tag_ptr,
+                         uint32_t call_id,
+                         uint32_t* __restrict__ err_flag) {
+    const uint32_t tag = (*step_tag_ptr) * 256u + call_id + 1u;
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+
+    if constexpr (WIRE32) {
+        const int n_elems = n_rows * n_embd;
+        const size_t set_off = (size_t)(tag & 1u) * (size_t)n_elems;
+        uint64_t* my_in = local_mbox + set_off;
+        uint64_t* peer_in = peer_mbox + set_off;
+        for (int e = tid; e < n_elems; e += stride) {
+            const int t = e / n_embd;
+            const int c = e - t * n_embd;
+            float sum = fo[e] * tp2_sigmoid(sg[t]);
+            const int base = t * n_used;
+            for (int k = 0; k < n_used; ++k) {
+                float w = d_wts[base + k];
+                if (d_scale) w *= d_scale[d_ids[base + k]];
+                sum = fmaf(w, d_buf[(size_t)(base + k) * n_embd + c], sum);
+            }
+            if (!isfinite(sum)) atomicOr(err_flag, 2u);
+            st_rel_sys_u64(peer_in + e, (uint64_t)__float_as_uint(sum) | ((uint64_t)tag << 32));
+            const long long t0 = clock64();
+            uint64_t rw = 0;
+            for (;;) {
+                rw = ld_acq_sys_u64(my_in + e);
+                if ((uint32_t)(rw >> 32) == tag) break;
+                if (clock64() - t0 > kSpinTimeoutCycles) {
+                    atomicOr(err_flag, 1u);
+                    return;
+                }
+            }
+            fo[e] = sum + __uint_as_float((uint32_t)rw);
+        }
+    } else {
+        const int n_pairs = (n_rows * n_embd) >> 1;
+        const int half_embd = n_embd >> 1;
+        const size_t set_off = (size_t)(tag & 1u) * (size_t)n_pairs;
+        uint64_t* my_in = local_mbox + set_off;
+        uint64_t* peer_in = peer_mbox + set_off;
+        float2* fo2 = reinterpret_cast<float2*>(fo);
+        const float2* d2 = reinterpret_cast<const float2*>(d_buf);
+        for (int e = tid; e < n_pairs; e += stride) {
+            const int t = e / half_embd;
+            const int c2 = e - t * half_embd;
+            const float g = tp2_sigmoid(sg[t]);
+            const float2 f = fo2[e];
+            float2 sum = make_float2(f.x * g, f.y * g);
+            const int base = t * n_used;
+            for (int k = 0; k < n_used; ++k) {
+                float w = d_wts[base + k];
+                if (d_scale) w *= d_scale[d_ids[base + k]];
+                const float2 dv = d2[(size_t)(base + k) * half_embd + c2];
+                sum.x = fmaf(w, dv.x, sum.x);
+                sum.y = fmaf(w, dv.y, sum.y);
+            }
+            if (!(fabsf(sum.x) <= kFp16SafeMax && fabsf(sum.y) <= kFp16SafeMax)) atomicOr(err_flag, 2u);
+            const __half2 hv = __floats2half2_rn(sum.x, sum.y);
+            const uint32_t bits = *reinterpret_cast<const uint32_t*>(&hv);
+            st_rel_sys_u64(peer_in + e, (uint64_t)bits | ((uint64_t)tag << 32));
+            const long long t0 = clock64();
+            uint64_t rw = 0;
+            for (;;) {
+                rw = ld_acq_sys_u64(my_in + e);
+                if ((uint32_t)(rw >> 32) == tag) break;
+                if (clock64() - t0 > kSpinTimeoutCycles) {
+                    atomicOr(err_flag, 1u);
+                    return;
+                }
+            }
+            const uint32_t pbits = (uint32_t)rw;
+            const float2 a = __half22float2(hv);
+            const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&pbits));
+            fo2[e] = make_float2(a.x + b.x, a.y + b.y);
+        }
+    }
+}
+
+// ---------------- Prefill 1-Hop uint4 Push / Reduce / AG Kernels ----------------
 __global__ void __launch_bounds__(256)
 k_tp2_pf_push_u4(const uint4* __restrict__ src,
                  uint4* __restrict__ peer_recv_base,
@@ -191,8 +379,10 @@ k_tp2_pf_push_u4(const uint4* __restrict__ src,
     }
 }
 
+// Pack F32 -> FP16 on wire; SYM_ROUND=true also writes back FP16-rounded F32 to src so both GPUs are bit-identical!
+template <bool SYM_ROUND>
 __global__ void __launch_bounds__(256)
-k_tp2_pf_push_f32_pack16(const float4* __restrict__ src_f32,
+k_tp2_pf_push_f32_pack16(float4* __restrict__ src_f32,
                          uint4* __restrict__ peer_recv_base,
                          uint32_t* __restrict__ peer_flag_base,
                          uint32_t* __restrict__ done_cnt,
@@ -219,6 +409,14 @@ k_tp2_pf_push_f32_pack16(const float4* __restrict__ src_f32,
         ph[2] = __floats2half2_rn(b.x, b.y);
         ph[3] = __floats2half2_rn(b.z, b.w);
         dst[i] = packed;
+        if constexpr (SYM_ROUND) {
+            const float2 r0 = __half22float2(ph[0]);
+            const float2 r1 = __half22float2(ph[1]);
+            const float2 r2 = __half22float2(ph[2]);
+            const float2 r3 = __half22float2(ph[3]);
+            src_f32[2 * i]     = make_float4(r0.x, r0.y, r1.x, r1.y);
+            src_f32[2 * i + 1] = make_float4(r2.x, r2.y, r3.x, r3.y);
+        }
     }
     __threadfence_system();
     __syncthreads();
@@ -362,8 +560,48 @@ k_tp2_pf_reduce_f32_wire32(const float4* __restrict__ local_src_f32,
 }
 
 __global__ void __launch_bounds__(256)
+k_tp2_pf_wait_unpack16_f32(const uint4* __restrict__ local_recv_base,
+                           float4* __restrict__ dst_peer_f32,
+                           const uint32_t* __restrict__ local_flag_base,
+                           size_t n_u4_f16,
+                           size_t slot_stride_u4,
+                           uint32_t seq,
+                           uint32_t* __restrict__ err_flag) {
+    __shared__ uint32_t s_err;
+    if (threadIdx.x == 0) {
+        uint32_t to = 0;
+        const long long t0 = clock64();
+        while ((int32_t)(ld_acq_sys_u32(local_flag_base + (seq & 1u)) - seq) < 0) {
+            __nanosleep(64);
+            if (clock64() - t0 > kSpinTimeoutCycles) {
+                atomicOr(err_flag, 1u);
+                to = 1;
+                break;
+            }
+        }
+        s_err = to;
+    }
+    __syncthreads();
+    if (s_err) return;
+
+    const uint4* recv = local_recv_base + (size_t)(seq & 1u) * slot_stride_u4;
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = idx; i < n_u4_f16; i += stride) {
+        const uint4 rb = ld_cv_v4_u32(recv + i);
+        const __half2* bh = reinterpret_cast<const __half2*>(&rb);
+        const float2 p0 = __half22float2(bh[0]);
+        const float2 p1 = __half22float2(bh[1]);
+        const float2 p2 = __half22float2(bh[2]);
+        const float2 p3 = __half22float2(bh[3]);
+        dst_peer_f32[2 * i]     = make_float4(p0.x, p0.y, p1.x, p1.y);
+        dst_peer_f32[2 * i + 1] = make_float4(p2.x, p2.y, p3.x, p3.y);
+    }
+}
+
+__global__ void __launch_bounds__(256)
 k_tp2_pf_wait_copy_u4(const uint4* __restrict__ local_recv_base,
-                      uint4* __restrict__ dst_peer_half,
+                      uint4* __restrict__ dst_peer_u4,
                       const uint32_t* __restrict__ local_flag_base,
                       size_t n_u4,
                       size_t slot_stride_u4,
@@ -390,7 +628,7 @@ k_tp2_pf_wait_copy_u4(const uint4* __restrict__ local_recv_base,
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     size_t stride = (size_t)gridDim.x * blockDim.x;
     for (size_t i = idx; i < n_u4; i += stride) {
-        dst_peer_half[i] = ld_cv_v4_u32(recv + i);
+        dst_peer_u4[i] = ld_cv_v4_u32(recv + i);
     }
 }
 
@@ -477,7 +715,8 @@ void Tp2Runtime::init(int dev0, int dev1, int max_dec_tokens, int max_pf_tokens,
 
         r[i].dev = devs[i];
         r[i].max_dec_elems = max_dec_tokens * hidden;
-        r[i].max_pf_u4 = (size_t)max_pf_tokens * (size_t)hidden * sizeof(float) / sizeof(uint4);
+        // Sized to cover half-row 4-stream r_ AG (2 * max_pf_tokens * hidden * sizeof(float) = 64 MiB/slot @ PB=4096)
+        r[i].max_pf_u4 = (size_t)max_pf_tokens * (size_t)hidden * 2ull * sizeof(float) / sizeof(uint4);
 
         ck(cudaMalloc(&r[i].dec_mbox, 2ull * r[i].max_dec_elems * sizeof(uint64_t)), "dec_mbox");
         ck(cudaMemset(r[i].dec_mbox, 0, 2ull * r[i].max_dec_elems * sizeof(uint64_t)), "dec_mbox memset");
@@ -563,6 +802,49 @@ void Tp2Runtime::allreduce_decode_f16(int rank, void* x_half, int n_elems, uint3
         x2, x2, rb.dec_mbox, rb.peer_dec_mbox, rb.step_tag, call_id, n_pairs, rb.err);
 }
 
+void Tp2Runtime::allreduce_decode_moe_persistent(int rank, float* fo, const float* sg, const void* d_buf,
+                                                 int n_embd, int n_rows, bool det_int32,
+                                                 uint32_t call_id, cudaStream_t st) const {
+    const RankCommBuf& rb = r[rank];
+    const int n_elems = n_rows * n_embd;
+    if (wire_f32_exact) {
+        const int grid = std::min(32, std::max(1, (n_elems + 255) / 256));
+        if (det_int32)
+            k_tp2_dec_ll_ar_moe_pers<true, true><<<grid, 256, 0, st>>>(
+                fo, sg, d_buf, n_embd, n_rows, rb.dec_mbox, rb.peer_dec_mbox, rb.step_tag, call_id, rb.err);
+        else
+            k_tp2_dec_ll_ar_moe_pers<true, false><<<grid, 256, 0, st>>>(
+                fo, sg, d_buf, n_embd, n_rows, rb.dec_mbox, rb.peer_dec_mbox, rb.step_tag, call_id, rb.err);
+    } else {
+        const int grid = std::min(32, std::max(1, ((n_elems / 2) + 255) / 256));
+        if (det_int32)
+            k_tp2_dec_ll_ar_moe_pers<false, true><<<grid, 256, 0, st>>>(
+                fo, sg, d_buf, n_embd, n_rows, rb.dec_mbox, rb.peer_dec_mbox, rb.step_tag, call_id, rb.err);
+        else
+            k_tp2_dec_ll_ar_moe_pers<false, false><<<grid, 256, 0, st>>>(
+                fo, sg, d_buf, n_embd, n_rows, rb.dec_mbox, rb.peer_dec_mbox, rb.step_tag, call_id, rb.err);
+    }
+}
+
+void Tp2Runtime::allreduce_decode_moe_combine(int rank, float* fo, const float* sg, const float* d_buf,
+                                              const float* d_wts, const float* d_scale, const int32_t* d_ids,
+                                              int n_embd, int n_used, int n_rows,
+                                              uint32_t call_id, cudaStream_t st) const {
+    const RankCommBuf& rb = r[rank];
+    const int n_elems = n_rows * n_embd;
+    if (wire_f32_exact) {
+        const int grid = std::min(32, std::max(1, (n_elems + 255) / 256));
+        k_tp2_dec_ll_ar_moe_comb<true><<<grid, 256, 0, st>>>(
+            fo, sg, d_buf, d_wts, d_scale, d_ids, n_embd, n_used, n_rows,
+            rb.dec_mbox, rb.peer_dec_mbox, rb.step_tag, call_id, rb.err);
+    } else {
+        const int grid = std::min(32, std::max(1, ((n_elems / 2) + 255) / 256));
+        k_tp2_dec_ll_ar_moe_comb<false><<<grid, 256, 0, st>>>(
+            fo, sg, d_buf, d_wts, d_scale, d_ids, n_embd, n_used, n_rows,
+            rb.dec_mbox, rb.peer_dec_mbox, rb.step_tag, call_id, rb.err);
+    }
+}
+
 void Tp2Runtime::allreduce_prefill_f32(int rank, float* x, size_t n_elems, uint32_t seq, cudaStream_t st) const {
     const RankCommBuf& rb = r[rank];
     auto* recv = reinterpret_cast<uint4*>(rb.pf_recv);
@@ -577,8 +859,8 @@ void Tp2Runtime::allreduce_prefill_f32(int rank, float* x, size_t n_elems, uint3
             rb.pf_flag, n_f4, rb.max_pf_u4, seq, rb.err);
     } else {
         const size_t n_u4_f16 = n_elems / 8;
-        k_tp2_pf_push_f32_pack16<<<136, 256, 0, st>>>(
-            reinterpret_cast<const float4*>(x), peer_recv, rb.peer_pf_flag, rb.pf_done_cnt,
+        k_tp2_pf_push_f32_pack16<false><<<136, 256, 0, st>>>(
+            reinterpret_cast<float4*>(x), peer_recv, rb.peer_pf_flag, rb.pf_done_cnt,
             n_u4_f16, rb.max_pf_u4, seq, rb.err);
         k_tp2_pf_reduce_f32_wire16<<<136, 256, 0, st>>>(
             reinterpret_cast<const float4*>(x), recv, reinterpret_cast<float4*>(x),
@@ -598,49 +880,83 @@ void Tp2Runtime::allreduce_prefill_f16(int rank, void* x_half, size_t n_elems, u
         n_u4, rb.max_pf_u4, seq, rb.err);
 }
 
-void Tp2Runtime::prefill_reduce_scatter_half_f16(int rank, const void* local_full_in, void* local_own_out,
-                                                 int M_rows, int hidden, uint32_t seq, cudaStream_t st) const {
+void Tp2Runtime::prefill_rs_half_f32(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st) const {
     const RankCommBuf& rb = r[rank];
     const int mid = M_rows / 2;
-    const int send_r0 = (rank == 0) ? mid : 0;
-    const int send_nr = (rank == 0) ? (M_rows - mid) : mid;
-    const int own_r0  = (rank == 0) ? 0 : mid;
-    const int own_nr  = (rank == 0) ? mid : (M_rows - mid);
-
-    const size_t row_u4 = (size_t)hidden * sizeof(__half) / sizeof(uint4);
-    const auto* base_h = reinterpret_cast<const __half*>(local_full_in);
-    const uint4* send_ptr = reinterpret_cast<const uint4*>(base_h + (size_t)send_r0 * hidden);
-    const uint4* own_in   = reinterpret_cast<const uint4*>(base_h + (size_t)own_r0 * hidden);
-    uint4* own_out        = reinterpret_cast<uint4*>(local_own_out);
-
-    k_tp2_pf_push_u4<<<136, 256, 0, st>>>(
-        send_ptr, reinterpret_cast<uint4*>(rb.peer_pf_recv), rb.peer_pf_flag, rb.pf_done_cnt,
-        (size_t)send_nr * row_u4, rb.max_pf_u4, seq);
-    k_tp2_pf_reduce_f16<<<136, 256, 0, st>>>(
-        own_in, reinterpret_cast<const uint4*>(rb.pf_recv), own_out, rb.pf_flag,
-        (size_t)own_nr * row_u4, rb.max_pf_u4, seq, rb.err);
+    const size_t half_elems = (size_t)mid * (size_t)cols;
+    float* send_ptr = buf + (rank == 0 ? half_elems : 0ull);
+    const float* own_ptr = buf + (rank == 0 ? 0ull : half_elems);
+    auto* recv = reinterpret_cast<uint4*>(rb.pf_recv);
+    auto* peer_recv = reinterpret_cast<uint4*>(rb.peer_pf_recv);
+    const size_t n_u4_f16 = half_elems / 8;
+    k_tp2_pf_push_f32_pack16<false><<<136, 256, 0, st>>>(
+        reinterpret_cast<float4*>(send_ptr), peer_recv, rb.peer_pf_flag, rb.pf_done_cnt,
+        n_u4_f16, rb.max_pf_u4, seq, rb.err);
+    k_tp2_pf_reduce_f32_wire16<<<136, 256, 0, st>>>(
+        reinterpret_cast<const float4*>(own_ptr), recv, reinterpret_cast<float4*>(buf),
+        rb.pf_flag, n_u4_f16, rb.max_pf_u4, seq, rb.err);
 }
 
-void Tp2Runtime::prefill_allgather_half_f16(int rank, void* local_full_buf,
-                                            int M_rows, int hidden, uint32_t seq, cudaStream_t st) const {
+void Tp2Runtime::prefill_rs_half_f16(int rank, void* buf_half, int M_rows, int cols, uint32_t seq, cudaStream_t st) const {
     const RankCommBuf& rb = r[rank];
     const int mid = M_rows / 2;
-    const int own_r0  = (rank == 0) ? 0 : mid;
-    const int own_nr  = (rank == 0) ? mid : (M_rows - mid);
-    const int peer_r0 = (rank == 0) ? mid : 0;
-    const int peer_nr = (rank == 0) ? (M_rows - mid) : mid;
+    const size_t half_u4 = (size_t)mid * (size_t)cols * sizeof(__half) / sizeof(uint4);
+    uint4* base = reinterpret_cast<uint4*>(buf_half);
+    const uint4* send_ptr = base + (rank == 0 ? half_u4 : 0ull);
+    const uint4* own_ptr  = base + (rank == 0 ? 0ull : half_u4);
+    k_tp2_pf_push_u4<<<136, 256, 0, st>>>(
+        send_ptr, reinterpret_cast<uint4*>(rb.peer_pf_recv), rb.peer_pf_flag, rb.pf_done_cnt,
+        half_u4, rb.max_pf_u4, seq);
+    k_tp2_pf_reduce_f16<<<136, 256, 0, st>>>(
+        own_ptr, reinterpret_cast<const uint4*>(rb.pf_recv), base, rb.pf_flag,
+        half_u4, rb.max_pf_u4, seq, rb.err);
+}
 
-    const size_t row_u4 = (size_t)hidden * sizeof(__half) / sizeof(uint4);
-    auto* base_h = reinterpret_cast<__half*>(local_full_buf);
-    const uint4* own_src = reinterpret_cast<const uint4*>(base_h + (size_t)own_r0 * hidden);
-    uint4* peer_dst      = reinterpret_cast<uint4*>(base_h + (size_t)peer_r0 * hidden);
+void Tp2Runtime::prefill_ag_half_f32_sym16(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st) const {
+    const RankCommBuf& rb = r[rank];
+    const int mid = M_rows / 2;
+    const size_t half_elems = (size_t)mid * (size_t)cols;
+    float* own_ptr  = buf + (rank == 0 ? 0ull : half_elems);
+    float* peer_dst = buf + (rank == 0 ? half_elems : 0ull);
+    const size_t n_u4_f16 = half_elems / 8;
+    // SYM_ROUND=true ensures both GPUs hold bit-identical F32 values (identical MoE router top-k!)
+    k_tp2_pf_push_f32_pack16<true><<<136, 256, 0, st>>>(
+        reinterpret_cast<float4*>(own_ptr), reinterpret_cast<uint4*>(rb.peer_pf_recv),
+        rb.peer_pf_flag, rb.pf_done_cnt, n_u4_f16, rb.max_pf_u4, seq, rb.err);
+    k_tp2_pf_wait_unpack16_f32<<<136, 256, 0, st>>>(
+        reinterpret_cast<const uint4*>(rb.pf_recv), reinterpret_cast<float4*>(peer_dst),
+        rb.pf_flag, n_u4_f16, rb.max_pf_u4, seq, rb.err);
+}
 
+void Tp2Runtime::prefill_ag_half_raw_f32(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st) const {
+    const RankCommBuf& rb = r[rank];
+    const int mid = M_rows / 2;
+    const size_t half_u4 = (size_t)mid * (size_t)cols * sizeof(float) / sizeof(uint4);
+    uint4* base = reinterpret_cast<uint4*>(buf);
+    const uint4* own_src = base + (rank == 0 ? 0ull : half_u4);
+    uint4* peer_dst      = base + (rank == 0 ? half_u4 : 0ull);
     k_tp2_pf_push_u4<<<136, 256, 0, st>>>(
         own_src, reinterpret_cast<uint4*>(rb.peer_pf_recv), rb.peer_pf_flag, rb.pf_done_cnt,
-        (size_t)own_nr * row_u4, rb.max_pf_u4, seq);
+        half_u4, rb.max_pf_u4, seq);
     k_tp2_pf_wait_copy_u4<<<136, 256, 0, st>>>(
         reinterpret_cast<const uint4*>(rb.pf_recv), peer_dst, rb.pf_flag,
-        (size_t)peer_nr * row_u4, rb.max_pf_u4, seq, rb.err);
+        half_u4, rb.max_pf_u4, seq, rb.err);
+}
+
+void Tp2Runtime::prefill_bcast_last_row_f32(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st) const {
+    const RankCommBuf& rb = r[rank];
+    const size_t row_u4 = (size_t)cols * sizeof(float) / sizeof(uint4);
+    uint4* last_row = reinterpret_cast<uint4*>(buf + (size_t)(M_rows - 1) * (size_t)cols);
+    const int grid = std::min(32, std::max(1, (int)((row_u4 + 255) / 256)));
+    if (rank == 1) {
+        k_tp2_pf_push_u4<<<grid, 256, 0, st>>>(
+            last_row, reinterpret_cast<uint4*>(rb.peer_pf_recv), rb.peer_pf_flag, rb.pf_done_cnt,
+            row_u4, rb.max_pf_u4, seq);
+    } else {
+        k_tp2_pf_wait_copy_u4<<<grid, 256, 0, st>>>(
+            reinterpret_cast<const uint4*>(rb.pf_recv), last_row, rb.pf_flag,
+            row_u4, rb.max_pf_u4, seq, rb.err);
+    }
 }
 
 void Tp2Runtime::vocab_argmax(int rank, const float* logits, int T, float* best_v, int* best_i, cudaStream_t st) const {

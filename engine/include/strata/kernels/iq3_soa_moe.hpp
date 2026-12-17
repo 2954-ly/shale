@@ -14,10 +14,12 @@ namespace strata::kernels {
 // Runtime switches (all default ON; set STRATA_IQ3_SOA=0 for 100% C15 AoS 0-ULP fallback):
 //   STRATA_IQ3_SOA=1        : GPU streaming Tile-Local SoA repack for IQ3_S & IQ3_XXS MoE weights
 //   STRATA_IQ2_SOA=1        : GPU streaming Tile-Local SoA repack for IQ2_XXS/XS/S MoE weights
+//   STRATA_KQ_SOA=1         : Shale v0.7 GPU streaming Tile-Local SoA repack for Q3_K (11), Q4_K (12) & Q5_K (13) MoE weights
 //   STRATA_MOE_PERSISTENT=1 : S=8 LPT Slice-Fused Persistent MoE megakernel (0 -> SoA Unfused)
 //   STRATA_MOE_DET=1        : Fixed-point int32 atomicAdd deterministic reduction (0 -> FP32 atomicAdd)
 bool iq3_soa_enabled();
 bool iq2_soa_enabled();
+bool kq_soa_enabled();
 bool moe_persistent_enabled();
 bool moe_det_enabled();
 
@@ -29,12 +31,17 @@ bool moe_det_enabled();
 
 STRATA_SOA_HD inline constexpr bool iq3_soa_type_supported(int ty) { return ty == 21 || ty == 18; }
 STRATA_SOA_HD inline constexpr bool iq2_soa_type_supported(int ty) { return ty == 16 || ty == 17 || ty == 22; }
+STRATA_SOA_HD inline constexpr bool kq_soa_type_supported(int ty)  { return ty == 11 || ty == 12 || ty == 13; }
 inline bool moe_soa_type_supported(int ty) {
     return (iq3_soa_enabled() && iq3_soa_type_supported(ty)) ||
-           (iq2_soa_enabled() && iq2_soa_type_supported(ty));
+           (iq2_soa_enabled() && iq2_soa_type_supported(ty)) ||
+           (kq_soa_enabled()  && kq_soa_type_supported(ty));
 }
-STRATA_SOA_HD inline constexpr bool moe_soa_type_any(int ty) { return ty == 21 || ty == 18 || ty == 16 || ty == 17 || ty == 22; }
-STRATA_SOA_HD inline constexpr bool iq3_soa_dims_supported(int n_embd, int n_ff) { return n_embd == 2048 && n_ff == 512; }
+STRATA_SOA_HD inline constexpr bool moe_soa_type_any(int ty) {
+    return ty == 21 || ty == 18 || ty == 16 || ty == 17 || ty == 22 || ty == 11 || ty == 12 || ty == 13;
+}
+// SHALE_V08_TP2_PHASE2A
+STRATA_SOA_HD inline constexpr bool iq3_soa_dims_supported(int n_embd, int n_ff) { return n_embd == 2048 && (n_ff == 512 || n_ff == 256); }
 
 // Exact fixed-point scale for 100% bit-deterministic DET_INT32 MoE reduction:
 // 2^20 gives +/- 2048 dynamic range and 9.5e-7 precision (rel_rms ~ 1.0e-7 vs CPU FP64 ref).
@@ -154,12 +161,81 @@ static_assert(sizeof(DownSlice8Tile64_IQ2S) == 1280, "IQ2_S Down tile must be 12
 static_assert(8 * 32 * sizeof(DownSlice8Tile64_IQ2S) + 2 * 2048 * 2 == 2048 * 2 * 82,
               "IQ2_S Down expert must have 0 B padding");
 
+// Shale v0.7 K-Quant Zero-Padding True SoA Layouts:
+// Q3_K (type 11, 110 B / 256 weights):
+//   Gate+Up per expert = 64 x GateUpSoaTile16_Q3K = 901,120 B
+//   Down    per expert = 256 x DownSlice8Tile64_Q3K + uint16_t d[2 * 2048] = 450,560 B
+struct alignas(16) GateUpSoaTile16_Q3K {
+    uint32_t qs[16 * 32 * 4];     // 8,192 B (16 rows x 32 lanes x uint4: {q_lo0, q_hi0, q_lo1, q_hi1})
+    uint32_t hm[16 * 32 * 2];     // 4,096 B (16 rows x 32 lanes x uint2: inverted high bits {nhm0, nhm1})
+    uint16_t sc_lo[16 * 32];      // 1,024 B (16 rows x 32 lanes x low 16b of 24b {u00, u01, u10, u11})
+    uint8_t  sc_hi[16 * 32];      //   512 B (16 rows x 32 lanes x high 8b)
+    uint16_t d[16 * 8];           //   256 B (16 rows x 8 superblocks x fp16)
+};
+static_assert(sizeof(GateUpSoaTile16_Q3K) == 16 * 8 * 110, "Q3_K GateUp tile must have 0 B padding");
+
+struct alignas(16) DownSlice8Tile64_Q3K {
+    uint32_t qs[64 * 4];          // 1,024 B (64 rows x uint4)
+    uint32_t hm[64 * 2];          //   512 B (64 rows x uint2)
+    uint16_t sc_lo[64];           //   128 B
+    uint8_t  sc_hi[64];           //    64 B
+};
+static_assert(sizeof(DownSlice8Tile64_Q3K) == 1728, "Q3_K Down tile must be 1728 B");
+static_assert(8 * 32 * sizeof(DownSlice8Tile64_Q3K) + 2 * 2048 * 2 == 2048 * 2 * 110,
+              "Q3_K Down expert must have 0 B padding");
+
+// Q4_K (type 12, 144 B / 256 weights):
+//   Gate+Up per expert = 64 x GateUpSoaTile16_Q4K = 1,179,648 B
+//   Down    per expert = 256 x DownSlice8Tile64_Q4K + uint32_t dm[2 * 2048] = 589,824 B
+struct alignas(16) GateUpSoaTile16_Q4K {
+    uint32_t qs_ev[16 * 32 * 4];  // 8,192 B (16 rows x 32 lanes x uint4 for even subblock ib=2*pair)
+    uint32_t qs_od[16 * 32 * 4];  // 8,192 B (16 rows x 32 lanes x uint4 for odd  subblock ib=2*pair+1)
+    uint16_t sc_lo[16 * 32];      // 1,024 B (16 rows x 32 lanes x low 16b of 24b {sc0, m0, sc1, m1})
+    uint8_t  sc_hi[16 * 32];      //   512 B (16 rows x 32 lanes x high 8b)
+    uint32_t dm[16 * 8];          //   512 B (16 rows x 8 superblocks x half2{d, dmin})
+};
+static_assert(sizeof(GateUpSoaTile16_Q4K) == 16 * 8 * 144, "Q4_K GateUp tile must have 0 B padding");
+
+struct alignas(16) DownSlice8Tile64_Q4K {
+    uint32_t qs_ev[64 * 4];       // 1,024 B (64 rows x uint4 for even subblock)
+    uint32_t qs_od[64 * 4];       // 1,024 B (64 rows x uint4 for odd  subblock)
+    uint16_t sc_lo[64];           //   128 B
+    uint8_t  sc_hi[64];           //    64 B
+};
+static_assert(sizeof(DownSlice8Tile64_Q4K) == 2240, "Q4_K Down tile must be 2240 B");
+static_assert(8 * 32 * sizeof(DownSlice8Tile64_Q4K) + 2 * 2048 * 4 == 2048 * 2 * 144,
+              "Q4_K Down expert must have 0 B padding");
+
+// Q5_K (type 13, 176 B / 256 weights):
+//   Gate+Up per expert = 64 x GateUpSoaTile16_Q5K = 1,441,792 B
+//   Down    per expert = 256 x DownSlice8Tile64_Q5K + uint32_t dm[2 * 2048] = 720,896 B
+struct alignas(16) GateUpSoaTile16_Q5K {
+    uint32_t qs_ev[16 * 32 * 4];  // 8,192 B (16 rows x 32 lanes x uint4 for even subblock ib=2*pair)
+    uint32_t qs_od[16 * 32 * 4];  // 8,192 B (16 rows x 32 lanes x uint4 for odd  subblock ib=2*pair+1)
+    uint32_t qh[16 * 32 * 2];     // 4,096 B (16 rows x 32 lanes x uint2: 8-way byte-interleaved high bits {qh_ev, qh_od})
+    uint16_t sc_lo[16 * 32];      // 1,024 B (16 rows x 32 lanes x low 16b of 24b {sc0, m0, sc1, m1})
+    uint8_t  sc_hi[16 * 32];      //   512 B (16 rows x 32 lanes x high 8b)
+    uint32_t dm[16 * 8];          //   512 B (16 rows x 8 superblocks x half2{d, dmin})
+};
+static_assert(sizeof(GateUpSoaTile16_Q5K) == 16 * 8 * 176, "Q5_K GateUp tile must have 0 B padding");
+
+struct alignas(16) DownSlice8Tile64_Q5K {
+    uint32_t qs_ev[64 * 4];       // 1,024 B (64 rows x uint4 for even subblock)
+    uint32_t qs_od[64 * 4];       // 1,024 B (64 rows x uint4 for odd  subblock)
+    uint32_t qh[64 * 2];          //   512 B (64 rows x uint2: {qh_ev, qh_od})
+    uint16_t sc_lo[64];           //   128 B
+    uint8_t  sc_hi[64];           //    64 B
+};
+static_assert(sizeof(DownSlice8Tile64_Q5K) == 2752, "Q5_K Down tile must be 2752 B");
+static_assert(8 * 32 * sizeof(DownSlice8Tile64_Q5K) + 2 * 2048 * 4 == 2048 * 2 * 176,
+              "Q5_K Down expert must have 0 B padding");
+
 // GPU streaming Tile-Local SoA repack (operates on a single expert or small contiguous batch <= 128 MiB scratch).
 // src_gate_aos: [n_experts, n_ff, n_embd] AoS; src_up_aos: [n_experts, n_ff, n_embd] AoS -> dst_soa (strided by dst_stride).
 void repack_iq3_gate_up_soa_gpu(int ty, const void* src_gate_aos, const void* src_up_aos, void* dst_soa,
-                                size_t dst_stride, int n_experts, void* stream);
+                                size_t dst_stride, int n_experts, void* stream, int n_ff = 512);
 void repack_iq3_down_soa_gpu(int ty, const void* src_down_aos, void* dst_soa, size_t dst_stride,
-                             int n_experts, void* stream);
+                             int n_experts, void* stream, int n_ff = 512);
 
 // S=8 LPT Slice-Fused Persistent MoE megakernel (covers <21,21>, <18,21>, <21,18>, <18,18>).
 // Reads xq (n_tokens x 64 block_q8_1), table[expert] (GateUp SoA at +0, Down SoA at +down_offset),
