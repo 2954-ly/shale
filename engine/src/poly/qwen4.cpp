@@ -376,6 +376,55 @@ Dev Qwen4::load_hc_norm(const TensorInfo* t, const std::string& name) {
     return upload(t, name, hc_dim_, 1, kF32);
 }
 
+// SHALE_V08_TP2_PHASE4A: Pure C++17 IEEE-754 FP32 <-> FP16 exact helpers for load-time BF16 -> Dual-Plane Q8_0 SoA GR repack
+static inline uint16_t p4a_f32_to_f16(float f) {
+    uint32_t x = 0;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const int32_t  exp  = int32_t((x >> 23) & 0xffu) - 127 + 15;
+    uint32_t mant = x & 0x7fffffu;
+    if (exp <= 0) {
+        if (exp < -10) return uint16_t(sign);
+        mant |= 0x800000u;
+        const int32_t sh = 14 - exp;
+        uint32_t res = mant >> sh;
+        const uint32_t rem = mant & ((1u << sh) - 1u);
+        const uint32_t half_bit = 1u << (sh - 1);
+        if (rem > half_bit || (rem == half_bit && (res & 1u))) ++res;
+        return uint16_t(sign | res);
+    }
+    if (exp >= 31) return uint16_t(sign | 0x7c00u);
+    uint32_t res = (uint32_t(exp) << 10) | (mant >> 13);
+    const uint32_t rem = mant & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (res & 1u))) ++res;
+    return uint16_t(sign | res);
+}
+
+static inline float p4a_f16_to_f32(uint16_t h) {
+    const uint32_t sign = uint32_t(h & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1fu;
+    const uint32_t mant = h & 0x3ffu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t e = -14;
+            while ((m & 0x400u) == 0) { m <<= 1; --e; }
+            m &= 0x3ffu;
+            bits = sign | (uint32_t(e + 127) << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7f800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, 4);
+    return out;
+}
+
 Qwen4::GrWeights Qwen4::load_gr(int il, const char* prefix, bool need_inject) {
     auto tname = [&](const char* suf) { return std::string(prefix) + suf; };
     auto get_t = [&](const char* suf) -> const TensorInfo* {
@@ -386,17 +435,78 @@ Qwen4::GrWeights Qwen4::load_gr(int il, const char* prefix, bool need_inject) {
         const std::string s = tname(suf);
         return il >= 0 ? blk(il, s.c_str()) : s;
     };
+    static const bool gr_bf16_to_q8 = [] {
+        const char* v = std::getenv("STRATA_GR_BF16_TO_Q8");
+        return !(v != nullptr && v[0] != '\0' && std::atoi(v) == 0);
+    }();
+    auto upload_gr_mat = [&](const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out) -> Dev {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        if (gr_bf16_to_q8 && t && t->type == kTypeBF16 && t->shape.size() == 2 &&
+            (int64_t) t->shape[0] == n_in && (int64_t) t->shape[1] == n_out &&
+            (n_in & 31) == 0 && n_out > 0 && il >= 0 && il < n_layer_) {
+            const uint16_t* src = reinterpret_cast<const uint16_t*>(home(*t).data(*t));
+            const size_t n_q8 = (size_t) (n_in >> 5);
+            const size_t qs_bytes = (size_t) n_out * (size_t) n_in;
+            const size_t d_bytes  = (size_t) n_out * n_q8 * sizeof(uint16_t);
+            std::vector<uint8_t> buf(qs_bytes + d_bytes);
+            int8_t*   qs_dst = reinterpret_cast<int8_t*>(buf.data());
+            uint16_t* d_dst  = reinterpret_cast<uint16_t*>(buf.data() + qs_bytes);
+            for (int64_t r = 0; r < n_out; ++r) {
+                const uint16_t* srow = src + (size_t) r * (size_t) n_in;
+                int8_t*         qrow = qs_dst + (size_t) r * (size_t) n_in;
+                uint16_t*       drow = d_dst  + (size_t) r * n_q8;
+                for (size_t b = 0; b < n_q8; ++b) {
+                    float vals[32];
+                    float amax = 0.0f;
+                    const uint16_t* sb = srow + b * 32u;
+                    for (int j = 0; j < 32; ++j) {
+                        const uint32_t u = uint32_t(sb[j]) << 16;
+                        float fv = 0.0f;
+                        std::memcpy(&fv, &u, 4);
+                        vals[j] = fv;
+                        const float av = std::fabs(fv);
+                        if (av > amax) amax = av;
+                    }
+                    const uint16_t d16 = p4a_f32_to_f16(amax / 127.0f);
+                    const float d_eff = p4a_f16_to_f32(d16);
+                    const float inv_d = (d_eff > 0.0f) ? (1.0f / d_eff) : 0.0f;
+                    drow[b] = d16;
+                    int8_t* qb = qrow + b * 32u;
+                    for (int j = 0; j < 32; ++j) {
+                        const int qi = (int) std::lrintf(vals[j] * inv_d);
+                        qb[j] = (int8_t) std::clamp(qi, -127, 127);
+                    }
+                }
+            }
+            Dev d{};
+            d.p = dmalloc(buf.size(), "gr bf16->q8_0 soa");
+            h2d(d.p, buf.data(), buf.size());
+            d.type = 8u;
+            d.n_in = (int) n_in;
+            d.n_out = (int) n_out;
+            d.scale = 1.0f;
+            d.soa = 2;
+            static int logged_cnt = 0;
+            if (logged_cnt == 0 && tp_rank_ == 0) {
+                std::fprintf(stderr, "strata-poly: Phase 4A Load-Time BF16->Q8_0 Dual-Plane SoA GR enabled (STRATA_GR_BF16_TO_Q8=1)\n");
+            }
+            ++logged_cnt;
+            return d;
+        }
+#endif
+        return upload(t, name, n_in, n_out, kAnyMat);
+    };
     GrWeights w{};
     w.norm = load_hc_norm(get_t("_norm.weight"), full_name("_norm.weight"));
     if (need_inject && get_t("_down_inject.weight")) {
-        w.down_inject = upload(get_t("_down_inject.weight"), full_name("_down_inject.weight"),
-                               hc_dim_, hc_lr_ + hc_, kAnyMat);
+        w.down_inject = upload_gr_mat(get_t("_down_inject.weight"), full_name("_down_inject.weight"),
+                                      hc_dim_, hc_lr_ + hc_);
     } else {
-        w.down = upload(get_t("_down.weight"), full_name("_down.weight"), hc_dim_, hc_lr_, kAnyMat);
+        w.down = upload_gr_mat(get_t("_down.weight"), full_name("_down.weight"), hc_dim_, hc_lr_);
         if (need_inject)
             w.inject = upload(get_t("_inject.weight"), full_name("_inject.weight"), hc_dim_, hc_, kAnyMat);
     }
-    w.up = upload(get_t("_up.weight"), full_name("_up.weight"), hc_lr_, hc_dim_, kAnyMat);
+    w.up = upload_gr_mat(get_t("_up.weight"), full_name("_up.weight"), hc_lr_, hc_dim_);
     return w;
 }
 
