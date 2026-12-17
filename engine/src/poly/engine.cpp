@@ -9877,6 +9877,18 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     moe_batch_gate_fuse_ = (pf_m11_opt_mask() & 1) != 0;
     moe_shared(L, il, n);
     moe_batch_gate_fuse_ = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    // SHALE_V08_TP2_PHASE2I_STEP1: pre-queue Mmq::quantize(xn_ -> mq_) BEFORE cudaEventSynchronize(ev_) (matching card() reuse_mq exactly!)
+    if (tp2() && mq_ && n >= kStageRows && !prompt_lent_ && !work_lent_ &&
+        (pf_m4_fuse_mask() & 4) && Mmq::reads_by_index((int) L.gu_type, n_embd_) &&
+        Mmq::int8((int) L.gu_type, n_embd_) && !(half_sum_guard_ && Mmq::half_sums((int) L.gu_type)) &&
+        (mq_i8m_x_ != xn_ || mq_i8m_n_ != n || mq_i8m_k_ != n_embd_)) {
+        Mmq::quantize(xn_, nullptr, mq_, (int) L.gu_type, n_embd_, n_embd_, n, st_);
+        mq_i8m_x_ = xn_;
+        mq_i8m_n_ = n;
+        mq_i8m_k_ = n_embd_;
+    }
+#endif
 
     // read() takes a layer's calls one after the other, so the buffer may hold this layer's experts from the
     // call before (staged_).  The ones copied ahead do not depend on the routing and are this call's too.  A

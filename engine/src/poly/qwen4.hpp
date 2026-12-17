@@ -145,8 +145,12 @@ private:
     int full_d_inner_ = 0, full_conv_dim_ = 0;
     bool tp_hc_split_now_ = false;
     // SHALE_V08_TP2_PHASE2F_STEP1
+    // SHALE_V08_TP2_PHASE2I_STEP1
     bool tp_hc_r_sharded_ = false;
     bool gr_deferred_fo_f16_ = false;
+    void* tp_gr_mixed_f16_dst_ = nullptr;
+    bool tp_gr_skip_f32_ = false;
+    bool tp_gr_mixed_f16_written_ = false;
     static constexpr int kIdxRawRing = 32;
     static constexpr int kKvStageRows = 8192;
     static constexpr int kDf2Ring = DFlash2Drafter::kRing;
