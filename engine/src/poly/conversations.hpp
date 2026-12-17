@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -49,8 +50,14 @@ struct CacheOptions {
 template<class E>
 class Conversations {
 public:
+    // SHALE_V08_TP2_PHASE2G_STEP2: allow STRATA_CKPT_EVERY to align checkpoint stride with --prompt-batch 4096
     Conversations(E& engine, CacheOptions o)
-        : e_(engine), o_(std::move(o)), slots_((size_t) std::max(o_.park_slots, 0) + 1) {}
+        : e_(engine), o_(std::move(o)), slots_((size_t) std::max(o_.park_slots, 0) + 1) {
+        if (const char* ev = std::getenv("STRATA_CKPT_EVERY"); ev != nullptr && ev[0] != '\0') {
+            const int64_t v = std::atoll(ev);
+            if (v >= 0) o_.every = v;
+        }
+    }
 
     /// The tokens the engine has read.
     std::vector<int32_t> seq() const {

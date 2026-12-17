@@ -4511,7 +4511,8 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     }();
     if (tp2_fo_f16_env && tp2() && hc_half && tp_hc_r_sharded_ && hc_mid >= 256 &&
         !opt_.dump && !rows_of_ && !recording_ && !shared_ahead_ &&
-        all_cached() && moe_batch_gate_fuse_ && n >= 256 && n >= kStageRows &&
+        /* SHALE_V08_TP2_PHASE2G_STEP2: moe_batch_gate_fuse_ is armed later inside moe_rows(), validated in moe_shared() */
+        all_cached() && n >= 256 && n >= kStageRows &&
         batched(L, n) && (!tp_rt_ || !tp_rt_->wire_f32_exact) &&
         il + 1 < hi_ && !blocks_[(size_t) (il + 1)].has_ple) {
         const Block& NB = blocks_[(size_t) (il + 1)];
@@ -5007,7 +5008,8 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
             lin(L.sh_down, h_, fo_, n, q8_);
         } else {
             swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
-            if (std::exchange(want_fo_f16_, false) && n >= 256 && il < n_layer_ &&
+            if (std::exchange(want_fo_f16_, false) && moe_batch_gate_fuse_ && !moe_sum_later(n) &&
+                n >= 256 && n >= kStageRows && il < n_layer_ &&
                 try_lin_fp16tc(L.sh_down, h_, fo_, n, /*y_is_f16=*/true)) {
                 fo_is_f16_ = true;
             } else {

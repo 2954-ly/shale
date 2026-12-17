@@ -2760,9 +2760,13 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         // SHALE_V08_TP2_PHASE2E_COMBO1: lock in proven Step 3C TP=2 defaults (CTA_V06=2 + DF2 CB_Q4=1, env-overridable)
         // SHALE_V08_TP2_PHASE2E_TURBO: restore lossless DF2 selector codebook (CB_Q4=0) + default GR_DOWN_SPLITS=8 on TP=2
         setenv("STRATA_PF_F16ACC_MIN_N", "256", 0);
+        // SHALE_V08_TP2_PHASE2G_STEP2: align --serve checkpoint stride with --prompt-batch > 2048 so PB=4096 runs as true 4096-tok chunks
         setenv("STRATA_MOE_CTA_V06", "2", 0);
-        // SHALE_V08_TP2_PHASE2F_STEP1: proven ks16+up512 winner (750.5 vs 745.3 tok/s)
         setenv("STRATA_GR_DOWN_SPLITS", "16", 0);
+        if (o.prompt_batch > 2048) {
+            const std::string ev_s = std::to_string(o.prompt_batch);
+            setenv("STRATA_CKPT_EVERY", ev_s.c_str(), 0);
+        }
         Options to = o;
         const char* mtp_env = std::getenv("STRATA_TP2_MTP");
         if (mtp_env && mtp_env[0] != '\0' && std::atoi(mtp_env) == 0) {
@@ -6667,6 +6671,16 @@ bool Engine::can_fp16tc_prompt(const Dev& w, int n) const {
     if (!is_kquant && !is_q8soa) return false;
     const size_t w_bytes = (size_t) w.n_out * (size_t) w.n_in * 2u;
     const size_t x_bytes = (size_t) n * (size_t) w.n_in * 2u;
+#if !defined(STRATA_USE_HIP)
+    static const bool tp2_f16w_cache_on = [] {
+        const char* v = std::getenv("STRATA_TP2_F16W_CACHE");
+        return !(v != nullptr && v[0] != '\0' && std::atoi(v) == 0);
+    }();
+    if (tp2() && tp2_f16w_cache_on && !recording_ &&
+        (tp2_f16w_cache_.count(w.p) > 0 || tp2_f16w_bytes_ + w_bytes <= (size_t(2600) << 20))) {
+        if (xh_f16_buf(x_bytes, 0) != nullptr) return true;
+    }
+#endif
     return xh_f16_buf(x_bytes, w_bytes) != nullptr;
 #endif
 }
