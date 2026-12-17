@@ -2761,7 +2761,8 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         // SHALE_V08_TP2_PHASE2E_TURBO: restore lossless DF2 selector codebook (CB_Q4=0) + default GR_DOWN_SPLITS=8 on TP=2
         setenv("STRATA_PF_F16ACC_MIN_N", "256", 0);
         setenv("STRATA_MOE_CTA_V06", "2", 0);
-        setenv("STRATA_GR_DOWN_SPLITS", "8", 0);
+        // SHALE_V08_TP2_PHASE2F_STEP1: proven ks16+up512 winner (750.5 vs 745.3 tok/s)
+        setenv("STRATA_GR_DOWN_SPLITS", "16", 0);
         Options to = o;
         const char* mtp_env = std::getenv("STRATA_TP2_MTP");
         if (mtp_env && mtp_env[0] != '\0' && std::atoi(mtp_env) == 0) {
@@ -6428,6 +6429,10 @@ bool gemm_f16w_f16tc_sm75(void* blas, const void* w_f16_buf, const float* x_f32,
                           bool y_is_f16 = false);
 void swiglu_clamp_i8_rows_f16(const void* gate_up_f16, void* xq, int n, int rows, float limit, void* stream,
                               const ExpertScales* scales);
+void moe_sum_f16_io(const void* x_f16, const float* w, void* acc_f16, int n, int n_used, int rows, void* stream,
+                    const float* acc_gate = nullptr);
+void moe_sum_f32_to_f16_io(const float* x, const float* w, void* acc_f16, int n, int n_used, int rows, void* stream,
+                           const float* acc_gate = nullptr);
 void moe_sum_f16(const void* x_f16, const float* w, float* acc, int n, int n_used, int rows, void* stream,
                  const float* acc_gate);
 
@@ -10220,10 +10225,17 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             share_[size] = std::clamp(0.5 * share_[size] + 0.5 * g / (c + g), 0.05, 0.95);
         }
     }
-    if (dx_is_f16)
-        moe_sum_f16(dx_, d_w, fo_, n_embd_, n_used_, n, st_, std::exchange(moe_shared_gate_, nullptr));
-    else
-        moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_, std::exchange(moe_shared_gate_, nullptr));
+    if (dx_is_f16) {
+        if (fo_is_f16_)
+            moe_sum_f16_io(dx_, d_w, fo_, n_embd_, n_used_, n, st_, std::exchange(moe_shared_gate_, nullptr));
+        else
+            moe_sum_f16(dx_, d_w, fo_, n_embd_, n_used_, n, st_, std::exchange(moe_shared_gate_, nullptr));
+    } else {
+        if (fo_is_f16_)
+            moe_sum_f32_to_f16_io(dx_, d_w, fo_, n_embd_, n_used_, n, st_, std::exchange(moe_shared_gate_, nullptr));
+        else
+            moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_, std::exchange(moe_shared_gate_, nullptr));
+    }
     if (n_cpu > 0) moe_add(n);
     if (ahead && holds >= 0) {
         staged_.assign(group_.begin() + round_[(size_t) holds], group_.begin() + round_[(size_t) holds + 1]);

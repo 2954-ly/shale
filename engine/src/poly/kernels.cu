@@ -2304,9 +2304,10 @@ __global__ void moe_sum_kernel(const float* __restrict__ x, const float* __restr
 }
 
 // M5 bit3 / M11 bit0 / M14 bit0: 128-bit float4 (or 64-bit FP16x4) vectorized moe_sum with optional 0-ULP fused sigmoid(acc_gate[row]).
-template <int FIXED_USED = 0, bool ACC_GATE = false, bool IN_F16 = false>
+// SHALE_V08_TP2_PHASE2F_STEP1: ACC_F16=true performs same-thread FP16 read/write on acc_raw (zero race, zero alias, 0 spill)
+template <int FIXED_USED = 0, bool ACC_GATE = false, bool IN_F16 = false, bool ACC_F16 = false>
 __global__ void __launch_bounds__(256)
-moe_sum_v4_sm75_kernel(const void* __restrict__ x_raw, const float* __restrict__ w, float* __restrict__ acc,
+moe_sum_v4_sm75_kernel(const void* __restrict__ x_raw, const float* __restrict__ w, void* __restrict__ acc_raw,
                        int n4, int n_used, const float* __restrict__ acc_gate) {
     const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
     if (i4 >= n4) return;
@@ -2314,7 +2315,8 @@ moe_sum_v4_sm75_kernel(const void* __restrict__ x_raw, const float* __restrict__
     const size_t first = (size_t) blockIdx.y * (size_t) K;
     const float4* x4 = reinterpret_cast<const float4*>(x_raw);
     const uint2*  xh4 = reinterpret_cast<const uint2*>(x_raw);
-    float4* acc4 = reinterpret_cast<float4*>(acc) + (size_t) blockIdx.y * (size_t) n4;
+    float4* acc4 = reinterpret_cast<float4*>(acc_raw) + (size_t) blockIdx.y * (size_t) n4;
+    uint2*  acc_h4 = reinterpret_cast<uint2*>(acc_raw) + (size_t) blockIdx.y * (size_t) n4;
     auto load_x4 = [&](size_t idx) -> float4 {
         if constexpr (IN_F16) {
             const uint2 h = __ldg(xh4 + idx);
@@ -2349,7 +2351,15 @@ moe_sum_v4_sm75_kernel(const void* __restrict__ x_raw, const float* __restrict__
             s3 += wk * xv.w;
         }
     }
-    float4 a = acc4[i4];
+    float4 a;
+    if constexpr (ACC_F16) {
+        const uint2 ah = acc_h4[i4];
+        const float2 af01 = __half22float2(*reinterpret_cast<const __half2*>(&ah.x));
+        const float2 af23 = __half22float2(*reinterpret_cast<const __half2*>(&ah.y));
+        a = make_float4(af01.x, af01.y, af23.x, af23.y);
+    } else {
+        a = acc4[i4];
+    }
     if constexpr (ACC_GATE) {
         const float g = sigmoid(__ldg(acc_gate + (size_t) blockIdx.y));
         a.x = __fadd_rn(__fmul_rn(a.x, g), s0);
@@ -2359,7 +2369,14 @@ moe_sum_v4_sm75_kernel(const void* __restrict__ x_raw, const float* __restrict__
     } else {
         a.x += s0; a.y += s1; a.z += s2; a.w += s3;
     }
-    acc4[i4] = a;
+    if constexpr (ACC_F16) {
+        const __half2 oh0 = __float22half2_rn(make_float2(a.x, a.y));
+        const __half2 oh1 = __float22half2_rn(make_float2(a.z, a.w));
+        acc_h4[i4] = make_uint2(*reinterpret_cast<const uint32_t*>(&oh0),
+                                *reinterpret_cast<const uint32_t*>(&oh1));
+    } else {
+        acc4[i4] = a;
+    }
 }
 
 __global__ void add_bias_kernel(const float* __restrict__ b, float* __restrict__ acc, int n) {
@@ -6008,6 +6025,50 @@ void moe_sum_f16(const void* x_f16, const float* w, float* acc, int n, int n_use
         } else {
             moe_sum_v4_sm75_kernel<0, false, true><<<dim3(grid(n4, 256), rows), 256, 0, cs(stream)>>>(
                 x_f16, w, acc, n4, n_used, nullptr);
+        }
+    }
+}
+
+void moe_sum_f16_io(const void* x_f16, const float* w, void* acc_f16, int n, int n_used, int rows, void* stream,
+                    const float* acc_gate) {
+    const int n4 = n >> 2;
+    if (acc_gate) {
+        if (n_used == 8) {
+            moe_sum_v4_sm75_kernel<8, true, true, true><<<dim3(grid(n4, 256), rows), 256, 0, cs(stream)>>>(
+                x_f16, w, acc_f16, n4, 8, acc_gate);
+        } else {
+            moe_sum_v4_sm75_kernel<0, true, true, true><<<dim3(grid(n4, 256), rows), 256, 0, cs(stream)>>>(
+                x_f16, w, acc_f16, n4, n_used, acc_gate);
+        }
+    } else {
+        if (n_used == 8) {
+            moe_sum_v4_sm75_kernel<8, false, true, true><<<dim3(grid(n4, 256), rows), 256, 0, cs(stream)>>>(
+                x_f16, w, acc_f16, n4, 8, nullptr);
+        } else {
+            moe_sum_v4_sm75_kernel<0, false, true, true><<<dim3(grid(n4, 256), rows), 256, 0, cs(stream)>>>(
+                x_f16, w, acc_f16, n4, n_used, nullptr);
+        }
+    }
+}
+
+void moe_sum_f32_to_f16_io(const float* x, const float* w, void* acc_f16, int n, int n_used, int rows, void* stream,
+                           const float* acc_gate) {
+    const int n4 = n >> 2;
+    if (acc_gate) {
+        if (n_used == 8) {
+            moe_sum_v4_sm75_kernel<8, true, false, true><<<dim3(grid(n4, 256), rows), 256, 0, cs(stream)>>>(
+                x, w, acc_f16, n4, 8, acc_gate);
+        } else {
+            moe_sum_v4_sm75_kernel<0, true, false, true><<<dim3(grid(n4, 256), rows), 256, 0, cs(stream)>>>(
+                x, w, acc_f16, n4, n_used, acc_gate);
+        }
+    } else {
+        if (n_used == 8) {
+            moe_sum_v4_sm75_kernel<8, false, false, true><<<dim3(grid(n4, 256), rows), 256, 0, cs(stream)>>>(
+                x, w, acc_f16, n4, 8, nullptr);
+        } else {
+            moe_sum_v4_sm75_kernel<0, false, false, true><<<dim3(grid(n4, 256), rows), 256, 0, cs(stream)>>>(
+                x, w, acc_f16, n4, n_used, nullptr);
         }
     }
 }

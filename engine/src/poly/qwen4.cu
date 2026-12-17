@@ -8290,6 +8290,17 @@ q4_gr_down_q8_soa_tc_fused_sm75_kernel(const uint8_t* __restrict__ w_soa, const 
     const int t0 = 2 * tig;
     const int t1 = t0 + 1;
 
+    // SHALE_V08_TP2_PHASE2F_STEP1: software-pipelined weight prefetch hides 2nd HBM load behind INT8 TC MMA (0 spill)
+    const int lr0_ld = tid >> 4;
+    const int lr1_ld = lr0_ld + 8;
+    const int q16_ld = tid & 15;
+    const bool ld0_ok = (r_base + lr0_ld) < n_out;
+    const bool ld1_ok = (r_base + lr1_ld) < n_out;
+    const bool ldd_ok = (tid < 16) && ((r_base + tid) < n_out);
+    const int sb0 = k_start >> 3;
+    uint4 wv0 = ld0_ok ? __ldcs(w_qs4 + ((size_t) (r_base + lr0_ld) * (size_t) n_sb + sb0) * 16u + q16_ld) : make_uint4(0u, 0u, 0u, 0u);
+    uint4 wv1 = ld1_ok ? __ldcs(w_qs4 + ((size_t) (r_base + lr1_ld) * (size_t) n_sb + sb0) * 16u + q16_ld) : make_uint4(0u, 0u, 0u, 0u);
+    uint4 dv_cur = ldd_ok ? __ldcs(w_d4 + (size_t) (r_base + tid) * (size_t) n_sb + sb0) : make_uint4(0u, 0u, 0u, 0u);
     for (int kb = k_start; kb < k_end; kb += 8) {
         const int sb = kb >> 3;
         const int idx64 = tid >> 1;
@@ -8311,18 +8322,14 @@ q4_gr_down_q8_soa_tc_fused_sm75_kernel(const uint8_t* __restrict__ w_soa, const 
             sm.m.s_xq[b_in][t][sub2 * 4 + 2] = 0u;
             sm.m.s_xq[b_in][t][sub2 * 4 + 3] = 0u;
         }
-#pragma unroll
-        for (int p = 0; p < 2; ++p) {
-            const int idx = p * 128 + tid;
-            const int lr  = idx >> 4;
-            const int q16 = idx & 15;
-            if (r_base + lr < n_out) {
-                const uint4 wv = __ldcs(w_qs4 + ((size_t) (r_base + lr) * (size_t) n_sb + sb) * 16u + q16);
-                *reinterpret_cast<uint4*>(&sm.m.s_w[lr][q16 * 4]) = wv;
-            }
-        }
-        if (tid < 16 && r_base + tid < n_out) {
-            *reinterpret_cast<uint4*>(sm.m.s_d[tid]) = __ldcs(w_d4 + (size_t) (r_base + tid) * (size_t) n_sb + sb);
+        if (ld0_ok) *reinterpret_cast<uint4*>(&sm.m.s_w[lr0_ld][q16_ld * 4]) = wv0;
+        if (ld1_ok) *reinterpret_cast<uint4*>(&sm.m.s_w[lr1_ld][q16_ld * 4]) = wv1;
+        if (ldd_ok) *reinterpret_cast<uint4*>(sm.m.s_d[tid]) = dv_cur;
+        if (kb + 8 < k_end) {
+            const int sb_n = sb + 1;
+            if (ld0_ok) wv0 = __ldcs(w_qs4 + ((size_t) (r_base + lr0_ld) * (size_t) n_sb + sb_n) * 16u + q16_ld);
+            if (ld1_ok) wv1 = __ldcs(w_qs4 + ((size_t) (r_base + lr1_ld) * (size_t) n_sb + sb_n) * 16u + q16_ld);
+            if (ldd_ok) dv_cur = __ldcs(w_d4 + (size_t) (r_base + tid) * (size_t) n_sb + sb_n);
         }
         __syncthreads();
 #pragma unroll
@@ -8379,9 +8386,9 @@ q4_gr_down_q8_soa_tc_fused_sm75_kernel(const uint8_t* __restrict__ w_soa, const 
                 const int tk = idx / rem;
                 const int c = idx - tk * rem;
                 float s = 0.0f;
+#pragma unroll 4
                 for (int k = 0; k < k_splits; ++k) {
-                    s += *reinterpret_cast<const volatile float*>(
-                        part_out + ((size_t) k * rows + tk) * n_out + hc_lr + c);
+                    s += __ldcg(part_out + ((size_t) k * rows + tk) * n_out + hc_lr + c);
                 }
                 inject[(size_t) tk * hc + c] = s;
             }
@@ -8393,9 +8400,9 @@ q4_gr_down_q8_soa_tc_fused_sm75_kernel(const uint8_t* __restrict__ w_soa, const 
     for (int tk = warp; tk < rows; tk += 4) {
         const int r = g0 + lane;
         float s = 0.0f;
+#pragma unroll 4
         for (int k = 0; k < k_splits; ++k) {
-            s += *reinterpret_cast<const volatile float*>(
-                part_out + ((size_t) k * rows + tk) * n_out + r);
+            s += __ldcg(part_out + ((size_t) k * rows + tk) * n_out + r);
         }
         const float v = s * inv_hc;
         const float y = v * q4_sigmoid(v);

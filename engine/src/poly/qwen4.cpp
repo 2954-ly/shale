@@ -4256,11 +4256,15 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
 
 void Qwen4::layer_head(Layer& L, int il, int n) {
     Block& B = blocks_[(size_t) il];
+    // SHALE_V08_TP2_PHASE2F_STEP1
     if (il == lo_) {
         gr_deferred_write_ = false;
+        gr_deferred_fo_f16_ = false;
         gr_deferred_moe_persistent_ = false;
         tp_hc_r_sharded_ = false;
         tp_hc_split_now_ = false;
+        want_fo_f16_ = false;
+        fo_is_f16_ = false;
     }
     static const bool tp2_hc_split_env = [] {
         const char* v = std::getenv("STRATA_TP2_HC_SPLIT");
@@ -4278,6 +4282,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     const int hc_r0 = tp_rank_ * hc_mid;
     const bool deferred = gr_deferred_write_;
     gr_deferred_write_ = false;
+    const bool deferred_fo_f16 = std::exchange(gr_deferred_fo_f16_, false);
     const bool deferred_moe = std::exchange(gr_deferred_moe_persistent_, false);
     const bool deferred_moe_det = gr_deferred_moe_det_;
     if (B.has_ple) {
@@ -4341,7 +4346,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
         float* xn_own = xn_ + (size_t) hc_r0 * (size_t) n_embd_;
         float* ia_own = gr_inj_attn_ + (size_t) hc_r0 * (size_t) hc_;
         float* if_own = gr_inj_ffn_ + (size_t) hc_r0 * (size_t) hc_;
-        if (deferred) gr_read_after_write(B.hc_attn, r_own, fo_, if_own, xn_own, nullptr, ia_own, hc_mid, false, false);
+        if (deferred) gr_read_after_write(B.hc_attn, r_own, fo_, if_own, xn_own, nullptr, ia_own, hc_mid, false, false, deferred_fo_f16);
         else gr_read(B.hc_attn, r_own, xn_own, nullptr, ia_own, hc_mid, false, false);
         tp_hc_split_now_ = false;
         size_t ag_f16_off = 0;
@@ -4448,18 +4453,63 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
         gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, eff_xq, gr_inj_ffn_, n, true, false, ao_f16);
     }
     dbg("ffn_in", il, xn_, n_embd_);
+    want_fo_f16_ = false;
+    fo_is_f16_ = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    static const bool tp2_fo_f16_env = [] {
+        const char* v = std::getenv("STRATA_TP2_FO_F16");
+        return !(v != nullptr && v[0] != '\0' && std::atoi(v) == 0);
+    }();
+    if (tp2_fo_f16_env && tp2() && hc_half && tp_hc_r_sharded_ && hc_mid >= 256 &&
+        !opt_.dump && !rows_of_ && !recording_ && !shared_ahead_ &&
+        all_cached() && moe_batch_gate_fuse_ && n >= 256 && n >= kStageRows &&
+        batched(L, n) && (!tp_rt_ || !tp_rt_->wire_f32_exact) &&
+        il + 1 < hi_ && !blocks_[(size_t) (il + 1)].has_ple) {
+        const Block& NB = blocks_[(size_t) (il + 1)];
+        if ((pf_m11_opt_mask() & 2) && n_embd_ == 2048 && hc_ == 4 && hc_lr_ == 256 &&
+            NB.hc_attn.down_inject.p && NB.hc_attn.down_inject.scale == 1.0f &&
+            NB.hc_attn.down_inject.n_in == hc_dim_ && NB.hc_attn.down_inject.n_out == hc_lr_ + hc_ &&
+            NB.hc_attn.up.p && NB.hc_attn.up.scale == 1.0f &&
+            NB.hc_attn.up.n_in == hc_lr_ && NB.hc_attn.up.n_out == hc_dim_ &&
+            blas_ && fp16tc_base()) {
+            const bool next_q8 = (int) NB.hc_attn.down_inject.type == 8 && NB.hc_attn.down_inject.soa == 2 &&
+                                 (int) NB.hc_attn.up.type == 8 && NB.hc_attn.up.soa == 2 &&
+                                 (pf_m6_opt_mask() & 1) &&
+                                 xh_f16_buf(256u, (size_t) hc_lr_ * (size_t) hc_dim_ * 2u) != nullptr &&
+                                 can_i8m_prompt(NB.hc_attn.up, hc_mid) && mqx_ &&
+                                 Mmq::q8_bytes(hc_mid, hc_lr_) <= mqx_bytes_ &&
+                                 q4_gr_up_gate_mean_i8m_sm75_supported();
+            const bool next_bf16 = NB.hc_attn.down_inject.type == kTypeBF16 && NB.hc_attn.up.type == kTypeBF16 &&
+                                   (pf_m7_opt_mask() & 1) &&
+                                   xh_f16_buf((size_t) hc_mid * (size_t) hc_lr_ * 2u,
+                                              (size_t) hc_dim_ * (size_t) hc_lr_ * 2u) != nullptr;
+            if (next_q8 || next_bf16) {
+                const Dev& wf_n = NB.hc_attn.down_inject;
+                const bool q_first_n = wf_n.type != kTypeF32 && wf_n.type != kTypeBF16 &&
+                                       !(mmq_ && hc_mid >= kStageRows && Mmq::fits((int) wf_n.type, wf_n.n_out, wf_n.n_in)) &&
+                                       (n_embd_ % 32 == 0);
+                want_fo_f16_ = !q_first_n;
+            }
+        }
+    }
+#endif
     if (!batched(L, n)) moe_router(L, n);
 }
 
 void Qwen4::layer_tail(Layer&, int il, int n) {
     if (tp2()) {
         if (tp_hc_r_sharded_) {
+            const bool fo_f16 = std::exchange(fo_is_f16_, false);
             const int hc_n_eff = (n + 1) & ~1;
-            if (n & 1) ck(cudaMemsetAsync(fo_ + (size_t) n * (size_t) n_embd_, 0, (size_t) n_embd_ * sizeof(float), cs(st_)), "hc odd fo");
-            tp2_prefill_rs_half(fo_, hc_n_eff, n_embd_, false);
+            if (n & 1) {
+                if (fo_f16) ck(cudaMemsetAsync(reinterpret_cast<uint16_t*>(fo_) + (size_t) n * (size_t) n_embd_, 0, (size_t) n_embd_ * 2u, cs(st_)), "hc odd fo16");
+                else ck(cudaMemsetAsync(fo_ + (size_t) n * (size_t) n_embd_, 0, (size_t) n_embd_ * sizeof(float), cs(st_)), "hc odd fo");
+            }
+            tp2_prefill_rs_half(fo_, hc_n_eff, n_embd_, fo_f16);
             const bool can_defer_hc = !opt_.dump && !shared_ahead_ && il + 1 < hi_ && !blocks_[(size_t) (il + 1)].has_ple;
             if (can_defer_hc) {
                 gr_deferred_write_ = true;
+                gr_deferred_fo_f16_ = fo_f16;
                 return;
             }
             const int hc_mid = hc_n_eff >> 1;
@@ -4867,6 +4917,7 @@ void Qwen4::router_scores(const Layer& L, int n) {
 }
 
 void Qwen4::moe_shared(const Layer& L, int il, int n) {
+    fo_is_f16_ = false;
 #if !defined(STRATA_GPU_METAL)
     const bool q_down = L.sh_down.p && L.sh_down.type != kTypeF32 && L.sh_down.type != kTypeBF16 &&
                         !(mmq_ && n >= kStageRows && Mmq::fits((int) L.sh_down.type, L.sh_down.n_out, L.sh_down.n_in)) &&
@@ -4897,7 +4948,12 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
             lin(L.sh_down, h_, fo_, n, q8_);
         } else {
             swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
-            lin(L.sh_down, h_, fo_, n);
+            if (std::exchange(want_fo_f16_, false) && n >= 256 && il < n_layer_ &&
+                try_lin_fp16tc(L.sh_down, h_, fo_, n, /*y_is_f16=*/true)) {
+                fo_is_f16_ = true;
+            } else {
+                lin(L.sh_down, h_, fo_, n);
+            }
         }
     }
     if (!fuse_sh_gate(L, il, n)) lin(blocks_[(size_t) il].sh_gate_inp, xn_, sg_, n);

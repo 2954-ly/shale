@@ -1254,7 +1254,10 @@ protected:
     std::shared_ptr<shale::tp2::DualSpinCoordinator> tp_coord_;
 #endif
     uint32_t tp_pf_seq_ = 0;
+    // SHALE_V08_TP2_PHASE2F_STEP1
     bool tp_in_dispatch_ = false;
+    bool want_fo_f16_ = false;
+    bool fo_is_f16_ = false;
     bool tp2() const { return tp_size_ == 2; }
     bool tp2_master() const { return tp_size_ == 2 && tp_rank_ == 0 && tp_peer_ != nullptr; }
     Dev upload_rows_sliced(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t full_out,
