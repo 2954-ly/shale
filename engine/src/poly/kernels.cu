@@ -6051,6 +6051,40 @@ void moe_sum_f16_io(const void* x_f16, const float* w, void* acc_f16, int n, int
     }
 }
 
+// SHALE_V08_TP2_PHASE2G_STEP3: Direct FP16-in, FP16-out SwiGLU+clamp for shared expert (0 spill, 4 halfs/thread)
+__global__ void __launch_bounds__(256)
+swiglu_clamp_f16_io_kernel(const uint2* __restrict__ g4, const uint2* __restrict__ u4,
+                           uint2* __restrict__ y4, int n4, float limit) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const uint2 gv = g4[i];
+    const uint2 uv = u4[i];
+    const float2 g01 = __half22float2(*reinterpret_cast<const __half2*>(&gv.x));
+    const float2 g23 = __half22float2(*reinterpret_cast<const __half2*>(&gv.y));
+    const float2 u01 = __half22float2(*reinterpret_cast<const __half2*>(&uv.x));
+    const float2 u23 = __half22float2(*reinterpret_cast<const __half2*>(&uv.y));
+    auto eval = [&](float a, float b) -> float {
+        if (limit > 0.f) {
+            if (a > limit) a = limit;
+            if (b > limit) b = limit;
+            else if (b < -limit) b = -limit;
+        }
+        return (a * sigmoid(a)) * b;
+    };
+    const __half2 o01 = __float22half2_rn(make_float2(eval(g01.x, u01.x), eval(g01.y, u01.y)));
+    const __half2 o23 = __float22half2_rn(make_float2(eval(g23.x, u23.x), eval(g23.y, u23.y)));
+    y4[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&o01),
+                       *reinterpret_cast<const uint32_t*>(&o23));
+}
+
+void swiglu_clamp_f16_io(const void* g_f16, const void* u_f16, void* out_f16, int n, float limit, void* stream) {
+    const int n4 = n >> 2;
+    if (n4 <= 0) return;
+    swiglu_clamp_f16_io_kernel<<<grid(n4, 256), 256, 0, cs(stream)>>>(
+        reinterpret_cast<const uint2*>(g_f16), reinterpret_cast<const uint2*>(u_f16),
+        reinterpret_cast<uint2*>(out_f16), n4, limit);
+}
+
 void moe_sum_f32_to_f16_io(const float* x, const float* w, void* acc_f16, int n, int n_used, int rows, void* stream,
                            const float* acc_gate) {
     const int n4 = n >> 2;

@@ -707,6 +707,49 @@ __global__ void k_tp2_vocab_argmax_likeliest_fin(unsigned long long* __restrict_
 // ============================================================================
 // Tp2Runtime Methods
 // ============================================================================
+// SHALE_V08_TP2_PHASE2G_STEP3: 1-thread NVLink release signal (after Copy-Engine cudaMemcpyAsync) + local canonical FP16 pack
+__global__ void __launch_bounds__(32)
+k_tp2_pf_signal_only(uint32_t* __restrict__ peer_flag_base, uint32_t seq) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        __threadfence_system();
+        st_rel_sys_u32(peer_flag_base + (seq & 1u), seq);
+    }
+}
+
+__global__ void __launch_bounds__(256)
+k_tp2_pf_pack_local_f16(float4* __restrict__ src_f32,
+                        uint4* __restrict__ dst_f16,
+                        size_t n_u4_f16,
+                        uint32_t* __restrict__ err_flag) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t stride = (size_t)gridDim.x * blockDim.x;
+    uint32_t local_err = 0;
+    for (size_t i = idx; i < n_u4_f16; i += stride) {
+        const float4 a0 = src_f32[2 * i];
+        const float4 a1 = src_f32[2 * i + 1];
+        if (!isfinite(a0.x) || !isfinite(a0.y) || !isfinite(a0.z) || !isfinite(a0.w) ||
+            !isfinite(a1.x) || !isfinite(a1.y) || !isfinite(a1.z) || !isfinite(a1.w) ||
+            fabsf(a0.x) > 65000.f || fabsf(a0.y) > 65000.f || fabsf(a0.z) > 65000.f || fabsf(a0.w) > 65000.f ||
+            fabsf(a1.x) > 65000.f || fabsf(a1.y) > 65000.f || fabsf(a1.z) > 65000.f || fabsf(a1.w) > 65000.f) {
+            local_err |= 2u;
+        }
+        uint4 p;
+        __half2* ph = reinterpret_cast<__half2*>(&p);
+        ph[0] = __floats2half2_rn(a0.x, a0.y);
+        ph[1] = __floats2half2_rn(a0.z, a0.w);
+        ph[2] = __floats2half2_rn(a1.x, a1.y);
+        ph[3] = __floats2half2_rn(a1.z, a1.w);
+        dst_f16[i] = p;
+        const float2 f0 = __half22float2(ph[0]);
+        const float2 f1 = __half22float2(ph[1]);
+        const float2 f2 = __half22float2(ph[2]);
+        const float2 f3 = __half22float2(ph[3]);
+        src_f32[2 * i]     = make_float4(f0.x, f0.y, f1.x, f1.y);
+        src_f32[2 * i + 1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+    }
+    if (local_err) atomicOr(err_flag, local_err);
+}
+
 void Tp2Runtime::init(int dev0, int dev1, int max_dec_tokens, int max_pf_tokens, int hidden,
                       int n_q_head, int n_kv_head, int n_gdn_k, int n_gdn_v,
                       int n_ff, int n_ff_shared, int n_vocab, bool gdn_v_interleaved) {
@@ -753,6 +796,9 @@ void Tp2Runtime::init(int dev0, int dev1, int max_dec_tokens, int max_pf_tokens,
         ck(cudaMemset(r[i].argmax_keys, 0, (size_t)max_dec_tokens * sizeof(unsigned long long)), "argmax_keys memset");
         ck(cudaMalloc(&r[i].err, sizeof(uint32_t)), "err");
         ck(cudaMemset(r[i].err, 0, sizeof(uint32_t)), "err memset");
+        ck(cudaStreamCreateWithFlags(&r[i].pf_comm_st, cudaStreamNonBlocking), "pf_comm_st");
+        ck(cudaEventCreateWithFlags(&r[i].pf_ev_ready, cudaEventDisableTiming), "pf_ev_ready");
+        ck(cudaEventCreateWithFlags(&r[i].pf_ev_done,  cudaEventDisableTiming), "pf_ev_done");
     }
     for (int i = 0; i < 2; ++i) {
         r[i].peer_dec_mbox = r[1 - i].dec_mbox;
@@ -778,6 +824,9 @@ void Tp2Runtime::destroy() {
         cudaFree(r[i].pf_done_cnt);
         cudaFree(r[i].argmax_keys);
         cudaFree(r[i].err);
+        if (r[i].pf_comm_st)  { cudaStreamDestroy(r[i].pf_comm_st); r[i].pf_comm_st = nullptr; }
+        if (r[i].pf_ev_ready) { cudaEventDestroy(r[i].pf_ev_ready); r[i].pf_ev_ready = nullptr; }
+        if (r[i].pf_ev_done)  { cudaEventDestroy(r[i].pf_ev_done);  r[i].pf_ev_done = nullptr; }
         r[i] = RankCommBuf{};
     }
     if (h_tag_pinned) {
@@ -973,6 +1022,50 @@ void Tp2Runtime::prefill_ag_half_f32_sym16(int rank, float* buf, int M_rows, int
     k_tp2_pf_wait_unpack16_f32<<<136, 256, 0, st>>>(
         reinterpret_cast<const uint4*>(rb.pf_recv), reinterpret_cast<float4*>(peer_dst),
         rb.pf_flag, peer_u4, rb.max_pf_u4, seq, rb.err, f16_peer);
+}
+
+void Tp2Runtime::prefill_f16_push_async(int rank, const void* send_ptr_half, size_t n_u4, uint32_t seq,
+                                        cudaStream_t compute_st, int mode) const {
+    const RankCommBuf& rb = r[rank];
+    cudaEventRecord(rb.pf_ev_ready, compute_st);
+    cudaStreamWaitEvent(rb.pf_comm_st, rb.pf_ev_ready, 0);
+    uint4* dst_slot = reinterpret_cast<uint4*>(rb.peer_pf_recv) + (size_t)(seq & 1u) * rb.max_pf_u4;
+    if (mode == 2) {
+        k_tp2_pf_push_u4<<<16, 256, 0, rb.pf_comm_st>>>(
+            reinterpret_cast<const uint4*>(send_ptr_half), reinterpret_cast<uint4*>(rb.peer_pf_recv),
+            rb.peer_pf_flag, rb.pf_done_cnt, n_u4, rb.max_pf_u4, seq);
+    } else {
+        cudaMemcpyAsync(dst_slot, send_ptr_half, n_u4 * sizeof(uint4), cudaMemcpyDeviceToDevice, rb.pf_comm_st);
+        k_tp2_pf_signal_only<<<1, 32, 0, rb.pf_comm_st>>>(rb.peer_pf_flag, seq);
+    }
+    cudaEventRecord(rb.pf_ev_done, rb.pf_comm_st);
+}
+
+void Tp2Runtime::prefill_rs_half_f16_reduce_only(int rank, void* own_ptr_half, size_t n_u4, uint32_t seq,
+                                                 cudaStream_t compute_st) const {
+    const RankCommBuf& rb = r[rank];
+    uint4* own_u4 = reinterpret_cast<uint4*>(own_ptr_half);
+    k_tp2_pf_reduce_f16<<<136, 256, 0, compute_st>>>(
+        own_u4, reinterpret_cast<const uint4*>(rb.pf_recv), own_u4, rb.pf_flag,
+        n_u4, rb.max_pf_u4, seq, rb.err);
+    cudaStreamWaitEvent(compute_st, rb.pf_ev_done, 0);
+}
+
+void Tp2Runtime::prefill_ag_pack_local_and_push_async(int rank, float* own_ptr_f32, void* own_ptr_f16, size_t n_u4,
+                                                      uint32_t seq, cudaStream_t compute_st, int mode) const {
+    const RankCommBuf& rb = r[rank];
+    k_tp2_pf_pack_local_f16<<<136, 256, 0, compute_st>>>(
+        reinterpret_cast<float4*>(own_ptr_f32), reinterpret_cast<uint4*>(own_ptr_f16), n_u4, rb.err);
+    prefill_f16_push_async(rank, own_ptr_f16, n_u4, seq, compute_st, mode);
+}
+
+void Tp2Runtime::prefill_ag_wait_unpack_only(int rank, float* peer_dst_f32, void* peer_dst_f16, size_t n_u4,
+                                             uint32_t seq, cudaStream_t compute_st) const {
+    const RankCommBuf& rb = r[rank];
+    k_tp2_pf_wait_unpack16_f32<<<136, 256, 0, compute_st>>>(
+        reinterpret_cast<const uint4*>(rb.pf_recv), reinterpret_cast<float4*>(peer_dst_f32),
+        rb.pf_flag, n_u4, rb.max_pf_u4, seq, rb.err, reinterpret_cast<uint4*>(peer_dst_f16));
+    cudaStreamWaitEvent(compute_st, rb.pf_ev_done, 0);
 }
 
 void Tp2Runtime::prefill_ag_half_raw_f32(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st) const {

@@ -6685,7 +6685,146 @@ bool Engine::can_fp16tc_prompt(const Dev& w, int n) const {
 #endif
 }
 
-// SHALE_V08_TP2_PHASE2G_STEP1: TP=2 Persistent FP16 Dense Weight Cache (eliminates ~2,500 repeated dequant launches)
+// SHALE_V08_TP2_PHASE2G_STEP3: Single-Arena Bump FP16 Weight Cache + Direct FP16-in/out + Async Copy-Engine Split-RS
+int Engine::tp2_async_nvlink_mode() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
+    return 0;
+#else
+    static const int m = [] {
+        const char* v = std::getenv("STRATA_TP2_ASYNC_NVLINK");
+        if (v != nullptr && v[0] != '\0') return std::atoi(v);
+        return 1;
+    }();
+    return m;
+#endif
+}
+
+void* Engine::tp2_get_cached_f16w(const Dev& w) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
+    (void) w;
+    return nullptr;
+#else
+    static const bool tp2_f16w_cache_on = [] {
+        const char* v = std::getenv("STRATA_TP2_F16W_CACHE");
+        return !(v != nullptr && v[0] != '\0' && std::atoi(v) == 0);
+    }();
+    if (!tp2() || !tp2_f16w_cache_on || recording_ || !w.p) return nullptr;
+    auto it = tp2_f16w_cache_.find(w.p);
+    if (it != tp2_f16w_cache_.end()) return it->second;
+    const size_t w_bytes = (size_t) w.n_out * (size_t) w.n_in * 2u;
+    const size_t aligned = (w_bytes + 255u) & ~size_t(255u);
+    if (!tp2_f16w_arena_tried_) {
+        tp2_f16w_arena_tried_ = true;
+        constexpr size_t kArenaWant = size_t(1600) << 20;
+        constexpr size_t kMinFreeHeadroom = size_t(3072) << 20;
+        size_t free_b = 0, tot_b = 0;
+        if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b > kMinFreeHeadroom + (size_t(256) << 20)) {
+            const size_t cap = std::min(kArenaWant, (free_b - kMinFreeHeadroom) & ~size_t(1048575u));
+            void* p = nullptr;
+            if (cap >= (size_t(256) << 20) && cudaMalloc(&p, cap) == cudaSuccess) {
+                dev_allocs_.push_back(p);
+                tp2_f16w_arena_ = static_cast<uint8_t*>(p);
+                tp2_f16w_arena_cap_ = cap;
+                tp2_f16w_arena_off_ = 0;
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+    }
+    if (!tp2_f16w_arena_ || tp2_f16w_arena_off_ + aligned > tp2_f16w_arena_cap_) return nullptr;
+    void* cw = tp2_f16w_arena_ + tp2_f16w_arena_off_;
+    bool deq_ok = false;
+    if (w.soa == 1)
+        deq_ok = kernels::dense_soa32_dequant_f16((int) w.type, w.p, w.n_in, w.n_out, reinterpret_cast<uint16_t*>(cw), st_);
+    else if (w.soa == 2)
+        deq_ok = kernels::dense_q8_soa_dequant_f16(w.p, w.n_in, w.n_out, reinterpret_cast<uint16_t*>(cw), st_);
+    if (!deq_ok) return nullptr;
+    tp2_f16w_arena_off_ += aligned;
+    tp2_f16w_bytes_ += aligned;
+    tp2_f16w_cache_.emplace(w.p, cw);
+    return cw;
+#endif
+}
+
+bool Engine::try_lin_fp16tc_f16x(const Dev& w, const void* x_f16, void* y_f16, int n) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
+    (void) w; (void) x_f16; (void) y_f16; (void) n;
+    return false;
+#else
+    if (!can_fp16tc_prompt(w, n) || w.scale != 1.0f || !x_f16 || !y_f16) return false;
+    void* cw = tp2_get_cached_f16w(w);
+    if (!cw) return false;
+    return gemm_f16w_f16tc_sm75(blas_, cw, reinterpret_cast<const float*>(x_f16), reinterpret_cast<float*>(y_f16),
+                                const_cast<void*>(x_f16), /*x_cached=*/true, w.n_in, w.n_out, n, /*y_is_f16=*/true);
+#endif
+}
+
+bool Engine::try_lin_fp16tc_split_rs(const Dev& w, const float* x, float* y, int n) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
+    (void) w; (void) x; (void) y; (void) n;
+    return false;
+#else
+    const int amode = tp2_async_nvlink_mode();
+    if (amode <= 0 || !tp2() || !tp_rt_ || !hc_half_active_ || n < 1024 || (n & 1) != 0) return false;
+    if (!can_fp16tc_prompt(w, n) || w.scale != 1.0f) return false;
+    void* cw = tp2_get_cached_f16w(w);
+    const size_t w_bytes = (size_t) w.n_out * (size_t) w.n_in * 2u;
+    const size_t x_bytes = (size_t) n * (size_t) w.n_in * 2u;
+    size_t x_off = 0;
+    void* x_buf = nullptr;
+    bool hit = false;
+    if (xh_f16_x_ == x && xh_f16_n_ == n && xh_f16_k_ == w.n_in && (cw || w_bytes <= xh_f16_off_)) {
+        x_off = xh_f16_off_;
+        x_buf = reinterpret_cast<uint8_t*>(fp16tc_base()) + x_off;
+        hit = true;
+    } else {
+        x_buf = xh_f16_buf(x_bytes, cw ? 0u : w_bytes, &x_off);
+        if (!x_buf) return false;
+        if (!cw && xh_f16_x_ && w_bytes > xh_f16_off_) clear_xh_f16();
+    }
+    if (!cw) {
+        cw = fp16tc_base();
+        bool deq_ok = false;
+        if (w.soa == 1)
+            deq_ok = kernels::dense_soa32_dequant_f16((int) w.type, w.p, w.n_in, w.n_out, reinterpret_cast<uint16_t*>(cw), st_);
+        else if (w.soa == 2)
+            deq_ok = kernels::dense_q8_soa_dequant_f16(w.p, w.n_in, w.n_out, reinterpret_cast<uint16_t*>(cw), st_);
+        if (!deq_ok) return false;
+    }
+    const int m0 = n >> 1;
+    const int peer_r0 = (tp_rank_ == 0) ? m0 : 0;
+    const int own_r0  = (tp_rank_ == 0) ? 0 : m0;
+    uint16_t* const xh_base = reinterpret_cast<uint16_t*>(x_buf);
+    uint16_t* const yh_base = reinterpret_cast<uint16_t*>(y);
+    uint16_t* const y_peer  = yh_base + (size_t) peer_r0 * (size_t) w.n_out;
+    uint16_t* const y_own   = yh_base + (size_t) own_r0  * (size_t) w.n_out;
+    if (!gemm_f16w_f16tc_sm75(blas_, cw, x + (size_t) peer_r0 * (size_t) w.n_in,
+                              reinterpret_cast<float*>(y_peer),
+                              xh_base + (size_t) peer_r0 * (size_t) w.n_in, hit,
+                              w.n_in, w.n_out, m0, /*y_is_f16=*/true)) {
+        clear_xh_f16();
+        return false;
+    }
+    const uint32_t seq = ++tp_pf_seq_;
+    const size_t half_u4 = (size_t) m0 * (size_t) w.n_out * sizeof(uint16_t) / 16u;
+    tp_rt_->prefill_f16_push_async(tp_rank_, y_peer, half_u4, seq, cs(st_), amode);
+    if (!gemm_f16w_f16tc_sm75(blas_, cw, x + (size_t) own_r0 * (size_t) w.n_in,
+                              reinterpret_cast<float*>(y_own),
+                              xh_base + (size_t) own_r0 * (size_t) w.n_in, hit,
+                              w.n_in, w.n_out, m0, /*y_is_f16=*/true)) {
+        clear_xh_f16();
+        return false;
+    }
+    ao_rs_pushed_seq_ = seq;
+    xh_f16_x_   = x;
+    xh_f16_n_   = n;
+    xh_f16_k_   = w.n_in;
+    xh_f16_off_ = x_off;
+    if (y == xh_f16_x_) clear_xh_f16();
+    return true;
+#endif
+}
+
 bool Engine::try_lin_fp16tc(const Dev& w, const float* x, float* y, int n, bool y_is_f16) {
 #if defined(STRATA_GPU_METAL)
     (void) w; (void) x; (void) y; (void) n; (void) y_is_f16;
@@ -6696,58 +6835,28 @@ bool Engine::try_lin_fp16tc(const Dev& w, const float* x, float* y, int n, bool 
     const size_t w_bytes = (size_t) w.n_out * (size_t) w.n_in * 2u;
     const size_t x_bytes = (size_t) n * (size_t) w.n_in * 2u;
 #if !defined(STRATA_USE_HIP)
-    static const bool tp2_f16w_cache_on = [] {
-        const char* v = std::getenv("STRATA_TP2_F16W_CACHE");
-        return !(v != nullptr && v[0] != '\0' && std::atoi(v) == 0);
-    }();
-    if (tp2() && tp2_f16w_cache_on && !recording_) {
-        void* cw = nullptr;
-        auto it = tp2_f16w_cache_.find(w.p);
-        if (it != tp2_f16w_cache_.end()) {
-            cw = it->second;
+    if (void* cw = tp2_get_cached_f16w(w)) {
+        size_t x_off = 0;
+        void* x_buf = nullptr;
+        bool hit = false;
+        if (xh_f16_x_ == x && xh_f16_n_ == n && xh_f16_k_ == w.n_in) {
+            x_off = xh_f16_off_;
+            x_buf = reinterpret_cast<uint8_t*>(fp16tc_base()) + x_off;
+            hit = true;
         } else {
-            constexpr size_t kMaxCacheBytes = size_t(2600) << 20;
-            constexpr size_t kMinFreeHeadroom = size_t(3072) << 20;
-            size_t free_b = 0, tot_b = 0;
-            if (tp2_f16w_bytes_ + w_bytes <= kMaxCacheBytes &&
-                cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess &&
-                free_b > w_bytes + kMinFreeHeadroom) {
-                if (cudaMalloc(&cw, w_bytes) == cudaSuccess) {
-                    bool deq_ok = false;
-                    if (w.soa == 1)
-                        deq_ok = kernels::dense_soa32_dequant_f16((int) w.type, w.p, w.n_in, w.n_out, reinterpret_cast<uint16_t*>(cw), st_);
-                    else if (w.soa == 2)
-                        deq_ok = kernels::dense_q8_soa_dequant_f16(w.p, w.n_in, w.n_out, reinterpret_cast<uint16_t*>(cw), st_);
-                    if (deq_ok) {
-                        dev_allocs_.push_back(cw);
-                        tp2_f16w_cache_.emplace(w.p, cw);
-                        tp2_f16w_bytes_ += w_bytes;
-                    } else {
-                        cudaFree(cw);
-                        cw = nullptr;
-                    }
-                } else {
-                    (void) cudaGetLastError();
-                    cw = nullptr;
-                }
-            }
+            x_buf = xh_f16_buf(x_bytes, 0, &x_off);
         }
-        if (cw) {
-            size_t x_off = 0;
-            void* const x_buf = xh_f16_buf(x_bytes, 0, &x_off);
-            if (x_buf) {
-                const bool hit = (xh_f16_x_ == x && xh_f16_n_ == n && xh_f16_k_ == w.n_in && xh_f16_off_ == x_off);
-                if (!gemm_f16w_f16tc_sm75(blas_, cw, x, y, x_buf, hit, w.n_in, w.n_out, n, y_is_f16)) {
-                    clear_xh_f16();
-                    return false;
-                }
-                xh_f16_x_   = x;
-                xh_f16_n_   = n;
-                xh_f16_k_   = w.n_in;
-                xh_f16_off_ = x_off;
-                if (y == xh_f16_x_) clear_xh_f16();
-                return true;
+        if (x_buf) {
+            if (!gemm_f16w_f16tc_sm75(blas_, cw, x, y, x_buf, hit, w.n_in, w.n_out, n, y_is_f16)) {
+                clear_xh_f16();
+                return false;
             }
+            xh_f16_x_   = x;
+            xh_f16_n_   = n;
+            xh_f16_k_   = w.n_in;
+            xh_f16_off_ = x_off;
+            if (y == xh_f16_x_) clear_xh_f16();
+            return true;
         }
     }
 #endif
@@ -10297,10 +10406,33 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         }
     }
     if (dx_is_f16) {
+        const float* const g_ptr = std::exchange(moe_shared_gate_, nullptr);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        const int amode = tp2_async_nvlink_mode();
+        if (amode > 0 && tp2() && tp_rt_ && fo_is_f16_ && hc_half_active_ && n >= 1024 && (n & 1) == 0 && n_cpu == 0) {
+            const int m0 = n >> 1;
+            const int peer_r0 = (tp_rank_ == 0) ? m0 : 0;
+            const int own_r0  = (tp_rank_ == 0) ? 0 : m0;
+            const uint16_t* const dx16 = reinterpret_cast<const uint16_t*>(dx_);
+            uint16_t* const fo16 = reinterpret_cast<uint16_t*>(fo_);
+            uint16_t* const fo_peer = fo16 + (size_t) peer_r0 * (size_t) n_embd_;
+            uint16_t* const fo_own  = fo16 + (size_t) own_r0  * (size_t) n_embd_;
+            moe_sum_f16_io(dx16 + (size_t) peer_r0 * (size_t) n_used_ * (size_t) n_embd_,
+                           d_w + (size_t) peer_r0 * (size_t) n_used_, fo_peer,
+                           n_embd_, n_used_, m0, st_, g_ptr ? (g_ptr + peer_r0) : nullptr);
+            const uint32_t seq = ++tp_pf_seq_;
+            const size_t half_u4 = (size_t) m0 * (size_t) n_embd_ * sizeof(uint16_t) / 16u;
+            tp_rt_->prefill_f16_push_async(tp_rank_, fo_peer, half_u4, seq, cs(st_), amode);
+            moe_sum_f16_io(dx16 + (size_t) own_r0 * (size_t) n_used_ * (size_t) n_embd_,
+                           d_w + (size_t) own_r0 * (size_t) n_used_, fo_own,
+                           n_embd_, n_used_, m0, st_, g_ptr ? (g_ptr + own_r0) : nullptr);
+            fo_rs_pushed_seq_ = seq;
+        } else
+#endif
         if (fo_is_f16_)
-            moe_sum_f16_io(dx_, d_w, fo_, n_embd_, n_used_, n, st_, std::exchange(moe_shared_gate_, nullptr));
+            moe_sum_f16_io(dx_, d_w, fo_, n_embd_, n_used_, n, st_, g_ptr);
         else
-            moe_sum_f16(dx_, d_w, fo_, n_embd_, n_used_, n, st_, std::exchange(moe_shared_gate_, nullptr));
+            moe_sum_f16(dx_, d_w, fo_, n_embd_, n_used_, n, st_, g_ptr);
     } else {
         if (fo_is_f16_)
             moe_sum_f32_to_f16_io(dx_, d_w, fo_, n_embd_, n_used_, n, st_, std::exchange(moe_shared_gate_, nullptr));

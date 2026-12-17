@@ -1555,6 +1555,8 @@ bool gemm_bf16_f16tc_sm75(void* blas, const uint16_t* w_bf16, const float* x_f32
 bool gemm_f16w_f16tc_sm75(void* blas, const void* w_f16_buf, const float* x_f32, float* y_f32,
                           void* x_f16_buf, bool x_cached, int n_in, int n_out, int rows,
                           bool y_is_f16 = false);
+// SHALE_V08_TP2_PHASE2G_STEP3
+void swiglu_clamp_f16_io(const void* g_f16, const void* u_f16, void* out_f16, int n, float limit, void* stream);
 
 void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
                       const void* first_i8m, bool xn_is_f16, bool need_mixed_i8m, bool skip_mixed_f32) {
@@ -2323,7 +2325,8 @@ void Qwen4::gdn(Block& B, int n) {
                          snap_bits_ ? snap_at_ + (B.s - state_) : nullptr, rec_n_, snap_bits_);
     }
     if (wo_i8m_ready) lin_i8m(B.wo, gated_, ao_, n, mqx_);
-    else if (wo_f16_ready && want_ao_f16_ && try_lin_fp16tc(B.wo, gated_, ao_, n, /*y_is_f16=*/true)) ao_is_f16_ = true;
+    else if (wo_f16_ready && want_ao_f16_ &&
+             (try_lin_fp16tc_split_rs(B.wo, gated_, ao_, n) || try_lin_fp16tc(B.wo, gated_, ao_, n, /*y_is_f16=*/true))) ao_is_f16_ = true;
     else if (wo_f16_ready) lin(B.wo, gated_, ao_, n);
     else lin(B.wo, gated_, ao_, n);
 }
@@ -4001,7 +4004,8 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
             xh_f16_n_ = n;
             xh_f16_k_ = B.wo.n_in;
             xh_f16_off_ = att_f16_off;
-            if (want_ao_f16_ && try_lin_fp16tc(B.wo, att_, ao_, n, /*y_is_f16=*/true)) ao_is_f16_ = true;
+            if (want_ao_f16_ &&
+                (try_lin_fp16tc_split_rs(B.wo, att_, ao_, n) || try_lin_fp16tc(B.wo, att_, ao_, n, /*y_is_f16=*/true))) ao_is_f16_ = true;
             else lin(B.wo, att_, ao_, n);
         } else {
             mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
@@ -4265,7 +4269,8 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
             xh_f16_n_ = n;
             xh_f16_k_ = B.wo.n_in;
             xh_f16_off_ = att_f16_off;
-            if (want_ao_f16_ && try_lin_fp16tc(B.wo, att_, ao_, n, /*y_is_f16=*/true)) ao_is_f16_ = true;
+            if (want_ao_f16_ &&
+                (try_lin_fp16tc_split_rs(B.wo, att_, ao_, n) || try_lin_fp16tc(B.wo, att_, ao_, n, /*y_is_f16=*/true))) ao_is_f16_ = true;
             else lin(B.wo, att_, ao_, n);
         } else {
             mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
@@ -4323,6 +4328,11 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     }
     const int hc_mid = (tp_rank_ == 0) ? hc_m0 : (hc_n_eff - hc_m0);
     const int hc_r0 = (tp_rank_ == 0) ? 0 : hc_m0;
+    hc_half_active_ = hc_half && ((n & 1) == 0) && (n >= 1024) && (tp2_hc_r0_pct == 50);
+    ao_rs_pushed_seq_ = 0u;
+    fo_rs_pushed_seq_ = 0u;
+    sh_own_done_ = false;
+    sh_ag_f16_ = nullptr;
     const bool deferred = gr_deferred_write_;
     gr_deferred_write_ = false;
     const bool deferred_fo_f16 = std::exchange(gr_deferred_fo_f16_, false);
@@ -4476,23 +4486,103 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
             if (ao_f16) ck(cudaMemsetAsync(reinterpret_cast<uint16_t*>(ao_) + (size_t) n * (size_t) n_embd_, 0, (size_t) n_embd_ * 2u, cs(st_)), "hc odd ao16");
             else ck(cudaMemsetAsync(ao_ + (size_t) n * (size_t) n_embd_, 0, (size_t) n_embd_ * sizeof(float), cs(st_)), "hc odd ao32");
         }
+        const float* ao_own = ao_f16
+                                  ? reinterpret_cast<const float*>(reinterpret_cast<const uint16_t*>(ao_) + (size_t) hc_r0 * (size_t) n_embd_)
+                                  : (ao_ + (size_t) hc_r0 * (size_t) n_embd_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        if (const uint32_t aseq = std::exchange(ao_rs_pushed_seq_, 0u); aseq != 0u && tp_rt_) {
+            tp_rt_->prefill_rs_half_f16_reduce_only(tp_rank_, const_cast<float*>(ao_own),
+                                                    (size_t) hc_mid * (size_t) n_embd_ * sizeof(uint16_t) / 16u, aseq, cs(st_));
+        } else
+#endif
         tp2_prefill_rs_half(ao_, hc_n_eff, n_embd_, ao_f16, hc_m0);
         tp_hc_split_now_ = true;
         float* r_own = r_ + (size_t) hc_r0 * (size_t) hc_dim_;
         float* xn_own = xn_ + (size_t) hc_r0 * (size_t) n_embd_;
         float* ia_own = gr_inj_attn_ + (size_t) hc_r0 * (size_t) hc_;
         float* if_own = gr_inj_ffn_ + (size_t) hc_r0 * (size_t) hc_;
-        const float* ao_own = ao_f16
-                                  ? reinterpret_cast<const float*>(reinterpret_cast<const uint16_t*>(ao_) + (size_t) hc_r0 * (size_t) n_embd_)
-                                  : (ao_ + (size_t) hc_r0 * (size_t) n_embd_);
         gr_read_after_write(B.hc_ffn, r_own, ao_own, ia_own, xn_own, nullptr, if_own, hc_mid, false, false, ao_f16);
         tp_hc_split_now_ = false;
+        want_fo_f16_ = false;
+        fo_is_f16_ = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        static const bool tp2_fo_f16_env = [] {
+            const char* v = std::getenv("STRATA_TP2_FO_F16");
+            return !(v != nullptr && v[0] != '\0' && std::atoi(v) == 0);
+        }();
+        if (tp2_fo_f16_env && tp2() && hc_half && tp_hc_r_sharded_ && hc_mid >= 256 &&
+            !opt_.dump && !rows_of_ && !recording_ && !shared_ahead_ &&
+            all_cached() && n >= 256 && n >= kStageRows &&
+            batched(L, n) && (!tp_rt_ || !tp_rt_->wire_f32_exact) &&
+            il + 1 < hi_ && !blocks_[(size_t) (il + 1)].has_ple) {
+            const Block& NB = blocks_[(size_t) (il + 1)];
+            if ((pf_m11_opt_mask() & 2) && n_embd_ == 2048 && hc_ == 4 && hc_lr_ == 256 &&
+                NB.hc_attn.down_inject.p && NB.hc_attn.down_inject.scale == 1.0f &&
+                NB.hc_attn.down_inject.n_in == hc_dim_ && NB.hc_attn.down_inject.n_out == hc_lr_ + hc_ &&
+                NB.hc_attn.up.p && NB.hc_attn.up.scale == 1.0f &&
+                NB.hc_attn.up.n_in == hc_lr_ && NB.hc_attn.up.n_out == hc_dim_ &&
+                blas_ && fp16tc_base()) {
+                const bool next_q8 = (int) NB.hc_attn.down_inject.type == 8 && NB.hc_attn.down_inject.soa == 2 &&
+                                     (int) NB.hc_attn.up.type == 8 && NB.hc_attn.up.soa == 2 &&
+                                     (pf_m6_opt_mask() & 1) &&
+                                     xh_f16_buf(256u, (size_t) hc_lr_ * (size_t) hc_dim_ * 2u) != nullptr &&
+                                     can_i8m_prompt(NB.hc_attn.up, hc_mid) && mqx_ &&
+                                     Mmq::q8_bytes(hc_mid, hc_lr_) <= mqx_bytes_ &&
+                                     q4_gr_up_gate_mean_i8m_sm75_supported();
+                const bool next_bf16 = NB.hc_attn.down_inject.type == kTypeBF16 && NB.hc_attn.up.type == kTypeBF16 &&
+                                       (pf_m7_opt_mask() & 1) &&
+                                       xh_f16_buf((size_t) hc_mid * (size_t) hc_lr_ * 2u,
+                                                  (size_t) hc_dim_ * (size_t) hc_lr_ * 2u) != nullptr;
+                if (next_q8 || next_bf16) {
+                    const Dev& wf_n = NB.hc_attn.down_inject;
+                    const bool q_first_n = wf_n.type != kTypeF32 && wf_n.type != kTypeBF16 &&
+                                           !(mmq_ && hc_mid >= kStageRows && Mmq::fits((int) wf_n.type, wf_n.n_out, wf_n.n_in)) &&
+                                           (n_embd_ % 32 == 0);
+                    want_fo_f16_ = !q_first_n;
+                }
+            }
+        }
+#endif
         size_t ag_f16_off = 0;
         void* const ag_f16 = ((n & 1) == 0) ? xh_f16_buf((size_t) n * (size_t) n_embd_ * 2u, 0, &ag_f16_off) : nullptr;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        const int amode_ag = tp2_async_nvlink_mode();
+        const bool can_ov_ag = amode_ag > 0 && tp_rt_ && hc_half_active_ && want_fo_f16_ && ag_f16 != nullptr &&
+                               !moe_sum_later(n) && il < n_layer_ && L.moe && L.sh_gate.p && L.sh_up.p && L.sh_down.p &&
+                               L.sh_gate.scale == 1.0f && L.sh_up.scale == 1.0f && L.sh_down.scale == 1.0f &&
+                               can_fp16tc_prompt(L.sh_gate, hc_mid) && can_fp16tc_prompt(L.sh_up, hc_mid) &&
+                               can_fp16tc_prompt(L.sh_down, hc_mid);
+        if (can_ov_ag) {
+            const int peer_r0 = (tp_rank_ == 0) ? hc_mid : 0;
+            uint16_t* const ag16 = reinterpret_cast<uint16_t*>(ag_f16);
+            uint16_t* const ag_own  = ag16 + (size_t) hc_r0   * (size_t) n_embd_;
+            uint16_t* const ag_peer = ag16 + (size_t) peer_r0 * (size_t) n_embd_;
+            const size_t half_u4 = (size_t) hc_mid * (size_t) n_embd_ * sizeof(uint16_t) / 16u;
+            const uint32_t ag_seq = ++tp_pf_seq_;
+            tp_rt_->prefill_ag_pack_local_and_push_async(tp_rank_, xn_own, ag_own, half_u4, ag_seq, cs(st_), amode_ag);
+            uint16_t* const g_own  = reinterpret_cast<uint16_t*>(g_)  + (size_t) hc_r0 * (size_t) n_ff_shexp_;
+            uint16_t* const u_own  = reinterpret_cast<uint16_t*>(u_)  + (size_t) hc_r0 * (size_t) n_ff_shexp_;
+            uint16_t* const h_own  = reinterpret_cast<uint16_t*>(h_)  + (size_t) hc_r0 * (size_t) n_ff_shexp_;
+            uint16_t* const fo_own = reinterpret_cast<uint16_t*>(fo_) + (size_t) hc_r0 * (size_t) n_embd_;
+            if (try_lin_fp16tc_f16x(L.sh_gate, ag_own, g_own, hc_mid) &&
+                try_lin_fp16tc_f16x(L.sh_up,   ag_own, u_own, hc_mid)) {
+                swiglu_clamp_f16_io(g_own, u_own, h_own, hc_mid * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
+                if (try_lin_fp16tc_f16x(L.sh_down, h_own, fo_own, hc_mid)) {
+                    sh_own_done_ = true;
+                    sh_ag_f16_ = ag_f16;
+                }
+            }
+            tp_rt_->prefill_ag_wait_unpack_only(tp_rank_, xn_ + (size_t) peer_r0 * (size_t) n_embd_,
+                                                ag_peer, half_u4, ag_seq, cs(st_));
+        } else
+#endif
         tp2_prefill_ag_half_f32(xn_, hc_n_eff, n_embd_, ag_f16, false, hc_m0);
         clear_mq_i8m();
         if (ag_f16) {
-            xh_f16_x_ = xn_; xh_f16_n_ = n; xh_f16_k_ = n_embd_; xh_f16_off_ = ag_f16_off;
+            xh_f16_x_ = xn_;
+            xh_f16_n_ = n;
+            xh_f16_k_ = n_embd_;
+            xh_f16_off_ = ag_f16_off;
         } else {
             clear_xh_f16();
         }
@@ -4500,49 +4590,10 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
         if (tp2()) tp2_allreduce(ao_, n, n_embd_, ao_f16, (uint32_t) (2 * il));
         if (!ao_f16) dbg("attn", il, ao_, n_embd_);
         gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, eff_xq, gr_inj_ffn_, n, true, false, ao_f16);
+        want_fo_f16_ = false;
+        fo_is_f16_ = false;
     }
     dbg("ffn_in", il, xn_, n_embd_);
-    want_fo_f16_ = false;
-    fo_is_f16_ = false;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-    static const bool tp2_fo_f16_env = [] {
-        const char* v = std::getenv("STRATA_TP2_FO_F16");
-        return !(v != nullptr && v[0] != '\0' && std::atoi(v) == 0);
-    }();
-    if (tp2_fo_f16_env && tp2() && hc_half && tp_hc_r_sharded_ && hc_mid >= 256 &&
-        !opt_.dump && !rows_of_ && !recording_ && !shared_ahead_ &&
-        /* SHALE_V08_TP2_PHASE2G_STEP2: moe_batch_gate_fuse_ is armed later inside moe_rows(), validated in moe_shared() */
-        all_cached() && n >= 256 && n >= kStageRows &&
-        batched(L, n) && (!tp_rt_ || !tp_rt_->wire_f32_exact) &&
-        il + 1 < hi_ && !blocks_[(size_t) (il + 1)].has_ple) {
-        const Block& NB = blocks_[(size_t) (il + 1)];
-        if ((pf_m11_opt_mask() & 2) && n_embd_ == 2048 && hc_ == 4 && hc_lr_ == 256 &&
-            NB.hc_attn.down_inject.p && NB.hc_attn.down_inject.scale == 1.0f &&
-            NB.hc_attn.down_inject.n_in == hc_dim_ && NB.hc_attn.down_inject.n_out == hc_lr_ + hc_ &&
-            NB.hc_attn.up.p && NB.hc_attn.up.scale == 1.0f &&
-            NB.hc_attn.up.n_in == hc_lr_ && NB.hc_attn.up.n_out == hc_dim_ &&
-            blas_ && fp16tc_base()) {
-            const bool next_q8 = (int) NB.hc_attn.down_inject.type == 8 && NB.hc_attn.down_inject.soa == 2 &&
-                                 (int) NB.hc_attn.up.type == 8 && NB.hc_attn.up.soa == 2 &&
-                                 (pf_m6_opt_mask() & 1) &&
-                                 xh_f16_buf(256u, (size_t) hc_lr_ * (size_t) hc_dim_ * 2u) != nullptr &&
-                                 can_i8m_prompt(NB.hc_attn.up, hc_mid) && mqx_ &&
-                                 Mmq::q8_bytes(hc_mid, hc_lr_) <= mqx_bytes_ &&
-                                 q4_gr_up_gate_mean_i8m_sm75_supported();
-            const bool next_bf16 = NB.hc_attn.down_inject.type == kTypeBF16 && NB.hc_attn.up.type == kTypeBF16 &&
-                                   (pf_m7_opt_mask() & 1) &&
-                                   xh_f16_buf((size_t) hc_mid * (size_t) hc_lr_ * 2u,
-                                              (size_t) hc_dim_ * (size_t) hc_lr_ * 2u) != nullptr;
-            if (next_q8 || next_bf16) {
-                const Dev& wf_n = NB.hc_attn.down_inject;
-                const bool q_first_n = wf_n.type != kTypeF32 && wf_n.type != kTypeBF16 &&
-                                       !(mmq_ && hc_mid >= kStageRows && Mmq::fits((int) wf_n.type, wf_n.n_out, wf_n.n_in)) &&
-                                       (n_embd_ % 32 == 0);
-                want_fo_f16_ = !q_first_n;
-            }
-        }
-    }
-#endif
     if (!batched(L, n)) moe_router(L, n);
 }
 
@@ -4565,6 +4616,15 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
                 hc_m0 = ((hc_n_eff * tp2_hc_r0_pct_lt / 100) + 32) & ~63;
                 hc_m0 = std::clamp(hc_m0, 256, hc_n_eff - 256);
             }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+            if (const uint32_t fseq = std::exchange(fo_rs_pushed_seq_, 0u); fseq != 0u && tp_rt_ && fo_f16) {
+                const int own_r0 = (tp_rank_ == 0) ? 0 : hc_m0;
+                const int own_m  = (tp_rank_ == 0) ? hc_m0 : (hc_n_eff - hc_m0);
+                uint16_t* const fo_own = reinterpret_cast<uint16_t*>(fo_) + (size_t) own_r0 * (size_t) n_embd_;
+                tp_rt_->prefill_rs_half_f16_reduce_only(tp_rank_, fo_own,
+                                                        (size_t) own_m * (size_t) n_embd_ * sizeof(uint16_t) / 16u, fseq, cs(st_));
+            } else
+#endif
             tp2_prefill_rs_half(fo_, hc_n_eff, n_embd_, fo_f16, hc_m0);
             const bool can_defer_hc = !opt_.dump && !shared_ahead_ && il + 1 < hi_ && !blocks_[(size_t) (il + 1)].has_ple;
             if (can_defer_hc) {
@@ -4982,6 +5042,44 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
     const bool q_down = L.sh_down.p && L.sh_down.type != kTypeF32 && L.sh_down.type != kTypeBF16 &&
                         !(mmq_ && n >= kStageRows && Mmq::fits((int) L.sh_down.type, L.sh_down.n_out, L.sh_down.n_in)) &&
                         (n_ff_shexp_ % 32 == 0);
+#if !defined(STRATA_USE_HIP)
+    if (std::exchange(sh_own_done_, false) && sh_ag_f16_ && !q_down && moe_batch_gate_fuse_ && !moe_sum_later(n) &&
+        n >= 1024 && (n & 1) == 0 && il < n_layer_) {
+        const int m0 = n >> 1;
+        const int peer_r0 = (tp_rank_ == 0) ? m0 : 0;
+        const uint16_t* const ag_peer = reinterpret_cast<const uint16_t*>(sh_ag_f16_) + (size_t) peer_r0 * (size_t) n_embd_;
+        uint16_t* const g_peer  = reinterpret_cast<uint16_t*>(g_)  + (size_t) peer_r0 * (size_t) n_ff_shexp_;
+        uint16_t* const u_peer  = reinterpret_cast<uint16_t*>(u_)  + (size_t) peer_r0 * (size_t) n_ff_shexp_;
+        uint16_t* const h_peer  = reinterpret_cast<uint16_t*>(h_)  + (size_t) peer_r0 * (size_t) n_ff_shexp_;
+        uint16_t* const fo_peer = reinterpret_cast<uint16_t*>(fo_) + (size_t) peer_r0 * (size_t) n_embd_;
+        if (try_lin_fp16tc_f16x(L.sh_gate, ag_peer, g_peer, m0) &&
+            try_lin_fp16tc_f16x(L.sh_up,   ag_peer, u_peer, m0)) {
+            swiglu_clamp_f16_io(g_peer, u_peer, h_peer, m0 * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
+            if (try_lin_fp16tc_f16x(L.sh_down, h_peer, fo_peer, m0)) {
+                want_fo_f16_ = false;
+                fo_is_f16_ = true;
+                if (!fuse_sh_gate(L, il, n)) lin(blocks_[(size_t) il].sh_gate_inp, xn_, sg_, n);
+                moe_shared_gate_ = sg_;
+                return;
+            }
+        }
+    }
+    if (!q_down && tp2() && want_fo_f16_ && moe_batch_gate_fuse_ && !moe_sum_later(n) && n >= 256 && il < n_layer_ &&
+        L.sh_gate.scale == 1.0f && L.sh_up.scale == 1.0f && L.sh_down.scale == 1.0f &&
+        can_fp16tc_prompt(L.sh_gate, n) && can_fp16tc_prompt(L.sh_up, n) && can_fp16tc_prompt(L.sh_down, n)) {
+        if (try_lin_fp16tc(L.sh_gate, xn_, g_, n, /*y_is_f16=*/true) &&
+            try_lin_fp16tc(L.sh_up,   xn_, u_, n, /*y_is_f16=*/true)) {
+            swiglu_clamp_f16_io(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
+            if (try_lin_fp16tc_f16x(L.sh_down, h_, fo_, n)) {
+                want_fo_f16_ = false;
+                fo_is_f16_ = true;
+                if (!fuse_sh_gate(L, il, n)) lin(blocks_[(size_t) il].sh_gate_inp, xn_, sg_, n);
+                moe_shared_gate_ = sg_;
+                return;
+            }
+        }
+    }
+#endif
     if (q_down && n >= 1 && n <= 8 && (q4_gr_v05_mask() & 8) && xq_ && gr_q8_cnt_ &&
         L.sh_gate.p && L.sh_up.p &&
         (int) L.sh_gate.type == 8 && (int) L.sh_up.type == 8 &&

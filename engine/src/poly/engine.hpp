@@ -1264,8 +1264,22 @@ protected:
     bool tp_draft_head_split_ = false;
     float* h_mtp_lse_ = nullptr;
     float* d_mtp_lse_ = nullptr;
+    // SHALE_V08_TP2_PHASE2G_STEP3
     std::unordered_map<const void*, void*> tp2_f16w_cache_;
     size_t tp2_f16w_bytes_ = 0;
+    uint8_t* tp2_f16w_arena_ = nullptr;
+    size_t tp2_f16w_arena_cap_ = 0;
+    size_t tp2_f16w_arena_off_ = 0;
+    bool tp2_f16w_arena_tried_ = false;
+    bool hc_half_active_ = false;
+    uint32_t ao_rs_pushed_seq_ = 0;
+    uint32_t fo_rs_pushed_seq_ = 0;
+    bool sh_own_done_ = false;
+    void* sh_ag_f16_ = nullptr;
+    void* tp2_get_cached_f16w(const Dev& w);
+    bool try_lin_fp16tc_f16x(const Dev& w, const void* x_f16, void* y_f16, int n);
+    bool try_lin_fp16tc_split_rs(const Dev& w, const float* x, float* y, int n);
+    static int tp2_async_nvlink_mode();
     bool tp2() const { return tp_size_ == 2; }
     bool tp2_master() const { return tp_size_ == 2 && tp_rank_ == 0 && tp_peer_ != nullptr; }
     Dev upload_rows_sliced(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t full_out,

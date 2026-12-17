@@ -177,8 +177,12 @@ struct RankCommBuf {
     uint32_t* peer_pf_flag = nullptr;
     uint32_t* pf_done_cnt = nullptr;
 
+    // SHALE_V08_TP2_PHASE2G_STEP3: dedicated non-blocking comm stream & events for 0-SM Copy-Engine NVLink overlap
     unsigned long long* argmax_keys = nullptr;
     uint32_t* err = nullptr;       // bit0=timeout, bit1=fp16_overflow/nan, bit4=logit_nan
+    cudaStream_t pf_comm_st = nullptr;
+    cudaEvent_t pf_ev_ready = nullptr;
+    cudaEvent_t pf_ev_done  = nullptr;
 };
 
 struct Tp2Runtime {
@@ -234,6 +238,15 @@ struct Tp2Runtime {
     // SHALE_V08_TP2_PHASE2C
     void prefill_ag_half_f32_sym16(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st,
                                    void* out_f16 = nullptr, bool skip_f32_out = false, int split0 = -1) const;
+    // SHALE_V08_TP2_PHASE2G_STEP3: Async Copy-Engine / low-SM NVLink push + decoupled reduce/wait for compute/comm overlap
+    void prefill_f16_push_async(int rank, const void* send_ptr_half, size_t n_u4, uint32_t seq,
+                                cudaStream_t compute_st, int mode = 1) const;
+    void prefill_rs_half_f16_reduce_only(int rank, void* own_ptr_half, size_t n_u4, uint32_t seq,
+                                         cudaStream_t compute_st) const;
+    void prefill_ag_pack_local_and_push_async(int rank, float* own_ptr_f32, void* own_ptr_f16, size_t n_u4,
+                                              uint32_t seq, cudaStream_t compute_st, int mode = 1) const;
+    void prefill_ag_wait_unpack_only(int rank, float* peer_dst_f32, void* peer_dst_f16, size_t n_u4,
+                                     uint32_t seq, cudaStream_t compute_st) const;
 
     // AG raw FP32 (for full 4-stream residual r_ sync when MTP draft_ is active after layer 39)
     void prefill_ag_half_raw_f32(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st) const;

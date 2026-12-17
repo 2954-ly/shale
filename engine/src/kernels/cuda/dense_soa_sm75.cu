@@ -1279,6 +1279,24 @@ void launch_dense_soa_typed_m(const void* w_soa, const Q81Block* x, float* y,
         }
     }
 
+    // SHALE_V08_TP2_PHASE2G_STEP3: STRATA_DENSE_TP2_SK4=1 (64-tile wo -> 64-CTA splitk4w vs 16-CTA smem64); =2 also 128/192 at M=8
+    static const int tp2_sk4_mode = [] {
+        const char* v = std::getenv("STRATA_DENSE_TP2_SK4");
+        if (v && v[0] != '\0') return std::atoi(v);
+        return 1;
+    }();
+    if (v05 && tp2_sk4_mode >= 1 && n_sb >= 4 && n_sb <= 8 &&
+        ((n_tiles == 64) || (tp2_sk4_mode >= 2 && NCOLS == 8 && n_tiles >= 128 && n_tiles <= 256))) {
+        static bool init_sk4_tp2 = false;
+        if (!init_sk4_tp2) {
+            (void) cudaFuncSetAttribute(dense_soa_dp4a_splitk4w_kernel<TY, NCOLS>,
+                                        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            init_sk4_tp2 = true;
+        }
+        dense_soa_dp4a_splitk4w_kernel<TY, NCOLS><<<unsigned(n_tiles), 128, 0, st>>>(tiles, x, y, n_in, n_out);
+        return;
+    }
+
     // Shale v0.5 D1 + Wave 1 D3-B: 2-Warp Split-K CTA (grid = n_tiles/2) fills 68-SM waves cleanly at M=3..8
     // for all types (Q4_K/Q5_K/Q6_K/IQ4_XS), including M=8 on 8192/12288x2048 (eliminates smem64 wave-tail!).
     if constexpr (NCOLS >= 3 && NCOLS <= 8) {
