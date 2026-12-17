@@ -222,15 +222,18 @@ struct Tp2Runtime {
 
     // Phase 2A: Prefill HC Half-Row Split (Sequence-Parallel HC, zero extra NVLink bytes!)
     // RS: reduces own half (rank 0: [0..mid), rank 1: [mid..n)) into local_buf[0..mid) in-place.
-    void prefill_rs_half_f32(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st) const;
-    void prefill_rs_half_f16(int rank, void* buf_half, int M_rows, int cols, uint32_t seq, cudaStream_t st) const;
+    // SHALE_V08_TP2_PHASE2G_STEP1: optional split0 (<0 -> M_rows/2); RS reduces in-place at each rank's own offset
+    void prefill_rs_half_f32(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st,
+                             int split0 = -1) const;
+    void prefill_rs_half_f16(int rank, void* buf_half, int M_rows, int cols, uint32_t seq, cudaStream_t st,
+                             int split0 = -1) const;
 
     // AG: rank 0 owns buf[0..mid), rank 1 owns buf[mid..n); exchanges via symmetric FP16 wire so both GPUs
     // receive 100% bit-identical full buf[0..M_rows) (ensuring identical MoE routing on both GPUs!).
     // SHALE_V08_TP2_PHASE2B_P2
     // SHALE_V08_TP2_PHASE2C
     void prefill_ag_half_f32_sym16(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st,
-                                   void* out_f16 = nullptr, bool skip_f32_out = false) const;
+                                   void* out_f16 = nullptr, bool skip_f32_out = false, int split0 = -1) const;
 
     // AG raw FP32 (for full 4-stream residual r_ sync when MTP draft_ is active after layer 39)
     void prefill_ag_half_raw_f32(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st) const;

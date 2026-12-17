@@ -902,65 +902,77 @@ void Tp2Runtime::allreduce_prefill_f16(int rank, void* x_half, size_t n_elems, u
         n_u4, rb.max_pf_u4, seq, rb.err);
 }
 
-void Tp2Runtime::prefill_rs_half_f32(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st) const {
+// SHALE_V08_TP2_PHASE2G_STEP1: race-free in-place RS + asymmetric split0 support
+void Tp2Runtime::prefill_rs_half_f32(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st,
+                                     int split0) const {
     const RankCommBuf& rb = r[rank];
-    const int mid = M_rows / 2;
-    const size_t half_elems = (size_t)mid * (size_t)cols;
-    float* send_ptr = buf + (rank == 0 ? half_elems : 0ull);
-    const float* own_ptr = buf + (rank == 0 ? 0ull : half_elems);
-    auto* recv = reinterpret_cast<uint4*>(rb.pf_recv);
-    auto* peer_recv = reinterpret_cast<uint4*>(rb.peer_pf_recv);
-    const size_t n_u4_f16 = half_elems / 8;
+    const int m0 = (split0 > 0 && split0 < M_rows) ? split0 : (M_rows / 2);
+    const int m1 = M_rows - m0;
+    const size_t e0 = (size_t)m0 * (size_t)cols;
+    const size_t e1 = (size_t)m1 * (size_t)cols;
+    float* send_ptr = buf + (rank == 0 ? e0 : 0ull);
+    float* own_ptr  = buf + (rank == 0 ? 0ull : e0);
+    const size_t send_u4 = (rank == 0 ? e1 : e0) / 8;
+    const size_t recv_u4 = (rank == 0 ? e0 : e1) / 8;
     k_tp2_pf_push_f32_pack16<false><<<136, 256, 0, st>>>(
-        reinterpret_cast<float4*>(send_ptr), peer_recv, rb.peer_pf_flag, rb.pf_done_cnt,
-        n_u4_f16, rb.max_pf_u4, seq, rb.err);
+        reinterpret_cast<float4*>(send_ptr), reinterpret_cast<uint4*>(rb.peer_pf_recv),
+        rb.peer_pf_flag, rb.pf_done_cnt, send_u4, rb.max_pf_u4, seq, rb.err);
     k_tp2_pf_reduce_f32_wire16<<<136, 256, 0, st>>>(
-        reinterpret_cast<const float4*>(own_ptr), recv, reinterpret_cast<float4*>(buf),
-        rb.pf_flag, n_u4_f16, rb.max_pf_u4, seq, rb.err);
+        reinterpret_cast<const float4*>(own_ptr), reinterpret_cast<const uint4*>(rb.pf_recv),
+        reinterpret_cast<float4*>(own_ptr), rb.pf_flag, recv_u4, rb.max_pf_u4, seq, rb.err);
 }
 
-void Tp2Runtime::prefill_rs_half_f16(int rank, void* buf_half, int M_rows, int cols, uint32_t seq, cudaStream_t st) const {
+void Tp2Runtime::prefill_rs_half_f16(int rank, void* buf_half, int M_rows, int cols, uint32_t seq, cudaStream_t st,
+                                     int split0) const {
     const RankCommBuf& rb = r[rank];
-    const int mid = M_rows / 2;
-    const size_t half_u4 = (size_t)mid * (size_t)cols * sizeof(__half) / sizeof(uint4);
+    const int m0 = (split0 > 0 && split0 < M_rows) ? split0 : (M_rows / 2);
+    const int m1 = M_rows - m0;
+    const size_t u0 = (size_t)m0 * (size_t)cols * sizeof(__half) / sizeof(uint4);
+    const size_t u1 = (size_t)m1 * (size_t)cols * sizeof(__half) / sizeof(uint4);
     uint4* base = reinterpret_cast<uint4*>(buf_half);
-    const uint4* send_ptr = base + (rank == 0 ? half_u4 : 0ull);
-    const uint4* own_ptr  = base + (rank == 0 ? 0ull : half_u4);
+    const uint4* send_ptr = base + (rank == 0 ? u0 : 0ull);
+    uint4* own_ptr        = base + (rank == 0 ? 0ull : u0);
+    const size_t send_u4 = (rank == 0) ? u1 : u0;
+    const size_t recv_u4 = (rank == 0) ? u0 : u1;
     k_tp2_pf_push_u4<<<136, 256, 0, st>>>(
         send_ptr, reinterpret_cast<uint4*>(rb.peer_pf_recv), rb.peer_pf_flag, rb.pf_done_cnt,
-        half_u4, rb.max_pf_u4, seq);
+        send_u4, rb.max_pf_u4, seq);
     k_tp2_pf_reduce_f16<<<136, 256, 0, st>>>(
-        own_ptr, reinterpret_cast<const uint4*>(rb.pf_recv), base, rb.pf_flag,
-        half_u4, rb.max_pf_u4, seq, rb.err);
+        own_ptr, reinterpret_cast<const uint4*>(rb.pf_recv), own_ptr, rb.pf_flag,
+        recv_u4, rb.max_pf_u4, seq, rb.err);
 }
 
-// SHALE_V08_TP2_PHASE2C: skip dead FP32 writeback & unpack when downstream only consumes xh_f16
 void Tp2Runtime::prefill_ag_half_f32_sym16(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st,
-                                           void* out_f16, bool skip_f32_out) const {
+                                           void* out_f16, bool skip_f32_out, int split0) const {
     const RankCommBuf& rb = r[rank];
-    const int mid = M_rows / 2;
-    const size_t half_elems = (size_t)mid * (size_t)cols;
-    float* own_ptr  = buf + (rank == 0 ? 0ull : half_elems);
-    float* peer_dst = buf + (rank == 0 ? half_elems : 0ull);
-    const size_t n_u4_f16 = half_elems / 8;
+    const int m0 = (split0 > 0 && split0 < M_rows) ? split0 : (M_rows / 2);
+    const int m1 = M_rows - m0;
+    const size_t e0 = (size_t)m0 * (size_t)cols;
+    const size_t e1 = (size_t)m1 * (size_t)cols;
+    float* own_ptr  = buf + (rank == 0 ? 0ull : e0);
+    float* peer_dst = buf + (rank == 0 ? e0 : 0ull);
+    const size_t u0 = e0 / 8;
+    const size_t u1 = e1 / 8;
+    const size_t own_u4  = (rank == 0) ? u0 : u1;
+    const size_t peer_u4 = (rank == 0) ? u1 : u0;
     uint4* f16_base = reinterpret_cast<uint4*>(out_f16);
-    uint4* f16_own  = f16_base ? (f16_base + (rank == 0 ? 0ull : n_u4_f16)) : nullptr;
-    uint4* f16_peer = f16_base ? (f16_base + (rank == 0 ? n_u4_f16 : 0ull)) : nullptr;
+    uint4* f16_own  = f16_base ? (f16_base + (rank == 0 ? 0ull : u0)) : nullptr;
+    uint4* f16_peer = f16_base ? (f16_base + (rank == 0 ? u0 : 0ull)) : nullptr;
     if (skip_f32_out && f16_base != nullptr) {
         k_tp2_pf_push_f32_pack16<false><<<136, 256, 0, st>>>(
             reinterpret_cast<float4*>(own_ptr), reinterpret_cast<uint4*>(rb.peer_pf_recv),
-            rb.peer_pf_flag, rb.pf_done_cnt, n_u4_f16, rb.max_pf_u4, seq, rb.err, f16_own);
+            rb.peer_pf_flag, rb.pf_done_cnt, own_u4, rb.max_pf_u4, seq, rb.err, f16_own);
         k_tp2_pf_wait_copy_u4<<<136, 256, 0, st>>>(
             reinterpret_cast<const uint4*>(rb.pf_recv), f16_peer,
-            rb.pf_flag, n_u4_f16, rb.max_pf_u4, seq, rb.err);
+            rb.pf_flag, peer_u4, rb.max_pf_u4, seq, rb.err);
         return;
     }
     k_tp2_pf_push_f32_pack16<true><<<136, 256, 0, st>>>(
         reinterpret_cast<float4*>(own_ptr), reinterpret_cast<uint4*>(rb.peer_pf_recv),
-        rb.peer_pf_flag, rb.pf_done_cnt, n_u4_f16, rb.max_pf_u4, seq, rb.err, f16_own);
+        rb.peer_pf_flag, rb.pf_done_cnt, own_u4, rb.max_pf_u4, seq, rb.err, f16_own);
     k_tp2_pf_wait_unpack16_f32<<<136, 256, 0, st>>>(
         reinterpret_cast<const uint4*>(rb.pf_recv), reinterpret_cast<float4*>(peer_dst),
-        rb.pf_flag, n_u4_f16, rb.max_pf_u4, seq, rb.err, f16_peer);
+        rb.pf_flag, peer_u4, rb.max_pf_u4, seq, rb.err, f16_peer);
 }
 
 void Tp2Runtime::prefill_ag_half_raw_f32(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st) const {

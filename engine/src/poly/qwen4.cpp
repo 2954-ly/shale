@@ -4309,9 +4309,20 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     }();
     const bool hc_half = tp2() && tp2_hc_split_env && il >= 1 && !opt_.dump && !rows_of_ && !recording_ &&
                          n >= 512 && (((n & 1) == 0) || (n + 1 <= rows_)) && (!tp_rt_ || !tp_rt_->wire_f32_exact);
+    // SHALE_V08_TP2_PHASE2G_STEP1: asymmetric HC_SPLIT load balancing (STRATA_TP2_HC_R0_PCT, default 50; 38-44 absorbs GPU0 lag)
+    static const int tp2_hc_r0_pct = [] {
+        const char* v = std::getenv("STRATA_TP2_HC_R0_PCT");
+        if (v != nullptr && v[0] != '\0') return std::clamp(std::atoi(v), 20, 80);
+        return 50;
+    }();
     const int hc_n_eff = (n + 1) & ~1;
-    const int hc_mid = hc_n_eff >> 1;
-    const int hc_r0 = tp_rank_ * hc_mid;
+    int hc_m0 = hc_n_eff >> 1;
+    if (tp2_hc_r0_pct != 50 && hc_n_eff >= 1024) {
+        hc_m0 = ((hc_n_eff * tp2_hc_r0_pct / 100) + 32) & ~63;
+        hc_m0 = std::clamp(hc_m0, 256, hc_n_eff - 256);
+    }
+    const int hc_mid = (tp_rank_ == 0) ? hc_m0 : (hc_n_eff - hc_m0);
+    const int hc_r0 = (tp_rank_ == 0) ? 0 : hc_m0;
     const bool deferred = gr_deferred_write_;
     gr_deferred_write_ = false;
     const bool deferred_fo_f16 = std::exchange(gr_deferred_fo_f16_, false);
@@ -4378,13 +4389,16 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
         float* xn_own = xn_ + (size_t) hc_r0 * (size_t) n_embd_;
         float* ia_own = gr_inj_attn_ + (size_t) hc_r0 * (size_t) hc_;
         float* if_own = gr_inj_ffn_ + (size_t) hc_r0 * (size_t) hc_;
-        if (deferred) gr_read_after_write(B.hc_attn, r_own, fo_, if_own, xn_own, nullptr, ia_own, hc_mid, false, false, deferred_fo_f16);
+        const float* fo_own = deferred_fo_f16
+                                  ? reinterpret_cast<const float*>(reinterpret_cast<const uint16_t*>(fo_) + (size_t) hc_r0 * (size_t) n_embd_)
+                                  : (fo_ + (size_t) hc_r0 * (size_t) n_embd_);
+        if (deferred) gr_read_after_write(B.hc_attn, r_own, fo_own, if_own, xn_own, nullptr, ia_own, hc_mid, false, false, deferred_fo_f16);
         else gr_read(B.hc_attn, r_own, xn_own, nullptr, ia_own, hc_mid, false, false);
         tp_hc_split_now_ = false;
         size_t ag_f16_off = 0;
         void* const ag_f16 = ((n & 1) == 0) ? xh_f16_buf((size_t) n * (size_t) n_embd_ * 2u, 0, &ag_f16_off) : nullptr;
         const bool skip_ag_f32 = tp2_ag_skip_f32_env && skip_attn_f32 && (ag_f16 != nullptr);
-        tp2_prefill_ag_half_f32(xn_, hc_n_eff, n_embd_, ag_f16, skip_ag_f32);
+        tp2_prefill_ag_half_f32(xn_, hc_n_eff, n_embd_, ag_f16, skip_ag_f32, hc_m0);
         clear_mq_i8m();
         if (ag_f16) {
             xh_f16_x_ = xn_; xh_f16_n_ = n; xh_f16_k_ = n_embd_; xh_f16_off_ = ag_f16_off;
@@ -4462,17 +4476,20 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
             if (ao_f16) ck(cudaMemsetAsync(reinterpret_cast<uint16_t*>(ao_) + (size_t) n * (size_t) n_embd_, 0, (size_t) n_embd_ * 2u, cs(st_)), "hc odd ao16");
             else ck(cudaMemsetAsync(ao_ + (size_t) n * (size_t) n_embd_, 0, (size_t) n_embd_ * sizeof(float), cs(st_)), "hc odd ao32");
         }
-        tp2_prefill_rs_half(ao_, hc_n_eff, n_embd_, ao_f16);
+        tp2_prefill_rs_half(ao_, hc_n_eff, n_embd_, ao_f16, hc_m0);
         tp_hc_split_now_ = true;
         float* r_own = r_ + (size_t) hc_r0 * (size_t) hc_dim_;
         float* xn_own = xn_ + (size_t) hc_r0 * (size_t) n_embd_;
         float* ia_own = gr_inj_attn_ + (size_t) hc_r0 * (size_t) hc_;
         float* if_own = gr_inj_ffn_ + (size_t) hc_r0 * (size_t) hc_;
-        gr_read_after_write(B.hc_ffn, r_own, ao_, ia_own, xn_own, nullptr, if_own, hc_mid, false, false, ao_f16);
+        const float* ao_own = ao_f16
+                                  ? reinterpret_cast<const float*>(reinterpret_cast<const uint16_t*>(ao_) + (size_t) hc_r0 * (size_t) n_embd_)
+                                  : (ao_ + (size_t) hc_r0 * (size_t) n_embd_);
+        gr_read_after_write(B.hc_ffn, r_own, ao_own, ia_own, xn_own, nullptr, if_own, hc_mid, false, false, ao_f16);
         tp_hc_split_now_ = false;
         size_t ag_f16_off = 0;
         void* const ag_f16 = ((n & 1) == 0) ? xh_f16_buf((size_t) n * (size_t) n_embd_ * 2u, 0, &ag_f16_off) : nullptr;
-        tp2_prefill_ag_half_f32(xn_, hc_n_eff, n_embd_, ag_f16, false);
+        tp2_prefill_ag_half_f32(xn_, hc_n_eff, n_embd_, ag_f16, false, hc_m0);
         clear_mq_i8m();
         if (ag_f16) {
             xh_f16_x_ = xn_; xh_f16_n_ = n; xh_f16_k_ = n_embd_; xh_f16_off_ = ag_f16_off;
@@ -4537,18 +4554,28 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
                 if (fo_f16) ck(cudaMemsetAsync(reinterpret_cast<uint16_t*>(fo_) + (size_t) n * (size_t) n_embd_, 0, (size_t) n_embd_ * 2u, cs(st_)), "hc odd fo16");
                 else ck(cudaMemsetAsync(fo_ + (size_t) n * (size_t) n_embd_, 0, (size_t) n_embd_ * sizeof(float), cs(st_)), "hc odd fo");
             }
-            tp2_prefill_rs_half(fo_, hc_n_eff, n_embd_, fo_f16);
+            static const int tp2_hc_r0_pct_lt = [] {
+                const char* v = std::getenv("STRATA_TP2_HC_R0_PCT");
+                if (v != nullptr && v[0] != '\0') return std::clamp(std::atoi(v), 20, 80);
+                return 50;
+            }();
+            int hc_m0 = hc_n_eff >> 1;
+            if (tp2_hc_r0_pct_lt != 50 && hc_n_eff >= 1024) {
+                hc_m0 = ((hc_n_eff * tp2_hc_r0_pct_lt / 100) + 32) & ~63;
+                hc_m0 = std::clamp(hc_m0, 256, hc_n_eff - 256);
+            }
+            tp2_prefill_rs_half(fo_, hc_n_eff, n_embd_, fo_f16, hc_m0);
             const bool can_defer_hc = !opt_.dump && !shared_ahead_ && il + 1 < hi_ && !blocks_[(size_t) (il + 1)].has_ple;
             if (can_defer_hc) {
                 gr_deferred_write_ = true;
                 gr_deferred_fo_f16_ = fo_f16;
                 return;
             }
-            const int hc_mid = hc_n_eff >> 1;
-            const int hc_r0 = tp_rank_ * hc_mid;
-            q4_gr_write(r_ + (size_t) hc_r0 * (size_t) hc_dim_, fo_, gr_inj_ffn_ + (size_t) hc_r0 * (size_t) hc_,
-                        n_embd_, hc_, hc_mid, st_);
-            if (draft_) tp2_prefill_ag_half_f32(r_, hc_n_eff, hc_dim_, nullptr, false);
+            const int hc_mid = (tp_rank_ == 0) ? hc_m0 : (hc_n_eff - hc_m0);
+            const int hc_r0 = (tp_rank_ == 0) ? 0 : hc_m0;
+            q4_gr_write(r_ + (size_t) hc_r0 * (size_t) hc_dim_, fo_ + (size_t) hc_r0 * (size_t) n_embd_,
+                        gr_inj_ffn_ + (size_t) hc_r0 * (size_t) hc_, n_embd_, hc_, hc_mid, st_);
+            if (draft_) tp2_prefill_ag_half_f32(r_, hc_n_eff, hc_dim_, nullptr, false, hc_m0);
             else if (eval_wants_logits_) tp2_prefill_bcast_last_r(r_, n, hc_dim_);
             tp_hc_r_sharded_ = false;
             return;

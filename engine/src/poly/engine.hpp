@@ -38,6 +38,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <unordered_map>
 #include <vector>
 
 namespace strata {
@@ -1259,9 +1260,12 @@ protected:
     // SHALE_V08_TP2_PHASE2F_STEP2
     bool want_fo_f16_ = false;
     bool fo_is_f16_ = false;
+    // SHALE_V08_TP2_PHASE2G_STEP1
     bool tp_draft_head_split_ = false;
     float* h_mtp_lse_ = nullptr;
     float* d_mtp_lse_ = nullptr;
+    std::unordered_map<const void*, void*> tp2_f16w_cache_;
+    size_t tp2_f16w_bytes_ = 0;
     bool tp2() const { return tp_size_ == 2; }
     bool tp2_master() const { return tp_size_ == 2 && tp_rank_ == 0 && tp_peer_ != nullptr; }
     Dev upload_rows_sliced(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t full_out,
@@ -1275,10 +1279,10 @@ protected:
     void tp2_allreduce_moe_combine(float* fo, const float* sg, const float* d_buf, const float* d_wts,
                                    const float* d_scale, const int32_t* d_ids, int n_embd, int n_used,
                                    int n_rows, uint32_t dec_call_id);
-    void tp2_prefill_rs_half(void* buf, int n_rows, int cols, bool is_f16);
+    void tp2_prefill_rs_half(void* buf, int n_rows, int cols, bool is_f16, int split0 = -1);
     // SHALE_V08_TP2_PHASE2B_P2
     // SHALE_V08_TP2_PHASE2C
-    void tp2_prefill_ag_half_f32(float* buf, int n_rows, int cols, void* out_f16 = nullptr, bool skip_f32_out = false);
+    void tp2_prefill_ag_half_f32(float* buf, int n_rows, int cols, void* out_f16 = nullptr, bool skip_f32_out = false, int split0 = -1);
     void tp2_prefill_ag_raw_f32(float* buf, int n_rows, int cols);
     void tp2_prefill_bcast_last_r(float* buf, int n_rows, int cols);
     int64_t read_draft_calls_ = 0;               ///< read_draft_calls_for_test()
