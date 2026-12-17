@@ -654,6 +654,18 @@ struct Session {
         Result r;
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
+        static const bool df2_use_env = [] {
+            const char* v = std::getenv("STRATA_DF2_USE");
+            return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
+        }();
+        static const bool df2_breaker_on = [] {
+            const char* v = std::getenv("STRATA_DF2_BREAKER");
+            return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
+        }();
+        const bool df2_loaded = engine.has_dflash2();   // a real --dflash2 drafter, not a native block guess
+        bool use_df2 = df2_loaded ? df2_use_env : true;
+        // Re-arm DFlash2 BEFORE resume() & prefill so a prior request's breaker pause never starves this request's taps!
+        engine.set_df2_active(use_df2);
         engine.images(pictures.at.data(), (int) pictures.at.size());
         r.resume = kept.resume(ids);
         if (const size_t freed = engine.trim_kv(n)) {
@@ -760,9 +772,18 @@ struct Session {
         t0 = Clock::now();
         std::vector<int32_t> history = kept.seq();
         std::replace_if(history.begin(), history.end(), [](int32_t t) { return t < 0; }, pad);
+        static const bool suffix_cursor_on = [] {
+            const char* v = std::getenv("STRATA_SUFFIX_CURSOR");
+            return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
+        }();
         if (look) {
-            repeats.reset();
-            repeats.append(history.data(), history.size());
+            repeats.set_cursor_enabled(suffix_cursor_on);
+            if (suffix_cursor_on) {
+                repeats.sync_history(history.data(), history.size());
+            } else {
+                repeats.reset();
+                repeats.append(history.data(), history.size());
+            }
         }
         const auto pick = [&](const float* logits, bool already_penalized = false) {
             picked_from = logits;
@@ -877,21 +898,8 @@ struct Session {
             // The breaker watches the block's accepted drafts a round: when their average over a small window is below
             // one -- the block's extra tokens no longer pay for its draft -- it pauses DFlash2 for the rest of THIS
             // request and the loop falls back to lookup3 (repeats) and plain token-at-a-time decode, silently.
-            static const bool df2_use_env = [] {
-                const char* v = std::getenv("STRATA_DF2_USE");
-                return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
-            }();
-            static const bool df2_breaker_on = [] {
-                const char* v = std::getenv("STRATA_DF2_BREAKER");
-                return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
-            }();
             constexpr int kDf2Window = 8;
-            const bool df2_loaded = engine.has_dflash2();   // a real --dflash2 drafter, not a native block guess
-            // With no DFlash2 loaded, keep use_df2 true so the native lookup3 block guess is never disabled;
-            // the breaker below is additionally gated on df2_loaded so it can never misfire on lookup3.
-            bool use_df2 = df2_loaded ? df2_use_env : true;
             int df2_acc = 0, df2_rounds = 0;
-            engine.set_df2_active(use_df2);   // re-arm DFlash2 per request (a breaker pause is this request only)
             int32_t t = pick(engine.logits());   // picked, and not shown yet
             while (show(t)) {
                 maybe_shrink_host_ram(false);
@@ -900,14 +908,23 @@ struct Session {
                 const bool room = engine.pos() + most <= engine.max_context();
                 const int offered = look && room ? repeats.propose(most - 1, w + 1) : 0;
                 const int match = repeats.last_match();
-                const int repeat_widest = match >= kCopyMatch ? most : std::min(most, kBlockWindow);
-                const int widest = match >= kCopyMatch ? most : std::min(most, block_window);   // this round's window
+                const bool cursor_hit = suffix_cursor_on && offered > 0 && repeats.last_cursor_hit();
+                const int copy_thresh = suffix_cursor_on ? 6 : kCopyMatch;
+                const int repeat_widest = (cursor_hit || match >= copy_thresh) ? most : std::min(most, kBlockWindow);
+                const int widest = (cursor_hit || match >= copy_thresh) ? most : std::min(most, block_window);   // this round's window
                 const int k = std::min(offered, repeat_widest - 1);
+                // Wave A3 (STRATA_SUFFIX_CURSOR=1): when an active edit cursor continues or a 6-gram exact match
+                // supplies >= min(4, widest - 1) draft tokens (on T=0 or >=8-tok match on T>0), bypass DFlash2/MTP
+                // drafting (0 ms draft latency) without polluting df2_breaker; target verification stays 100% lossless.
+                const bool suffix_fast_bypass =
+                    suffix_cursor_on && (s.temperature <= 0.0f || match >= 8) &&
+                    (cursor_hit || match >= 6) && k > 0 && k >= std::min(4, widest - 1);
                 // A repeat that fills the window, from a match of a length that has been right nine times in ten,
                 // is taken as it is: the block would mostly say the same, and asking it takes time.  Otherwise the
                 // block guesses, each guess from the one before, while a guess more pays (Guesses).
                 const bool blocks =
-                    use_df2 && engine.drafts() && room && !(k == widest - 1 && policy.lookup_rate(match) >= 0.9);
+                    use_df2 && engine.drafts() && room && !suffix_fast_bypass &&
+                    !(k == widest - 1 && policy.lookup_rate(match) >= 0.9);
                 const bool ask = guesses.begin(blocks, policy, engine.guesses_at_once());
                 // the round's time, as the policy counts it: a window of `in` tokens wrote n of them
                 const auto count = [&](int in, int n, bool fused = false) {
@@ -917,10 +934,39 @@ struct Session {
                     prefetched_draft && prefetched_anchor == t && prefetched_pos == engine.pos() && engine.fused_draft_ready();
                 prefetched_draft = false;
                 strata::spec::DraftPolicy::Pick use = policy.choose(1, k, match);
+                if (suffix_fast_bypass && (!use.lookup || (cursor_hit && use.t < policy.fit(k + 1)))) {
+                    const int t_fit = policy.fit(k + 1);
+                    if (t_fit > 1) {
+                        use.lookup = true;
+                        use.t = t_fit;
+                    }
+                }
                 int dcut_sent = 0;
                 int n_d = 0;
                 if (ask) {
+                    static const float spec_alpha = [] {
+                        const char* v = std::getenv("STRATA_SPEC_ALPHA");
+                        if (v && v[0] != '\0') {
+                            const float a = std::strtof(v, nullptr);
+                            if (a > 0.0f && a <= 2.0f) return a;
+                        }
+                        return 1.00f;
+                    }();
                     const int max_d = std::min(most, block_window) - 1;
+                    auto arm_block_spec = [&]() {
+                        if (use_spec_reject && engine.guesses_at_once()) {
+                            Engine::BlockDraftSpec bsp{};
+                            bsp.temperature = s.temperature * spec_alpha;
+                            bsp.top_p = s.top_p;
+                            bsp.min_p = s.min_p;
+                            bsp.top_k = s.top_k;
+                            const int nu = std::min(max_d, 8);
+                            for (int i = 0; i < nu; ++i) bsp.u[i] = next_u();
+                            engine.set_block_draft_spec(bsp);
+                        } else {
+                            engine.clear_draft_spec();
+                        }
+                    };
                     if (use_dcut && max_d > 0) {
                         double ask_ms = 0.0;
                         int avail = 0;
@@ -931,6 +977,7 @@ struct Session {
                                 dp[i] = engine.block_prob(i);
                             }
                         } else {
+                            arm_block_spec();
                             const Clock::time_point asked_at = Clock::now();
                             d[0] = engine.draft(t, 0, &dp[0]);
                             ask_ms = ms_since(asked_at);
@@ -950,16 +997,10 @@ struct Session {
                             ++n_d;
                         }
                     } else {
-                        static const float spec_alpha = [] {
-                            const char* v = std::getenv("STRATA_SPEC_ALPHA");
-                            if (v && v[0] != '\0') {
-                                const float a = std::strtof(v, nullptr);
-                                if (a > 0.0f && a <= 2.0f) return a;
-                            }
-                            return 1.00f;
-                        }();
                         for (int32_t from = t; n_d < max_d && guesses.wants(n_d); from = d[n_d++]) {
-                            if (use_spec_reject) {
+                            if (engine.guesses_at_once()) {
+                                if (n_d == 0) arm_block_spec();
+                            } else if (use_spec_reject) {
                                 strata::kernels::DraftSpecParams dsp{};
                                 dsp.temperature = s.temperature * spec_alpha;
                                 dsp.top_p = s.top_p;
@@ -991,6 +1032,7 @@ struct Session {
                                    : (engine.has_sampled(0) ? engine.sampled(0)
                                                             : pick(engine.logits(), engine.sampled_penalized()));
                     policy.observe(false, 1, 0, 0, count(1, 1));
+                    kept.checkpoint_tail();
                     continue;
                 }
                 w[0] = t;
@@ -1023,7 +1065,7 @@ struct Session {
                 kept.read(w, right + 1);
                 r.guessed += use.t - 1;
                 r.guessed_right += right + (more ? 0 : 1);
-                if (ask && use_df2 && df2_loaded) {   // a round the DFlash2 block drafted: its accepted drafts
+                if (ask && !use.lookup && use_df2 && df2_loaded) {   // a round the DFlash2 block drafted: its accepted drafts
                     df2_acc += right;
                     if (++df2_rounds >= kDf2Window) {
                         if (df2_breaker_on && (double) df2_acc / df2_rounds < 1.0) {
@@ -1043,6 +1085,7 @@ struct Session {
                 policy.observe(use.lookup, use.t, right, match,
                                count(use.t, right + 1, engine.fused_draft_ready()));
                 if (!more) break;
+                kept.checkpoint_tail();
                 if (engine.fused_draft_ready()) {
                     prefetched_draft = true;
                     prefetched_anchor = t;
@@ -1051,6 +1094,10 @@ struct Session {
             }
         }
         r.decode_ms = ms_since(t0);
+        // Save a tail checkpoint at the committed end of decode (before the final EOS/stop token, which is not fed
+        // into the engine) when >= 256 tokens past the last checkpoint so multi-turn resumes never roll back across
+        // an entire generated reply.
+        kept.checkpoint_tail(256);
         return r;
     }
 };
@@ -2425,6 +2472,7 @@ void usage() {
 #endif
     std::fprintf(stderr,
                  "usage: strata-poly --model FILE.gguf (--serve | --tokens ID,ID,... [--max-new N])\n"
+                 "  --ple-gguf FILE        mount an external GGUF zero-copy (e.g. per_layer_token_embd.weight shard)\n"
                  "  --max-context N        tokens the attention caches hold (default 8192)\n"
                  "  --threads N            CPU threads for the experts that are not in VRAM (default: 70%% of the usable\n"
                  "                         CPUs; all of them in a container with a CPU quota)\n"
@@ -2436,6 +2484,8 @@ void usage() {
                  "                         which is then the margin left outside), keep it for the whole run and move\n"
                  "                         it between the expert cache and the attention caches as the context grows\n"
                  "                         and shrinks, in 2 MiB pieces; nothing is given back to the card (needs VMM)\n"
+                 // SHALE_V08_TP2_PHASE1B
+                 "  --tp N                 Shale v0.8 tensor parallelism (1=single GPU, 2=2x NVLink TP=2 Qwen4)\n"
                  "  --layer-split S        the model's layers across the CUDA devices this process sees, in their\n"
                  "                         order: S is auto (by each card's free VRAM) or the first layer of each\n"
                  "                         later card, as 20 or 20,30 (default: the first card alone)\n"
@@ -2482,6 +2532,8 @@ void usage() {
                  "                         different answers; qwen35moe's, kolibri1's, Flint's and Inkling 2's,\n"
                  "                         which takes it on CUDA and HIP, not Metal); q4_0 (ggml Q4_0\n"
                  "                         blocks: 4-bit KV cache, 47%% smaller Host/PCIe footprint with --kv-resident);\n"
+                 "                         rk4v4 (4-bit FWHT-256 Lloyd-Max K + G32 INT4 V: 560 B/layer/tok, -48.5%% vs q8_0,\n"
+                 "                         CUDA sm_75 qwen4exp);\n"
                  "                         int8 / int8k (Gemma 4's:\n"
                  "                         the same Q8_0 rule with the codes and their deltas in two arrays, so a\n"
                  "                         reader takes four codes to a load; int8k keeps the keys' side\n"
@@ -2660,6 +2712,7 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--model") o.model = val();
+        else if (a == "--ple-gguf") o.ple_gguf = val();
         else if (a == "--serve") want_serve = true;
 #if defined(STRATA_GPU_METAL)
         else if (a == "--metal-optimize") o.metal_optimize = true;
@@ -2719,11 +2772,12 @@ int main(int argc, char** argv) {
             if (fmt == "fp16") o.kv_format = KvFmt::kFp16;
             else if (fmt == "q8_0") o.kv_format = KvFmt::kQ8_0;
             else if (fmt == "q4_0") o.kv_format = KvFmt::kQ4_0;
+            else if (fmt == "rk4v4") o.kv_format = KvFmt::kRk4v4;
             else if (fmt == "int8") o.kv_format = KvFmt::kInt8;
             else if (fmt == "int8k") o.kv_format = KvFmt::kInt8K;
             else if (fmt == "fp8") o.kv_format = KvFmt::kFp8;
             else {
-                std::fprintf(stderr, "strata-poly: --kv %s: unknown format (use fp16, q8_0, q4_0, int8, int8k or fp8)\n",
+                std::fprintf(stderr, "strata-poly: --kv %s: unknown format (use fp16, q8_0, q4_0, rk4v4, int8, int8k or fp8)\n",
                              fmt.c_str());
                 std::exit(2);
             }
@@ -2762,6 +2816,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-prompt-int8") o.prompt_int8 = 0;
         else if (a == "--skip-weight") o.skip_weight = (float) std::atof(val());
         else if (a == "--cache-bias") o.cache_bias = (float) std::atof(val());
+        else if (a == "--tp") o.tp = std::atoi(val());
         else if (a == "--layer-split") o.layer_split = val();
         else if (a == "--expert-gpu") o.expert_gpu = std::atoi(val());
         else if (a == "--expert-gpu-reserve-mib") o.expert_gpu_reserve_mib = std::atoi(val());

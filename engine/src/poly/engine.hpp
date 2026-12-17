@@ -16,6 +16,10 @@
 
 #include "cpu_experts.hpp"
 #include "strata/kernels/gpu_sample_sm75.hpp"
+// SHALE_V08_TP2_PHASE1B
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+#include "tp2_runtime.hpp"
+#endif
 #include "strata/kernels/lmhead_prune_sm75.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
@@ -59,7 +63,7 @@ struct KvFull : std::runtime_error {
 /// so a model has one or the other rather than a choice between them.  Auto is resolved from model
 /// geometry before allocation on Metal; other backends default to fp16.  q4_0 is 4-bit block_q4_0.  fp8 is Inkling
 /// 2's: E4M3 codes and a float scale a head and row.
-enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4, kFp8 = 5 };
+enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4, kFp8 = 5, kRk4v4 = 6 };
 
 struct Options {
 #if defined(STRATA_GPU_METAL)
@@ -67,6 +71,7 @@ struct Options {
     bool metal_balanced = true;
 #endif
     std::string model;
+    std::string ple_gguf;         ///< optional external GGUF holding extra tensors (e.g. per_layer_token_embd.weight) mounted zero-copy (--ple-gguf)
     int max_context = 8192;
     int threads = 0;              ///< 0: the CPUs this process may use
     int vram_reserve_mib = -1;    ///< left free after the expert cache is filled; below 0: by the card's size
@@ -164,6 +169,7 @@ struct Options {
     int expert_gpu = -1;          ///< Inkling 2: a second CUDA device (this process's number) for the routed experts
                                   ///< the first card has no room for (--expert-gpu, expert_card.hpp); -1: none
     int expert_gpu_reserve_mib = -1;   ///< VRAM that card keeps free beside them (--expert-gpu-reserve-mib); -1: 512
+    int tp = 1;                   ///< Shale v0.8 tensor parallelism: 1 (default) or 2 (2x NVLink TP=2)
     std::string layer_split;      ///< the layers across the CUDA devices this process sees, in their order: "auto"
                                   ///< (by each card's free VRAM) or the first layer of each later card ("20,30");
                                   ///< empty, or one device: the current card alone
@@ -224,6 +230,7 @@ struct Layer {
                                        ///< 0 no (the architecture routes this layer on the host), -1 not tried
     bool gu_soa = false;               ///< Shale v0.3: cached gate|up slots are in Tile-Local SoA (0 B padding)
     bool d_soa = false;                ///< Shale v0.3: cached down slots are in Tile-Local SoA (0 B padding)
+    std::vector<uint8_t> tp2_down_buf; ///< Shale v0.8 TP=2: column-sliced down_exps staging buffer
     // What a call of a few tokens hands the card, recorded (Engine::run()): by the call's tokens, and the head
     // also by Engine::head_key()
     std::vector<void*> heads;          ///< up to the router
@@ -413,6 +420,11 @@ public:
     /// breaker and set_df2_active(false) must only act when this is true; otherwise a pure lookup3 block
     /// guess (no --dflash2) is mistaken for DFlash2 rounds and its block drafting is killed after the window.
     virtual bool has_dflash2() const { return false; }
+    /// True when output_.p is directly row-sliced at runtime as AoS (e.g. DFlash2 head or unsliced draft head),
+    /// in which case output_.p must NOT be repacked to Dual-Plane SoA (whose scale plane offset depends on full n_out).
+    virtual bool output_is_sliced_at_runtime() const {
+        return has_dflash2() || (draft_ && opt_.window > 1 && !draft_head_.p && draft_rows() < n_vocab_);
+    }
     /// The same for the next eval() of one token with its logits, or the next window(): picked(i) is row i's most
     /// likely token, and logits() / logits_of() are not copied to the host (Inkling 2's 201,024 scores are 0.8 MB to
     /// copy and to search a token).  On a layer split the last card picks: it has the logits.
@@ -428,6 +440,13 @@ public:
     const kernels::DraftDistSlot* draft_slots() const {
         return next_ ? next_->draft_slots() : (gpu_sample_.ready ? gpu_sample_.d_draft_slots : nullptr);
     }
+    struct BlockDraftSpec {
+        float   temperature = 0.0f;
+        float   top_p       = 1.0f;
+        float   min_p       = 0.0f;
+        int32_t top_k       = 0;
+        float   u[8]        = {};
+    };
     void set_draft_spec(const kernels::DraftSpecParams& p) {
         if (next_) {
             next_->set_draft_spec(p);
@@ -435,11 +454,21 @@ public:
             *gpu_sample_.h_draft_spec = p;
         }
     }
+    void set_block_draft_spec(const BlockDraftSpec& p) {
+        if (next_) {
+            next_->set_block_draft_spec(p);
+        } else {
+            block_draft_spec_ = p;
+        }
+    }
     void clear_draft_spec() {
         if (next_) {
             next_->clear_draft_spec();
-        } else if (gpu_sample_.ready && gpu_sample_.h_draft_spec) {
-            *gpu_sample_.h_draft_spec = kernels::DraftSpecParams{};
+        } else {
+            if (gpu_sample_.ready && gpu_sample_.h_draft_spec) {
+                *gpu_sample_.h_draft_spec = kernels::DraftSpecParams{};
+            }
+            block_draft_spec_ = BlockDraftSpec{};
         }
     }
     void eval_sample(const kernels::GpuSampleParams& params) {
@@ -953,16 +982,32 @@ protected:
     void lin_xn_prompt(const Dev& w, float* y, int n);
     void clear_xh_f16() { xh_f16_x_ = nullptr; xh_f16_n_ = 0; xh_f16_k_ = 0; xh_f16_off_ = 0; }
     void clear_mq_i8m() { mq_i8m_x_ = nullptr; mq_i8m_n_ = 0; mq_i8m_k_ = 0; clear_xh_f16(); }
-    /// Top-aligned FP16 activation cache inside existing wf_ (64 MiB): w_f16 sits at [0, w_bytes), x_f16 at [total - x_aligned, total).
+    /// Returns the largest contiguous prompt-time FP16TC scratch workspace (reuses idle 64 MiB dx_ outside moe_rows(),
+    /// falling back to wf_ when dx_ is unavailable or smaller; 0 B extra VRAM).
+    void* fp16tc_base(size_t* out_bytes = nullptr) const {
+        const size_t wf_bytes = (wf_ && bf16_max_ > 0) ? (bf16_max_ * sizeof(float)) : 0u;
+        if (dx_ && !prompt_lent_ && dx_bytes_ > wf_bytes) {
+            if (out_bytes) *out_bytes = dx_bytes_;
+            return dx_;
+        }
+        if (wf_bytes > 0) {
+            if (out_bytes) *out_bytes = wf_bytes;
+            return wf_;
+        }
+        if (out_bytes) *out_bytes = 0;
+        return nullptr;
+    }
+    /// Top-aligned FP16 activation cache inside fp16tc_base(): w_f16 sits at [0, w_bytes), x_f16 at [total - x_aligned, total).
     void* xh_f16_buf(size_t need_bytes, size_t w_bytes = 0, size_t* out_off = nullptr) const {
-        if (!wf_ || bf16_max_ == 0 || need_bytes == 0) return nullptr;
-        const size_t total     = bf16_max_ * sizeof(float);
+        size_t total = 0;
+        void* const base = fp16tc_base(&total);
+        if (!base || total == 0 || need_bytes == 0) return nullptr;
         const size_t x_aligned = (need_bytes + 255u) & ~size_t(255);
         const size_t w_aligned = (w_bytes + 255u) & ~size_t(255);
         if (w_aligned + x_aligned > total) return nullptr;
         const size_t off = total - x_aligned;
         if (out_off) *out_off = off;
-        return static_cast<uint8_t*>(static_cast<void*>(wf_)) + off;
+        return static_cast<uint8_t*>(base) + off;
     }
     bool can_fp16tc_prompt(const Dev& w, int n) const;
     bool try_lin_fp16tc(const Dev& w, const float* x, float* y, int n, bool y_is_f16 = false);
@@ -1195,6 +1240,28 @@ protected:
     int end_ = -1;                        ///< what open() asked for hi_; -1: the model's end
     bool split_ = false;                  ///< one of several engines: a call sets its card first
     std::unique_ptr<Engine> next_;
+    // Shale v0.8 TP=2 state (inactive when tp_size_ == 1)
+    int tp_size_ = 1;
+    int tp_rank_ = 0;
+    int full_n_ff_exp_ = 0;
+    int full_n_ff_shexp_ = 0;
+    int full_n_vocab_ = 0;
+    int tp_vocab_lo_ = 0;
+    int tp_vocab_n_ = 0;
+    std::unique_ptr<Engine> tp_peer_;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    std::shared_ptr<shale::tp2::Tp2Runtime> tp_rt_;
+    std::shared_ptr<shale::tp2::DualSpinCoordinator> tp_coord_;
+#endif
+    uint32_t tp_pf_seq_ = 0;
+    bool tp_in_dispatch_ = false;
+    bool tp2() const { return tp_size_ == 2; }
+    bool tp2_master() const { return tp_size_ == 2 && tp_rank_ == 0 && tp_peer_ != nullptr; }
+    Dev upload_rows_sliced(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t full_out,
+                           const std::vector<std::pair<int64_t, int64_t>>& ranges, Want want);
+    Dev upload_cols_sliced(const TensorInfo* t, const std::string& name, int64_t full_in, int64_t n_out,
+                           const std::vector<std::pair<int64_t, int64_t>>& ranges, Want want);
+    void tp2_allreduce(void* buf, int n_rows, int cols, bool is_f16, uint32_t dec_call_id);
     int64_t read_draft_calls_ = 0;               ///< read_draft_calls_for_test()
     const float* pass_ = nullptr;
     int64_t pass_at_ = 0;
@@ -1553,6 +1620,8 @@ protected:
     size_t h_mark_bytes_ = 0;         ///< the size of each of them
     size_t marks_wanted_ = 0;         ///< the most checkpoints after the first that a read has had
     bool in_read_ = false;            ///< true while Engine::read() / read_groups() holds staged mark pointers
+    int64_t read_end_ = -1;           ///< end position of current Engine::read() call (-1 outside read())
+    BlockDraftSpec block_draft_spec_{};
     bool host_pages_dropped_ = false; ///< latch preventing repeated drop_pages() spam when kept_ is empty
     uint64_t host_min_free_bytes_ = uint64_t(2560) << 20;   ///< target free host RAM headroom for F2 shrink / mark_buffers
     void state_out(const uint8_t* from, uint8_t* to);
@@ -1579,6 +1648,7 @@ protected:
     // A prompt batch's MoE (moe_rows).  A row is a token and one of the experts it routes to.
     std::unique_ptr<Mmq> mmq_;   ///< null when the card has no MMQ tile for the experts' types
     float *gu_ = nullptr, *hx_ = nullptr, *dx_ = nullptr;   ///< the rows' gate|up, hidden and down values
+    size_t dx_bytes_ = 0;                                   ///< byte capacity of dx_ (also idle FP16TC scratch outside moe_rows())
     float* hf_ = nullptr;   ///< the power of two a row was divided by for its half sums (guard_half_sums())
     void *mq_ = nullptr, *mq2_ = nullptr;                   ///< the rows quantized for the two products
     void* mqu_ = nullptr;   ///< the rows quantized for up's product, in a layer whose up is not gate's type
