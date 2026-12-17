@@ -120,8 +120,13 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     fit_floor,
     focused_recovery_prompt,
     listen_problem,
+    collapse_tool_loop_history,
+    prune_reasoning_history,
+    prune_reasoning_loop,
     reasoning_repeat_coverage,
     rttime_limit_note,
+    sanitize_history,
+    tool_call_signature,
     write_temporary,
 )
 from serve.server_parts.core import (  # noqa: F401  (moved unchanged, file split)
@@ -4903,6 +4908,7 @@ class Service:
         self.api_monitor = False
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
         self.request_trace = threading.local()
+        self._history_guard = threading.local()          # sanitize_history()'s result for the request being prepared
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
@@ -6931,6 +6937,10 @@ class Service:
         fetched = self._note_unreadable_tool_images(messages, cancel)
         if self.preserve_thinking and kwargs.get("preserve_thinking") is not False:
             messages = self.restore_reasoning(messages)
+        # Read-only history inspection for the response-side duplicate guard.  Do NOT clean/truncate the history
+        # here: deleting earlier reasoning removes the model's spatial/geometric working memory and degrades quality.
+        messages, guard_info = sanitize_history(messages)
+        self._history_guard.info = guard_info
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if self.drop_oldest:
             messages, ids = self.drop_oldest_turns(messages, tools, kwargs, ids, max_new)
@@ -7512,7 +7522,19 @@ class Service:
         opened = bool(self.think_open_ids) and ids[-len(self.think_open_ids):] == self.think_open_ids
         if self.text_open_ids:                          # Inkling 2: the prompt opened the reply's text block
             opened = ids[-len(self.text_open_ids):] == self.text_open_ids
-        parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
+        # What sanitize_history() found in this request (set by prepare()); only a Qwen-form reply can use the
+        # whole-call retry below.  The history sanitiser itself is family-independent.
+        guard = getattr(self._history_guard, "info", None) or {}
+        self._history_guard.info = None
+        guard_enabled = bool(guard.get("tool_loop_detected")) and self.family in (None, "qwen4") \
+            and self.call_format == "function"
+        guard_seen = set(guard.get("executed_signatures") or ())
+        guard_retries = 0
+        restore_sampling_pending = False                # a recovery pass used anti-loop sampling; switch back on content
+        # With a history loop guard active, tool calls are emitted whole (not piece by piece) so an identical
+        # repeated call can be caught before any tool_calls delta reaches the client.
+        parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling),
+                                 stream_tools=not guard_enabled,
                                  recover=self.tool_call_recovery, declared_only=declared_only,
                                  deferred=deferred or self.undeclared_tool_calls == "call",   # #4622: opt-in, as for a deferred tool
                                  call_format=self.call_format, opened=opened, compact_think=self.compact_think)
@@ -7553,6 +7575,62 @@ class Service:
                     out.append(Event("content", held))
                 out.append(ev)
             return out
+
+        def guard_events(evs):
+            """Drop a tool_call identical to one already executed in this user turn (guard mode only).
+
+            Returns (safe_events_before_it, duplicate_call_or_None).  The repeated call itself is never part of the
+            returned list, so it cannot reach the client.  A call with different arguments is kept and recorded.
+            """
+            if not guard_enabled:
+                return evs, None
+            out = []
+            for ev in evs:
+                if ev.kind == "tool_call":
+                    sig = tool_call_signature(ev.call.name, ev.call.arguments)
+                    if sig in guard_seen:
+                        return out, ev.call
+                    guard_seen.add(sig)
+                out.append(ev)
+            return out, None
+
+        def guard_retry(seg):
+            """Close a reply that tried an already-executed tool call and continue once with a correction note.
+
+            The duplicate call itself is dropped; the model gets the same prompt plus the note as the next user turn
+            (a provider-side correction, never shown as the user's own words).  At most two tries per request.
+            """
+            nonlocal prompt, max_new, force, opened, parser, detok, tail, answered, finish, guard_retries, parser_done
+            if guard_retries >= 2 or max_new - n < 64:
+                return False
+            note = ("Tool-loop guard: the tool call just issued repeats an earlier call in this same user turn "
+                    "with identical arguments, and its result is already in this conversation. Do not call it "
+                    "again. Use the existing result and continue with the next different step, or give the final "
+                    "answer.")
+            if thinking:
+                think_open = "<think>" if self.compact_think else "<think>\n"
+            else:
+                think_open = "<think></think>" if self.compact_think else "<think>\n\n</think>\n\n"
+            extra = self.tok.encode(IM_END + "\n<|im_start|>user\n" + note + IM_END
+                                    + "\n<|im_start|>assistant\n" + think_open, parse_special=True)
+            if max_new - n - len(extra) < 1:
+                return False
+            guard_retries += 1
+            max_new -= len(extra)
+            prompt = prompt + seg + extra
+            force = None
+            opened = False
+            parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling),
+                                     stream_tools=False, recover=self.tool_call_recovery,
+                                     declared_only=declared_only,
+                                     deferred=deferred or self.undeclared_tool_calls == "call",
+                                     call_format=self.call_format, opened=opened,
+                                     compact_think=self.compact_think)
+            detok, tail = Detokenizer(self.tok), ""
+            answered, finish, parser_done = False, "length", False
+            print("[strata] repeated tool call suppressed; continuing once with a tool-loop guard note",
+                  flush=True)
+            return True
         forced_text = force                             # (a): the retry opens a forced call again (tool_choice)
         opening = []                                    # without thinking the prompt ends with the forced opening:
         if force and not thinking:                      # the parser reads it as if the model had written it
@@ -7579,6 +7657,7 @@ class Service:
         hy4_images = getattr(self.embeddings, "hy4", None)                 # Hy4-Flash: the picture files of this request (kept until drop_embeddings)
         if hy4_images:
             sampling = {**(sampling or {}), "strata_hy4_images": list(hy4_images)}
+        base_sampling = sampling                        # the request's own sampler, before a recovery pass changes it
         # Only a DONE line replaces engine.last, so a request that died, errored or was disconnected must not have
         # the PREVIOUS request's decode figures recorded as its own: each pass keeps its own DONE (a segment) if
         # one arrived.  A reasoning-budget continuation is another native generation, not another API request,
@@ -7712,6 +7791,7 @@ class Service:
                             else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
                         recover_prompt = None
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
+                        guard_dup = None                # a tool call equal to one already executed in this user turn
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         opens = False                   # the thinking is over: write the forced call's opening
                         try:
@@ -7762,6 +7842,9 @@ class Service:
                                 piece = detok.push(t)
                                 tail = (tail + piece)[-2:]
                                 evs = cut(parser.feed(piece))
+                                evs, guard_hit = guard_events(evs)
+                                if guard_hit is not None:
+                                    guard_dup = guard_hit
                                 if evs:
                                     pending_note_evs.extend(evs)
                                 now_pc = time.perf_counter()
@@ -7778,6 +7861,13 @@ class Service:
                                     if ev.kind in ("content", "tool_start", "tool_call"):
                                         answered = True
                                     yield "event", ev
+                                if guard_dup is not None:
+                                    break                       # the pass's duplicate call is dropped; retry below
+                                if restore_sampling_pending and parser.state not in ("reasoning", "rcall"):
+                                    # Thinking has closed: a later pass (close retry / wrap / tool retry) must use the
+                                    # request's own sampler again, not the anti-loop values a recovery pass needed.
+                                    sampling = base_sampling
+                                    restore_sampling_pending = False
                                 if evs:
                                     last_out = now_pc
                                 elif now_pc - last_out >= KEEPALIVE_S:
@@ -7866,16 +7956,27 @@ class Service:
                                   "reads its prompt from the start", flush=True)
                             finish = "length"
                             break
+                        if guard_dup is not None and not cancel.is_set():
+                            # The history sanitiser already removed old duplicate tool cycles; if the model still
+                            # repeats an already-executed call, close that reply and continue with a short note.
+                            if guard_retry(seg):
+                                continue
+                            print("[strata] repeated tool call still produced after the tool-loop guard retries; "
+                                  "ending the reply without sending it", flush=True)
+                            finish = "length"
+                            break
                         if recover_prompt is not None and not cancel.is_set() and n < max_new:
                             recovery_count += 1
                             # Only the two settings that keep the same words coming are raised (temperature to at
                             # least 1.0, presence penalty to at least 1.5): a client's top_p and top_k are never
                             # touched, and its own request dict is copied, not changed.
-                            want = (max(1.0, float((sampling or {}).get("temperature") or 0)),
-                                    max(1.5, float((sampling or {}).get("presence_penalty") or 0)))
+                            source = base_sampling or sampling or {}
+                            want = (max(1.0, float(source.get("temperature") or 0)),
+                                    max(1.5, float(source.get("presence_penalty") or 0)))
                             if want != tuple(float((sampling or {}).get(k) or 0)
                                              for k in ("temperature", "presence_penalty")):
                                 sampling = {**(sampling or {}), "temperature": want[0], "presence_penalty": want[1]}
+                            restore_sampling_pending = True
                             prompt = recover_prompt
                             with self.status_lock:
                                 st["reasoning_recoveries"] = recovery_count
@@ -7907,6 +8008,7 @@ class Service:
                                     for ev in evs:
                                         yield "event", ev
                                 prompt = prompt + seg + extra
+                                sampling, restore_sampling_pending = base_sampling, False
                                 finish = "length"
                                 continue
                         if (held and not (wrap or opens) and not cancel.is_set() and finish != "stop" and not repeated
@@ -7922,9 +8024,17 @@ class Service:
                             # (a): the model stopped (a request with tools).  Read the rest of its output here, as the
                             # end would: a call that is whole there goes out as one; when the reply ends in tool-call
                             # markup that is no call (held back, not sent), it is written again once
-                            for ev in cut(parser.finish("stop")):
+                            flush_evs, guard_hit = guard_events(cut(parser.finish("stop")))
+                            for ev in flush_evs:
                                 yield "event", ev
                             parser_done = True
+                            if guard_hit is not None:
+                                if not cancel.is_set() and guard_retry(seg):
+                                    continue                    # the note pass is now this request's next pass
+                                print("[strata] repeated tool call suppressed at the end of the reply; ending without "
+                                      "sending it", flush=True)
+                                finish = "length"
+                                break
                             dead = dead_markup_tail(hold.text) if hold.held and not hold.calls else None
                             if dead is not None:
                                 names = [x for x in markup_names(hold.text) if x not in declared]
@@ -7950,6 +8060,7 @@ class Service:
                                           flush=True)
                                     max_new -= len(extra)       # the note is prompt: the reply keeps inside the context
                                     prompt = prompt + seg + extra
+                                    sampling, restore_sampling_pending = base_sampling, False
                                     parser = self.parser_cls(thinking=False, tools=with_history_tools(tools, sampling),
                                                              stream_tools=True, recover=self.tool_call_recovery,
                                                              declared_only=declared_only,
@@ -7964,6 +8075,20 @@ class Service:
                                     continue
                             break
                         if not (wrap or opens) or cancel.is_set():
+                            if not parser_done and not cancel.is_set() and finish not in ("error", "timeout"):
+                                # parser.finish() is where an immediately completed <tool_call> (the usual shape
+                                # when the model stops after it) is released, so the duplicate-call guard has to
+                                # see this flush before the request returns.
+                                flush_evs, guard_hit = guard_events(cut(parser.finish(finish)))
+                                parser_done = True
+                                for ev in flush_evs:
+                                    yield "event", ev
+                                if guard_hit is not None:
+                                    if guard_retry(seg):
+                                        continue
+                                    print("[strata] repeated tool call suppressed at the end of the reply; ending "
+                                          "without sending it", flush=True)
+                                    finish = "length"
                             break
                         # #123: the thinking reached reasoning_budget_tokens.  Close it the way the model would (a
                         # short wrap-up and </think>) and let it answer: the next pass's prompt is this one plus what
@@ -7972,6 +8097,7 @@ class Service:
                         # thinking ended, after the blank line the template puts before a call.
                         if wrap:
                             budget = st["thinking_budget"] = None
+                            sampling, restore_sampling_pending = base_sampling, False
                             if self.call_format == "inkling":
                                 # #273: Inkling 2's thinking is a block of its own.  End it as the model does and open
                                 # the next one, whose kind (text, or a call's tool name) the model writes; a forced
@@ -8146,8 +8272,13 @@ class Service:
                 else:
                     Path(emb).unlink(missing_ok=True)
         if not parser_done:
-            for ev in cut(parser.finish(finish)):
+            flush_evs, guard_hit = guard_events(cut(parser.finish(finish)))
+            for ev in flush_evs:
                 yield "event", ev
+            if guard_hit is not None:
+                print("[strata] repeated tool call suppressed at the end of the reply; ending without sending it",
+                      flush=True)
+                finish = "length"
         for ev in hold.release():                   # no retry (or its reply): the held text goes out as it is
             yield "event", ev
         hold.armed = False

@@ -3,6 +3,7 @@ so every caller and test still reaches them as `serve.server.<name>`."""
 from __future__ import annotations
 
 import collections
+import json
 import os
 import re
 import sys
@@ -310,3 +311,355 @@ def engine_frozen(base: tuple[float, ...], now: tuple[float, ...]) -> bool:
     if len(base) >= 3 and len(now) >= 3 and (now[2] - base[2]) > STALL_FAULTS_EPS:
         return False
     return True
+
+
+# ------------------------------------------------------------------------------------------------
+# Long-horizon agent loop repair (v0.6 IQ3_XXS): history can feed a model its own degenerate thinking and
+# repeated tool calls.  The live guards in server.py only see one response; these helpers clean what a client
+# sends back on the NEXT request, before it is rendered into the prompt.
+
+REASONING_PRUNE_MIN_CHARS = 240     # shorter reasoning is left exactly as it was
+REASONING_PRUNE_TAIL_CHARS = 8192   # only a periodic suffix of this tail is judged (bounded cost)
+REASONING_PRUNE_MAX_PERIOD = 512    # a period longer than this is checked at word level instead
+REASONING_PRUNE_WORD_PERIOD = 200
+REASONING_PRUNE_MIN_CUT = 160       # never trim a short run (e.g. the trailing 9s of "...3999")
+
+
+def _cut_after_one_period(text: str, period: int) -> str:
+    """The prefix plus one copy of the periodic suffix: enough context, none of the loop."""
+    n = len(text)
+    if period < 1 or n < 2 * period:
+        return text
+    run_end = n
+    while run_end - 2 * period >= 0 and text[run_end - 2 * period:run_end - period] == text[run_end - period:run_end]:
+        run_end -= period
+    return text[:run_end].rstrip()
+
+
+def prune_reasoning_loop(text: str) -> str:
+    """Cut an obviously repeated tail from one reasoning_content string.
+
+    This is deliberately conservative: ordinary reasoning is returned byte for byte.  It catches the two shapes
+    seen in the IQ3_XXS loop (a phrase repeated hundreds of times, and a long digit/word strand cycling a short
+    pattern), while leaving a normal long analysis alone.  A repeated *block* (>= one long paragraph) is trimmed
+    after its first copy; a short unit must repeat at least three times.
+    """
+    if not isinstance(text, str) or len(text) < REASONING_PRUNE_MIN_CHARS:
+        return text
+    n = len(text)
+    tail_start = max(0, n - REASONING_PRUNE_TAIL_CHARS)
+    tail = text[tail_start:]
+    m = len(tail)
+
+    # 1) The whole tail is periodic (any phase of an infinite repetition is periodic with the same period).
+    if m >= 2:
+        p = (tail + tail).find(tail, 1, m)
+        if 0 < p <= min(REASONING_PRUNE_MAX_PERIOD, m // 2):
+            # A single very short repeated unit needs at least three copies; two are normal prose.
+            copies = m // p
+            if copies >= 3 or p >= 32:
+                cut = _cut_after_one_period(text, p)
+                if n - len(cut) >= REASONING_PRUNE_MIN_CUT:
+                    return cut
+
+    # 2) A stable prefix followed by a periodic suffix.  Compare only the last period pairs; the cap keeps the
+    #    scan bounded (sum of 2*p for p <= 512).
+    maxp = min(REASONING_PRUNE_MAX_PERIOD, m // 2)
+    for p in range(1, maxp + 1):
+        if tail[-p:] != tail[-2 * p:-p]:
+            continue
+        # count a third copy when the unit is short, so normal doubled words/phrases are not trimmed
+        if 2 * p < 120 and (3 * p > m or tail[-3 * p:-2 * p] != tail[-p:]):
+            continue
+        cut = _cut_after_one_period(text, p)
+        if cut and n - len(cut) >= REASONING_PRUNE_MIN_CUT:
+            return cut
+
+    # 3) Word-level periods catch repeated prose whose whitespace/case is not byte-identical.
+    matches = list(re.finditer(r"\w+|[^\w\s]", text, re.UNICODE))
+    if len(matches) >= 12:
+        toks = [m.group(0).casefold() for m in matches]
+        limit = min(len(toks) // 2, REASONING_PRUNE_WORD_PERIOD)
+        for p in range(1, limit + 1):
+            if toks[-p:] != toks[-2 * p:-p]:
+                continue
+            run_start = len(toks) - p
+            while run_start >= p and toks[run_start - p:run_start] == toks[run_start:run_start + p]:
+                run_start -= p
+            repeats = (len(toks) - run_start) // p
+            unit_chars = matches[min(len(toks) - 1, run_start + p - 1)].end() - matches[run_start].start()
+            if repeats < 3 and not (repeats >= 2 and unit_chars >= 200):
+                continue
+            cut = matches[run_start + p - 1].end()
+            if n - (len(text[:cut].rstrip())) >= REASONING_PRUNE_MIN_CUT:
+                return text[:cut].rstrip()
+    return text
+
+
+def prune_reasoning_history(messages):
+    """Return a copy of `messages` whose assistant reasoning_content has repeated loop tails trimmed."""
+    out = None
+    for i, m in enumerate(messages):
+        if not isinstance(m, dict) or m.get("role") != "assistant":
+            continue
+        for key in ("reasoning_content", "reasoning"):
+            value = m.get(key)
+            if not isinstance(value, str):
+                continue
+            pruned = prune_reasoning_loop(value)
+            if pruned != value:
+                if out is None:
+                    out = list(messages)
+                nm = dict(out[i])
+                nm[key] = pruned
+                out[i] = nm
+    return out if out is not None else messages
+
+
+def _content_text(content) -> str:
+    """Text of a normalized message's content (a string or a list of content parts)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(str(p.get("text", "")) for p in content
+                       if isinstance(p, dict) and p.get("type") in ("text", None))
+    return "" if content is None else str(content)
+
+
+def _canonical_argument_value(value):
+    """Stable, JSON-serializable form of a tool argument value (crlf-normalized strings, sorted object keys)."""
+    if isinstance(value, str):
+        return value.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if isinstance(value, dict):
+        return {str(k): _canonical_argument_value(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, (list, tuple)):
+        return [_canonical_argument_value(v) for v in value]
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value
+
+
+def tool_call_signature(name, arguments) -> str:
+    """Canonical identity of one tool call: equal when name and argument values are equal.
+
+    Argument key order and JSON whitespace do not matter; a JSON string is decoded when possible.  Tool-call ids
+    are deliberately not part of the identity (a client makes a new id for every retry).
+    """
+    if isinstance(arguments, str):
+        raw = arguments.strip()
+        try:
+            val = json.loads(raw) if raw else {}
+        except (TypeError, ValueError):
+            val = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+    else:
+        val = arguments
+    return f"{name}\x1f{json.dumps(_canonical_argument_value(val), ensure_ascii=False, sort_keys=True, separators=(',', ':'))}"
+
+
+def _call_signature(call):
+    if isinstance(call, dict):
+        fn = call.get("function") if isinstance(call.get("function"), dict) else call
+        if isinstance(fn, dict):
+            return tool_call_signature(fn.get("name"), fn.get("arguments"))
+    return tool_call_signature(None, call)
+
+
+def _is_real_user_message(message) -> bool:
+    """A user turn, not a template's tool response or the harness's runtime-context reminder."""
+    if not isinstance(message, dict) or message.get("role") != "user":
+        return False
+    text = _content_text(message.get("content")).strip()
+    if text.startswith("<tool_response>") and text.endswith("</tool_response>"):
+        return False
+    if text.startswith("<system-reminder>") and text.endswith("</system-reminder>"):
+        return False
+    return True
+
+
+def _current_turn_start(messages) -> int:
+    for i in range(len(messages) - 1, -1, -1):
+        if _is_real_user_message(messages[i]):
+            return i
+    return 0
+
+
+def _tool_unit(messages, i):
+    """(start, end, key) for an assistant tool-call message at i and the contiguous tool results after it."""
+    m = messages[i]
+    if not (isinstance(m, dict) and m.get("role") == "assistant" and m.get("tool_calls")):
+        return None
+    calls = m.get("tool_calls")
+    if not isinstance(calls, list) or not calls:
+        return None
+    j = i + 1
+    while j < len(messages) and isinstance(messages[j], dict) and messages[j].get("role") == "tool":
+        j += 1
+    if j == i + 1:
+        return None
+    results = tuple(_content_text(messages[k].get("content")).strip() for k in range(i + 1, j))
+    call_sigs = tuple(_call_signature(c) for c in calls)
+    if len(results) != len(call_sigs):
+        return None
+    return i, j, (call_sigs, results)
+
+
+def collapse_tool_loop_history(messages):
+    """Collapse repeated identical tool-call / tool-result cycles in the current user turn.
+
+    Returns (cleaned_messages, info).  Only a cycle whose *entire* tool call(s) and result text(s) repeat exactly
+    is removed, and only within the current user turn.  Different arguments or different results (real polling,
+    retests after an edit) are left untouched, as are all earlier user turns.
+    """
+    if not isinstance(messages, list):
+        return messages, {"loop_detected": False, "collapsed_tool_cycles": 0}
+    turn_start = _current_turn_start(messages)
+    units = []
+    i = turn_start
+    while i < len(messages):
+        unit = _tool_unit(messages, i)
+        if unit is not None:
+            units.append(unit)
+            i = unit[1]
+        else:
+            i += 1
+    # A loop is a *tight* repetition: the same call+result adjacent, or a short cycle (period 2/3) repeating
+    # back-to-back.  Identical reload/console calls spread across a real repair sequence (edit -> reload -> wait
+    # -> screenshot -> edit -> reload) are normal agent work, not a loop, and must not be collapsed.
+    drop = set()
+    i = 0
+    while i < len(units):
+        matched = False
+        for period in (1, 2, 3):
+            if i + 2 * period > len(units):
+                continue
+            first = [units[k][2] for k in range(i, i + period)]
+            j = i + period
+            copies = 1
+            while j + period <= len(units) and [units[k][2] for k in range(j, j + period)] == first:
+                copies += 1
+                j += period
+            if copies >= 2:
+                drop.update(range(i + period, j))
+                i = j
+                matched = True
+                break
+        if not matched:
+            i += 1
+    info = {"turn_start": turn_start, "collapsed_tool_cycles": len(drop), "loop_detected": bool(drop),
+            "tool_loop_detected": bool(drop)}
+    if drop:
+        gone = set()
+        for idx in drop:
+            start, end, _ = units[idx]
+            gone.update(range(start, end))
+        clean = [m for n, m in enumerate(messages) if n not in gone]
+    else:
+        clean = messages
+
+    # Repeated reasoning across consecutive tool steps is also a loop seed, even when the calls differ.
+    last_reasoning = None
+    seen_heads = set()
+    loop_reasoning = False
+    for m in clean[turn_start:]:
+        if not isinstance(m, dict) or m.get("role") != "assistant":
+            continue
+        text = m.get("reasoning_content") or m.get("reasoning")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        norm = re.sub(r"\s+", " ", text).strip()
+        # The first sentence is the strongest tell: "The user repeated the question." can be followed by a
+        # different file name each step, so a fixed longer prefix would miss it.  With no sentence end, use a
+        # bounded prefix; a repeated long head is the same degenerate pattern.
+        head = re.split(r"(?<=[.!?\u3002\uff01\uff1f])\s*", norm, maxsplit=1)[0].casefold()
+        if len(head) < 24:
+            head = norm[:48].casefold()
+        if (last_reasoning is not None and norm == last_reasoning and len(norm) >= 40) or \
+                (len(head) >= 24 and head in seen_heads):
+            loop_reasoning = True
+        if len(norm) >= 40:
+            last_reasoning = norm
+        if len(head) >= 24:
+            seen_heads.add(head)
+    if loop_reasoning:
+        info["loop_detected"] = True
+    info["reasoning_loop"] = loop_reasoning
+    return clean, info
+
+
+def _drop_stale_turn_reasoning(messages, turn_start):
+    """When a loop was found, keep only the newest assistant thinking and drop earlier loop seeds.
+
+    Model reasoning is not something the tool results depend on; older steps' thinking is what lets a degenerate
+    sentence ("The user repeated the question") be copied into every following step.  The newest thinking is kept
+    (it describes the work just done), and messages before this user turn are left alone.
+    """
+    assistant_with_reasoning = []
+    for i in range(turn_start, len(messages)):
+        m = messages[i]
+        if isinstance(m, dict) and m.get("role") == "assistant" and (
+                isinstance(m.get("reasoning_content"), str) or isinstance(m.get("reasoning"), str)):
+            assistant_with_reasoning.append(i)
+    if len(assistant_with_reasoning) <= 1:
+        return messages, 0
+    keep = assistant_with_reasoning[-1]
+    out = list(messages)
+    dropped = 0
+    for i in assistant_with_reasoning[:-1]:
+        nm = {k: v for k, v in out[i].items() if k not in ("reasoning_content", "reasoning")}
+        out[i] = nm
+        dropped += 1
+    return out, dropped
+
+
+def _tight_tool_loop_detected(messages, turn_start: int) -> bool:
+    """True when the current turn contains an immediately adjacent repeat of the same tool call(s) and results.
+
+    Read-only: only *adjacent* tool units inside the actual message list count, and no message ever leaves the
+    history.  Two identical calls separated by an edit, a wait or any other tool/answer step are normal agent work.
+    """
+    units = []
+    i = turn_start
+    while i < len(messages):
+        unit = _tool_unit(messages, i)
+        if unit is not None:
+            units.append(unit)          # (start, end, (call_sigs, results))
+            i = unit[1]
+        else:
+            i += 1
+    for i in range(len(units)):
+        for period in (1, 2, 3):
+            j = i + period
+            if j + period > len(units):
+                continue
+            first = [units[k][2] for k in range(i, j)]
+            if [units[k][2] for k in range(j, j + period)] != first:
+                continue
+            if all(units[k][0] == units[k - 1][1] for k in range(i + 1, j + period)):
+                return True
+    return False
+
+
+def sanitize_history(messages):
+    """Inspect history before rendering and return it UNCHANGED, plus read-only loop-guard information.
+
+    Never prune reasoning, never collapse/delete tool-call cycles and never rewrite an assistant message.  Earlier
+    versions of this guard did that; removing the model's accumulated geometry/planning reasoning from the current
+    user turn made its spatial and physical understanding worse than before the repetition fix.  The history is the
+    model's working memory: only the *response side* may suppress a call that is repeating an already executed one
+    when a tight loop was actually observed.  All flags here are read-only evidence for that live guard.
+    """
+    info = {"loop_detected": False, "tool_loop_detected": False, "collapsed_tool_cycles": 0,
+            "pruned_reasoning": 0, "dropped_history_reasoning": 0, "executed_signatures": ()}
+    if not isinstance(messages, list):
+        return messages, info
+    turn_start = _current_turn_start(messages)
+    info["turn_start"] = turn_start
+    detected = _tight_tool_loop_detected(messages, turn_start)
+    info["loop_detected"] = detected
+    info["tool_loop_detected"] = detected
+    sigs = []
+    for m in messages[turn_start:]:
+        if isinstance(m, dict) and m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list):
+            sigs.extend(_call_signature(c) for c in m["tool_calls"])
+    info["executed_signatures"] = tuple(dict.fromkeys(sigs))
+    return messages, info
