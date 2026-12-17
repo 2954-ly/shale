@@ -2772,8 +2772,18 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         // SHALE_V08_TP2_PHASE1B_FIX1
         ck(cudaSetDevice(dev0), "tp2 set dev0");
         e0->load(to);
+        // SHALE_V08_TP2_PHASE2D: Rank 0 exclusively owns DFlash2; Rank 1 disables draft & matches window
+        Options to1 = to;
+        if (e0->has_dflash2()) {
+            to1.draft = false;
+            to1.draft_model.clear();
+            to1.window = e0->opt_.window;
+            std::fprintf(stderr,
+                         "strata-poly: [tp2] DFlash2 enabled on Rank 0 only (Rank 1 draft=off, window=%d)\n",
+                         to1.window);
+        }
         ck(cudaSetDevice(dev1), "tp2 set dev1");
-        e1->load(to);
+        e1->load(to1);
         rt->init(dev0, dev1, std::max(16, e0->opt_.window), std::max(4096, e0->opt_.prompt_batch),
                  e0->n_embd_, 16, 2, 16, 32, e0->full_n_ff_exp_, e0->full_n_ff_shexp_, e0->full_n_vocab_, true);
         // Reclaim host down_exps staging buffers once 100% of experts are VRAM-resident
@@ -13242,7 +13252,7 @@ bool Engine::mtp_graph_enabled() {
 int32_t Engine::draft(int32_t token, int i, float* prob) {
     if (next_) return next_->draft(token, i, prob);   // the last card has the draft block
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-    if (tp2_master() && !tp_in_dispatch_) {
+    if (tp2_master() && !tp_in_dispatch_ && !own_blocks()) {
         tp_rt_->next_decode_step_tag();
         int32_t out_tok = 0;
         float out_prob = 0.f;

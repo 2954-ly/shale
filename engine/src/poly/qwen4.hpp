@@ -444,7 +444,9 @@ private:
     bool in_keep_replay_ = false;
 
     // Optional external DFlash2 speculative block drafter (--draft-model / --dflash2)
+    // SHALE_V08_TP2_PHASE2D
     std::unique_ptr<DFlash2Drafter> df2_;
+    void* df2_tp2_head_ = nullptr;  ///< unsharded raw output.weight owned when TP=2 DFlash2 uses full/prefix head
     std::vector<int> df2_tap_slot_;       ///< legacy mode 0: layer_tail hc_mean(r_) tap slot on il == tap_layer
     std::vector<int> df2_head_tap_slot_;  ///< default mode 1: layer_head gr_read(hc_attn) xn_ tap slot on il == tap_layer + 1
     int df2_tap_mode_ = 1;                ///< STRATA_DF2_TAP_MODE: 1 = gr_read(hc_attn) at il+1 (default), 0 = hc_mean(r_) at il

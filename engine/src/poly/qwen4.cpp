@@ -122,6 +122,7 @@ Qwen4::~Qwen4() {
 #endif
     if (ev_df2_tap_) cudaEventDestroy((cudaEvent_t) ev_df2_tap_);
     df2_.reset();
+    if (df2_tp2_head_) { cudaFree(df2_tp2_head_); df2_tp2_head_ = nullptr; }
     basinkv_.reset();
     if (ple_stream_) cudaStreamSynchronize(cs(ple_stream_));
     if (ev_ple_) cudaEventDestroy((cudaEvent_t) ev_ple_);
@@ -626,9 +627,11 @@ void Qwen4::load_drafter() {
     }
 }
 
+// SHALE_V08_TP2_PHASE2D: TP=2 Rank 0 exclusive DFlash2 (0 NVLink draft comms)
 void Qwen4::load_block_drafter() {
     if (opt_.draft_model.empty() || !opt_.draft || opt_.window <= 1 || dg_) return;
-    if (split_ || opt_.batch > 0) {
+    if (tp2() && tp_rank_ == 1) return;
+    if ((split_ && !tp2()) || opt_.batch > 0) {
         std::fprintf(stderr, "strata-poly: DFlash2 drafter disabled (%s)\n",
                      split_ ? "--layer-split is active" : "--batch > 0 is active");
         return;
@@ -688,8 +691,41 @@ void Qwen4::load_block_drafter() {
     }
     // Without --draft-vocab-file, slice output_.p in-place to the first head_rows tokens (zero extra head VRAM);
     // with --draft-vocab-file, bind against full n_vocab_ and gather the selected shortlist rows on GPU.
-    if (!d->bind_head(output_.p, output_.type, head_rows, dv_ids, err, output_.scale))
-        throw std::runtime_error("failed to bind DFlash2 LM head: " + err);
+    // Under TP=2, Rank 0 output_.p is both vocab-sharded and Arch-5A SoA-repacked, so stage raw GGUF rows instead.
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && defined(STRATA_POLY_GDN_MMA)
+    if (tp2()) {
+        const TensorInfo* hsrc = gg_->find("output.weight");
+        if (!hsrc) hsrc = gg_->find("token_embd.weight");
+        if (!hsrc) throw std::runtime_error("qwen4: missing output.weight for TP=2 DFlash2");
+        const size_t rb = shale::tp2::quant_row_bytes(hsrc->type, n_embd_);
+        const int64_t up_rows = !dv_ids.empty() ? (int64_t) n_vocab_ : head_rows;
+        const size_t up_bytes = (size_t) up_rows * rb;
+        void* d_full_head = nullptr;
+        ck(cudaMalloc(&d_full_head, up_bytes), "TP2 DFlash2 full head alloc");
+        ck(cudaMemcpy(d_full_head, home(*hsrc).data(*hsrc), up_bytes, cudaMemcpyHostToDevice),
+           "TP2 DFlash2 full head h2d");
+        const bool ok_h = d->bind_head(d_full_head, hsrc->type, head_rows, dv_ids, err, output_.scale);
+        if (!ok_h) {
+            cudaFree(d_full_head);
+            throw std::runtime_error("failed to bind DFlash2 LM head: " + err);
+        }
+        if (d->uses_own_head()) {
+            ck(cudaDeviceSynchronize(), "TP2 DFlash2 head gather sync");
+            cudaFree(d_full_head);
+        } else {
+            df2_tp2_head_ = d_full_head;
+        }
+        std::fprintf(stderr,
+                     "strata-poly: [tp2] DFlash2 Rank-0 head bound from raw GGUF (type=%u, rows=%lld, active=%lld, own_head=%d, quant=%s, vram=%.1f MiB)\n",
+                     (unsigned) hsrc->type, (long long) up_rows, (long long) active_head_rows,
+                     d->uses_own_head() ? 1 : 0, d->weight_quant_name(),
+                     (double) d->vram_bytes() / 1048576.0);
+    } else
+#endif
+    {
+        if (!d->bind_head(output_.p, output_.type, head_rows, dv_ids, err, output_.scale))
+            throw std::runtime_error("failed to bind DFlash2 LM head: " + err);
+    }
 
     opt_.window = std::min(opt_.window, d->block_size());
     const int max_d = std::max(1, std::min(d->block_size() - 1, opt_.window - 1));
@@ -698,6 +734,10 @@ void Qwen4::load_block_drafter() {
         throw std::runtime_error("failed to prepare DFlash2 graphs: " + err);
 
     df2_tap_mode_ = qwen4_df2_tap_mode();
+    if (tp2() && df2_tap_mode_ == 0) {
+        std::fprintf(stderr, "strata-poly: [tp2] forcing STRATA_DF2_TAP_MODE=1 for HC_SPLIT compatibility\n");
+        df2_tap_mode_ = 1;
+    }
     df2_tap_slot_.assign((size_t) n_layer_, -1);
     df2_head_tap_slot_.assign((size_t) n_layer_, -1);
     const auto& taps = d->tap_layers();

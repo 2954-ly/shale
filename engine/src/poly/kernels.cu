@@ -7670,7 +7670,12 @@ static void tp2_cublas_f16tc_exec(cublasHandle_t h, cudaStream_t stream,
                 tag);
         return;
     }
-    if (!y_is_f16 && (acc_mask & 2)) {
+    // SHALE_V08_TP2_PHASE2D: env-tunable min n_out for FP16-acc temp+u4 path (default 0 = Phase 2C exact)
+    static const int f16acc_min_n = [] {
+        const char* v = std::getenv("STRATA_PF_F16ACC_MIN_N");
+        return (v != nullptr && v[0] != '\0') ? std::max(0, std::atoi(v)) : 0;
+    }();
+    if (!y_is_f16 && (acc_mask & 2) && n_out >= f16acc_min_n) {
         const size_t n_elems = (size_t) n_out * (size_t) rows;
         __half* tmp = tp2_f16acc_scratch(n_elems);
         if (tmp) {
