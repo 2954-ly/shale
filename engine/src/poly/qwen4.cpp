@@ -1557,12 +1557,19 @@ bool gemm_f16w_f16tc_sm75(void* blas, const void* w_f16_buf, const float* x_f32,
                           bool y_is_f16 = false);
 // SHALE_V08_TP2_PHASE2G_STEP3
 void swiglu_clamp_f16_io(const void* g_f16, const void* u_f16, void* out_f16, int n, float limit, void* stream);
+// SHALE_V08_TP2_PHASE2I_STEP2
+void q4_gr_silu_i8m_inj4_f16(const void* lo_f16, const float* inj_part, void* lo_i8m, float* inject,
+                             int hc_lr, int hc, int rows, void* stream);
+bool q4_gr_up_gate_mean_i8m_sm75_canon(const void* w_up, const void* lo_i8m, const void* xn,
+                                       float* mixed, void* mixed_f16,
+                                       int n_embd, int hc, int hc_lr, int rows, void* stream);
 
 void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
                       const void* first_i8m, bool xn_is_f16, bool need_mixed_i8m, bool skip_mixed_f32) {
     // SHALE_V08_TP2_PHASE2I_STEP1: consume external direct-FP16 target once (guaranteed zero leak across fallback paths)
     void* const ext_gr_f16 = std::exchange(tp_gr_mixed_f16_dst_, nullptr);
     const bool ext_gr_skip_f32 = std::exchange(tp_gr_skip_f32_, false);
+    const bool ext_gr_canon_f32 = std::exchange(tp_gr_canon_f32_, false);
     tp_gr_mixed_f16_written_ = false;
     auto needs_q8 = [&](const Dev& d) {
         return d.p && d.type != kTypeF32 && d.type != kTypeBF16 &&
@@ -1664,8 +1671,20 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
             q4_q8_soa_dequant_rows_f16(w.down_inject.p, w.down_inject.n_in, w.down_inject.n_out,
                                        0, hc_lr_, reinterpret_cast<uint16_t*>(tc_base), st_);
         }
-        gemm_f16w_f16tc_sm75(blas_, w_f16_ptr, gr_xn_, gr_lo_, gr_xn_, true, hc_dim_, hc_lr_, n);
-        q4_gr_silu_i8m_inj4(gr_lo_, gr_lo_inj_, mqx_, out_inj, hc_lr_, hc_, n, st_);
+#if !defined(STRATA_USE_HIP)
+        static const bool tp2_gr_lo_f16_env = [] {
+            const char* v = std::getenv("STRATA_TP2_GR_LO_F16");
+            return !(v != nullptr && v[0] != '\0' && std::atoi(v) == 0);
+        }();
+        if (tp2() && tp2_gr_lo_f16_env && want_fused_up) {
+            gemm_f16w_f16tc_sm75(blas_, w_f16_ptr, gr_xn_, gr_lo_, gr_xn_, true, hc_dim_, hc_lr_, n, /*y_is_f16=*/true);
+            q4_gr_silu_i8m_inj4_f16(gr_lo_, gr_lo_inj_, mqx_, out_inj, hc_lr_, hc_, n, st_);
+        } else
+#endif
+        {
+            gemm_f16w_f16tc_sm75(blas_, w_f16_ptr, gr_xn_, gr_lo_, gr_xn_, true, hc_dim_, hc_lr_, n);
+            q4_gr_silu_i8m_inj4(gr_lo_, gr_lo_inj_, mqx_, out_inj, hc_lr_, hc_, n, st_);
+        }
         down_done = true;
     }
     if (!down_done)
@@ -1715,8 +1734,12 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
                                            : nullptr);
         const bool write_f32 = ext_gr_f16 ? !ext_gr_skip_f32
                                           : !(skip_mixed_f32 && !fuse_gm_i8m && mixed_f16 != nullptr && !opt_.dump);
-        if (q4_gr_up_gate_mean_i8m_sm75(w.up.p, lo_i8m, gr_xn_, out_mixed, fuse_gm_i8m ? mq_ : nullptr,
-                                        n_embd_, hc_, hc_lr_, n, st_, mixed_f16, xn_is_f16, write_f32)) {
+        const bool gm_ok = (ext_gr_f16 && ext_gr_canon_f32 && write_f32 && xn_is_f16 && !fuse_gm_i8m)
+                               ? q4_gr_up_gate_mean_i8m_sm75_canon(w.up.p, lo_i8m, gr_xn_, out_mixed, mixed_f16,
+                                                                   n_embd_, hc_, hc_lr_, n, st_)
+                               : q4_gr_up_gate_mean_i8m_sm75(w.up.p, lo_i8m, gr_xn_, out_mixed, fuse_gm_i8m ? mq_ : nullptr,
+                                                             n_embd_, hc_, hc_lr_, n, st_, mixed_f16, xn_is_f16, write_f32);
+        if (gm_ok) {
             if (ext_gr_f16) tp_gr_mixed_f16_written_ = true;
             if (fuse_gm_i8m) {
                 mq_i8m_x_ = xn_;
@@ -4615,13 +4638,6 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
         } else
 #endif
         tp2_prefill_rs_half(ao_, hc_n_eff, n_embd_, ao_f16, hc_m0);
-        tp_hc_split_now_ = true;
-        float* r_own = r_ + (size_t) hc_r0 * (size_t) hc_dim_;
-        float* xn_own = xn_ + (size_t) hc_r0 * (size_t) n_embd_;
-        float* ia_own = gr_inj_attn_ + (size_t) hc_r0 * (size_t) hc_;
-        float* if_own = gr_inj_ffn_ + (size_t) hc_r0 * (size_t) hc_;
-        gr_read_after_write(B.hc_ffn, r_own, ao_own, ia_own, xn_own, nullptr, if_own, hc_mid, false, false, ao_f16);
-        tp_hc_split_now_ = false;
         want_fo_f16_ = false;
         fo_is_f16_ = false;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
@@ -4665,12 +4681,30 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
         size_t ag_f16_off = 0;
         void* const ag_f16 = xh_f16_buf((size_t) hc_n_eff * (size_t) n_embd_ * 2u, 0, &ag_f16_off);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        static const bool tp2_gr_canon_f16_env = [] {
+            const char* v = std::getenv("STRATA_TP2_GR_DIRECT_F16");
+            return !(v != nullptr && v[0] != '\0' && std::atoi(v) == 0);
+        }();
         const int amode_ag = tp2_async_nvlink_mode();
         const bool can_ov_ag = amode_ag > 0 && tp_rt_ && hc_half_active_ && want_fo_f16_ && ag_f16 != nullptr &&
                                !moe_sum_later(n) && il < n_layer_ && L.moe && L.sh_gate.p && L.sh_up.p && L.sh_down.p &&
                                L.sh_gate.scale == 1.0f && L.sh_up.scale == 1.0f && L.sh_down.scale == 1.0f &&
                                can_fp16tc_prompt(L.sh_gate, hc_mid) && can_fp16tc_prompt(L.sh_up, hc_mid) &&
                                can_fp16tc_prompt(L.sh_down, hc_mid);
+        if (tp2_gr_canon_f16_env && can_ov_ag) {
+            tp_gr_mixed_f16_dst_ = reinterpret_cast<uint16_t*>(ag_f16) + (size_t) hc_r0 * (size_t) n_embd_;
+            tp_gr_skip_f32_ = false;
+            tp_gr_canon_f32_ = true;
+        }
+#endif
+        tp_hc_split_now_ = true;
+        float* r_own = r_ + (size_t) hc_r0 * (size_t) hc_dim_;
+        float* xn_own = xn_ + (size_t) hc_r0 * (size_t) n_embd_;
+        float* ia_own = gr_inj_attn_ + (size_t) hc_r0 * (size_t) hc_;
+        float* if_own = gr_inj_ffn_ + (size_t) hc_r0 * (size_t) hc_;
+        gr_read_after_write(B.hc_ffn, r_own, ao_own, ia_own, xn_own, nullptr, if_own, hc_mid, false, false, ao_f16);
+        tp_hc_split_now_ = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
         if (can_ov_ag) {
             const int peer_r0 = (tp_rank_ == 0) ? hc_mid : 0;
             const int own_m = (tp_rank_ == 0) ? hc_mid : (n - hc_mid);
@@ -4679,7 +4713,10 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
             uint16_t* const ag_peer = ag16 + (size_t) peer_r0 * (size_t) n_embd_;
             const size_t half_u4 = (size_t) hc_mid * (size_t) n_embd_ * sizeof(uint16_t) / 16u;
             const uint32_t ag_seq = ++tp_pf_seq_;
-            tp_rt_->prefill_ag_pack_local_and_push_async(tp_rank_, xn_own, ag_own, half_u4, ag_seq, cs(st_), amode_ag);
+            if (tp_gr_mixed_f16_written_)
+                tp_rt_->prefill_f16_push_async(tp_rank_, ag_own, half_u4, ag_seq, cs(st_), amode_ag);
+            else
+                tp_rt_->prefill_ag_pack_local_and_push_async(tp_rank_, xn_own, ag_own, half_u4, ag_seq, cs(st_), amode_ag);
             uint16_t* const g_own  = reinterpret_cast<uint16_t*>(g_)  + (size_t) hc_r0 * (size_t) n_ff_shexp_;
             uint16_t* const u_own  = reinterpret_cast<uint16_t*>(u_)  + (size_t) hc_r0 * (size_t) n_ff_shexp_;
             uint16_t* const h_own  = reinterpret_cast<uint16_t*>(h_)  + (size_t) hc_r0 * (size_t) n_ff_shexp_;

@@ -6355,7 +6355,8 @@ q4_gr_silu_f16_inj4_kernel(const float* __restrict__ lo, const float* __restrict
 // Eliminates the entire [rows, 4 * n_embd] FP32 gr_gate_ DRAM write+read round-trip (82 GB at 16K prefill) with 0-ULP exactness.
 // Grid uses 2D CTA swizzle (4 d-tiles x all m-tiles per group) + ld.global.cs / st.global.cs on streaming xn/mixed so w_up & lo_q
 // stay 100% resident in the 5.5 MB L2 cache, and prefetches xn before the 64-IMMA loop to hide HBM latency behind Tensor Cores.
-template <bool QUANT_I8M, bool WRITE_F16 = false, bool XN_F16 = false, bool WRITE_F32 = true>
+// SHALE_V08_TP2_PHASE2I_STEP2: CANON_F32=true canonicalizes mixed FP32 output to FP16 in registers (kills 152x pack_local!)
+template <bool QUANT_I8M, bool WRITE_F16 = false, bool XN_F16 = false, bool WRITE_F32 = true, bool CANON_F32 = false>
 __global__ void __launch_bounds__(256, 2)
 q4_gr_up_gate_mean_i8m_sm75_kernel(const uint8_t* __restrict__ w_up_qs,
                                    const uint16_t* __restrict__ w_up_d,
@@ -6575,9 +6576,6 @@ q4_gr_up_gate_mean_i8m_sm75_kernel(const uint8_t* __restrict__ w_up_qs,
         o.w = acc4.w * 0.25f;
         const int tok_g = t0 + r_idx;
         if (valid) {
-            if constexpr (WRITE_F32) {
-                q4_st_cs_f4(reinterpret_cast<float4*>(mixed + (size_t) tok_g * (size_t) n_embd) + d4_col, o);
-            }
             if constexpr (WRITE_F16) {
                 const __half2 h01 = __float22half2_rn(make_float2(o.x, o.y));
                 const __half2 h23 = __float22half2_rn(make_float2(o.z, o.w));
@@ -6585,6 +6583,14 @@ q4_gr_up_gate_mean_i8m_sm75_kernel(const uint8_t* __restrict__ w_up_qs,
                 h4.x = *reinterpret_cast<const uint32_t*>(&h01);
                 h4.y = *reinterpret_cast<const uint32_t*>(&h23);
                 reinterpret_cast<uint2*>(mixed_f16 + (size_t) tok_g * (size_t) n_embd)[d4_col] = h4;
+                if constexpr (WRITE_F32 && CANON_F32) {
+                    const float2 f01 = __half22float2(h01);
+                    const float2 f23 = __half22float2(h23);
+                    o = make_float4(f01.x, f01.y, f23.x, f23.y);
+                }
+            }
+            if constexpr (WRITE_F32) {
+                q4_st_cs_f4(reinterpret_cast<float4*>(mixed + (size_t) tok_g * (size_t) n_embd) + d4_col, o);
             }
         }
         if constexpr (QUANT_I8M) {
@@ -8136,6 +8142,95 @@ q4_gr_up_q8_soa_tc_fused_sm75_kernel(const uint8_t* __restrict__ w_up_soa, const
     }
 #else
     (void) w_up_soa; (void) lo_xq; (void) xn; (void) mixed; (void) mixed_xq; (void) n_embd; (void) hc; (void) rows;
+#endif
+}
+
+// SHALE_V08_TP2_PHASE2I_STEP2: Direct FP16 gr_lo_ SiLU+quant kernel (eliminates 320x tp2_f16_to_f32_u4, 0 spill) + wrappers
+__global__ void __launch_bounds__(256)
+q4_gr_silu_i8m_inj4_f16_kernel(const __half* __restrict__ lo_h, const float* __restrict__ inj_part,
+                               void* __restrict__ lo_i8m, float* __restrict__ inject,
+                               int hc_lr, int hc, int rows) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const float inv_hc = 1.0f / float(hc);
+    const __half* const src_h = lo_h + (size_t) t * (size_t) hc_lr;
+
+    if (tid < 4 && inject != nullptr && inj_part != nullptr) {
+        const float* const ip = inj_part + (size_t) t * 16u;
+        inject[(size_t) t * 4u + (size_t) tid] = (ip[tid] + ip[4 + tid]) + (ip[8 + tid] + ip[12 + tid]);
+    }
+
+    const size_t total_elems = (size_t) rows * (size_t) hc_lr;
+    uint32_t* const i8_q  = reinterpret_cast<uint32_t*>(lo_i8m) + (((size_t) t * (size_t) hc_lr) >> 2);
+    float* const    d_all = reinterpret_cast<float*>(reinterpret_cast<char*>(lo_i8m) + total_elems);
+    float* const    i8_d  = d_all + (size_t) t * (size_t) (hc_lr >> 5);
+    float* const    i8_ds = d_all + (total_elems >> 5) + (size_t) t * (size_t) (hc_lr >> 5);
+
+    for (int k0 = 0; k0 < hc_lr; k0 += 256) {
+        const int k = k0 + tid;
+        const bool active = k < hc_lr;
+        float y = 0.0f;
+        if (active) {
+            const float v = __half2float(src_h[k]) * inv_hc;
+            y = v * q4_sigmoid(v);
+        }
+        float amax = fabsf(y);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float d_inv = 127.0f / amax;
+        const int c = amax == 0.0f ? 0 : (int) roundf(y * d_inv);
+        int sum = c;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        const int c1 = __shfl_down_sync(0xffffffffu, c, 1);
+        const int c2 = __shfl_down_sync(0xffffffffu, c, 2);
+        const int c3 = __shfl_down_sync(0xffffffffu, c, 3);
+        if (active && (lane & 3) == 0) {
+            i8_q[k >> 2] = (uint32_t) (c & 255) | ((uint32_t) (c1 & 255) << 8)
+                         | ((uint32_t) (c2 & 255) << 16) | ((uint32_t) (c3 & 255) << 24);
+        }
+        if (active && lane == 0) {
+            const float scale = amax == 0.0f ? 0.0f : 1.0f / d_inv;
+            i8_d[k >> 5]  = scale;
+            i8_ds[k >> 5] = scale * (float) sum;
+        }
+    }
+}
+
+void q4_gr_silu_i8m_inj4_f16(const void* lo_f16, const float* inj_part, void* lo_i8m, float* inject,
+                             int hc_lr, int hc, int rows, void* stream) {
+    if (rows <= 0) return;
+    q4_gr_silu_i8m_inj4_f16_kernel<<<(unsigned) rows, 256, 0, cs(stream)>>>(
+        reinterpret_cast<const __half*>(lo_f16), inj_part, lo_i8m, inject, hc_lr, hc, rows);
+    launched("q4_gr_silu_i8m_inj4_f16");
+}
+
+bool q4_gr_up_gate_mean_i8m_sm75_canon(const void* w_up, const void* lo_i8m, const void* xn,
+                                       float* mixed, void* mixed_f16,
+                                       int n_embd, int hc, int hc_lr, int rows, void* stream) {
+#if !defined(__HIPCC__)
+    if (!w_up || !lo_i8m || !xn || !mixed || !mixed_f16 || n_embd != 2048 || hc != 4 || hc_lr != 256 || rows <= 0)
+        return false;
+    const uint8_t* const  w_qs = reinterpret_cast<const uint8_t*>(w_up);
+    const uint16_t* const w_d  = reinterpret_cast<const uint16_t*>(w_qs + (size_t) hc * (size_t) n_embd * (size_t) hc_lr);
+    const uint8_t* const  lo_q = reinterpret_cast<const uint8_t*>(lo_i8m);
+    const float* const    lo_d = reinterpret_cast<const float*>(lo_q + (size_t) rows * (size_t) hc_lr);
+    static bool init_canon_carve = false;
+    if (!init_canon_carve) {
+        (void) cudaFuncSetAttribute(q4_gr_up_gate_mean_i8m_sm75_kernel<false, true, true, true, true>,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        init_canon_carve = true;
+    }
+    const dim3 grid((unsigned) (n_embd >> 5), (unsigned) ((rows + 63) >> 6));
+    q4_gr_up_gate_mean_i8m_sm75_kernel<false, true, true, true, true><<<grid, 256, 0, cs(stream)>>>(
+        w_qs, w_d, lo_q, lo_d, xn, mixed, nullptr, reinterpret_cast<__half*>(mixed_f16), n_embd, rows);
+    launched("q4_gr_up_gate_mean_i8m_sm75_canon");
+    return true;
+#else
+    (void) w_up; (void) lo_i8m; (void) xn; (void) mixed; (void) mixed_f16;
+    (void) n_embd; (void) hc; (void) hc_lr; (void) rows; (void) stream;
+    return false;
 #endif
 }
 

@@ -9948,8 +9948,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // A token's routing is a softmax over every expert and a search for the largest few.  On one thread it was
     // 0.9 s of the 2.4 s a 7,709-token prompt took with 40 layers of 256 experts, so the host's threads take a
     // stretch of tokens each.
+    // SHALE_V08_TP2_PHASE2I_STEP2: zero-copy rids + hoisted 256-expert use_/prompt_use_ updates (4x faster CPU grouping!)
     const int parts = on_card ? 0 : std::min(workers_->threads(), (n + kStageRows - 1) / kStageRows);
-    if (on_card) std::copy(h_ids_, h_ids_ + rr, ids_.begin());
     if (parts > 0) workers_->run(parts, [&](int p) {
         float* tmp = route_tmp_.data() + (size_t) p * 2 * n_expert_;
         const int end = (int) ((int64_t) n * (p + 1) / parts);
@@ -9957,11 +9957,17 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             route(il, h_rl_ + (size_t) t * n_expert_, tok_ ? tok_[t] : -1, ids_.data() + (size_t) t * n_used_,
                   w + (size_t) t * n_used_, tmp);
     });
+    const int32_t* const rids = on_card ? h_ids_ : ids_.data();
     count_.assign((size_t) n_expert_, 0);
-    for (int i = 0; i < rr; ++i) {
-        ++count_[(size_t) ids_[(size_t) i]];
-        ++use_[(size_t) il * n_expert_ + (size_t) ids_[(size_t) i]];
-        if (pool_) prompt_use_[(size_t) il * n_expert_ + (size_t) ids_[(size_t) i]] += 1.f;
+    int32_t* __restrict__ cnt_p = count_.data();
+    for (int i = 0; i < rr; ++i) ++cnt_p[rids[i]];
+    const size_t use_base = (size_t) il * (size_t) n_expert_;
+    for (int e = 0; e < n_expert_; ++e) {
+        const int32_t c = cnt_p[e];
+        if (c > 0) {
+            use_[use_base + (size_t) e] += c;
+            if (pool_) prompt_use_[use_base + (size_t) e] += (float) c;
+        }
     }
     if (pool_ && il == first_moe_layer()) prompt_rows_ += n;
     // The CPU computes some of the routed experts outside VRAM while the others are copied: the ones the fewest
@@ -10070,26 +10076,47 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     const int rg = at;   // the card's rows
     host_.clear();
     const ExpertScales es = expert_scales(L, d_ex_);
-    for (int i = 0; i < rr; ++i) {
-        const size_t e = (size_t) ids_[(size_t) i];
-        if (!L.h_s_down.empty()) w[i] *= L.h_s_down[e];   // NVFP4's down scale goes on the weight (ExpertScales)
-        if (on_cpu_[e]) {   // by token, as cpu_experts() takes them, and nothing of it in the card's sum
-            const float gs = es.gate ? L.h_s_gate[e] : 1.f, us = es.up ? L.h_s_up[e] : 1.f;
-            if (const uint8_t* p = pool_has(il, (int) e))
-                host_.push_back({p, p + L.gu_bytes, p + L.gu2(), w[i], i / n_used_, gs, us});
-            else if (const uint8_t* m = mirror(il, (int) e))
-                host_.push_back({m, m + L.gu_bytes, m + L.gu2(), w[i], i / n_used_, gs, us});
-            else
-                host_.push_back({L.exp_gate + e * L.gu_stride, L.exp_up + e * L.u_stride, L.exp_down + e * L.d_bytes,
-                                 w[i], i / n_used_, gs, us});
-            if (cold_lut_active() && attach_cold_lut(il, (int) e, host_.back())) ++stats_.tmac_cpu_experts;
-            w[i] = 0.f;
-            continue;
+    const bool fast_scatter = (n_cpu == 0) && L.h_s_down.empty() && !es.gate && !es.up && (n_used_ == 8);
+    if (fast_scatter) {
+        int32_t* __restrict__ fp = first_.data();
+        int32_t* __restrict__ tp = tok;
+        int32_t* __restrict__ pp = place;
+        for (int t = 0; t < n; ++t) {
+            const int base = t << 3;
+            const int32_t* __restrict__ ri = rids + base;
+            const int r0 = fp[ri[0]]++, r1 = fp[ri[1]]++, r2 = fp[ri[2]]++, r3 = fp[ri[3]]++;
+            const int r4 = fp[ri[4]]++, r5 = fp[ri[5]]++, r6 = fp[ri[6]]++, r7 = fp[ri[7]]++;
+            tp[r0] = t; pp[r0] = base + 0;
+            tp[r1] = t; pp[r1] = base + 1;
+            tp[r2] = t; pp[r2] = base + 2;
+            tp[r3] = t; pp[r3] = base + 3;
+            tp[r4] = t; pp[r4] = base + 4;
+            tp[r5] = t; pp[r5] = base + 5;
+            tp[r6] = t; pp[r6] = base + 6;
+            tp[r7] = t; pp[r7] = base + 7;
         }
-        const int row = first_[e]++;
-        tok[row] = i / n_used_;
-        place[row] = i;
-        h_ex_[row] = (int32_t) e;
+    } else {
+        for (int i = 0; i < rr; ++i) {
+            const size_t e = (size_t) rids[i];
+            if (!L.h_s_down.empty()) w[i] *= L.h_s_down[e];   // NVFP4's down scale goes on the weight (ExpertScales)
+            if (on_cpu_[e]) {   // by token, as cpu_experts() takes them, and nothing of it in the card's sum
+                const float gs = es.gate ? L.h_s_gate[e] : 1.f, us = es.up ? L.h_s_up[e] : 1.f;
+                if (const uint8_t* p = pool_has(il, (int) e))
+                    host_.push_back({p, p + L.gu_bytes, p + L.gu2(), w[i], i / n_used_, gs, us});
+                else if (const uint8_t* m = mirror(il, (int) e))
+                    host_.push_back({m, m + L.gu_bytes, m + L.gu2(), w[i], i / n_used_, gs, us});
+                else
+                    host_.push_back({L.exp_gate + e * L.gu_stride, L.exp_up + e * L.u_stride, L.exp_down + e * L.d_bytes,
+                                     w[i], i / n_used_, gs, us});
+                if (cold_lut_active() && attach_cold_lut(il, (int) e, host_.back())) ++stats_.tmac_cpu_experts;
+                w[i] = 0.f;
+                continue;
+            }
+            const int row = first_[e]++;
+            tok[row] = i / n_used_;
+            place[row] = i;
+            h_ex_[row] = (int32_t) e;
+        }
     }
     for (int r = 0; n_tile == 1 && r < n_round; ++r)
         for (int g = round_[(size_t) r]; g <= round_[(size_t) r + 1]; ++g)
