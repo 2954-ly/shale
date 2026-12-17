@@ -1280,10 +1280,11 @@ void launch_dense_soa_typed_m(const void* w_soa, const Q81Block* x, float* y,
     }
 
     // SHALE_V08_TP2_PHASE2G_STEP3: STRATA_DENSE_TP2_SK4=1 (64-tile wo -> 64-CTA splitk4w vs 16-CTA smem64); =2 also 128/192 at M=8
+    // SHALE_V08_TP2_PHASE2G_STEP4: default 0 (proven Step 3 winner)
     static const int tp2_sk4_mode = [] {
         const char* v = std::getenv("STRATA_DENSE_TP2_SK4");
         if (v && v[0] != '\0') return std::atoi(v);
-        return 1;
+        return 0;
     }();
     if (v05 && tp2_sk4_mode >= 1 && n_sb >= 4 && n_sb <= 8 &&
         ((n_tiles == 64) || (tp2_sk4_mode >= 2 && NCOLS == 8 && n_tiles >= 128 && n_tiles <= 256))) {

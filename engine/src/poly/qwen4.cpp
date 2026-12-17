@@ -2182,7 +2182,23 @@ void Qwen4::gdn(Block& B, int n) {
     float* proj = proj_;
     float* z = z_;
     if (B.wqkv_gate.p) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        // SHALE_V08_TP2_PHASE2G_STEP4: complete peer half of B.wqkv_gate after hc_attn AG overlap
+        const bool wqkv_own_done = std::exchange(gdn_wqkv_own_done_, false);
+        bool wqkv_split_ok = false;
+        if (wqkv_own_done && want_qkv_gate_f16 && gdn_ag_f16_ && n >= 1024) {
+            const int n_eff = (n + 1) & ~1;
+            const int m0 = n_eff >> 1;
+            const int peer_r0 = (tp_rank_ == 0) ? m0 : 0;
+            const int peer_m  = (tp_rank_ == 0) ? (n - m0) : m0;
+            const uint16_t* const ag_peer = reinterpret_cast<const uint16_t*>(gdn_ag_f16_) + (size_t) peer_r0 * (size_t) n_embd_;
+            uint16_t* const qkv_peer = reinterpret_cast<uint16_t*>(qkv_gate_) + (size_t) peer_r0 * (size_t) B.wqkv_gate.n_out;
+            wqkv_split_ok = try_lin_fp16tc_f16x(B.wqkv_gate, ag_peer, qkv_peer, peer_m);
+        }
+        if (wqkv_split_ok || (want_qkv_gate_f16 && try_lin_fp16tc(B.wqkv_gate, xn_, qkv_gate_, n, true))) {
+#else
         if (want_qkv_gate_f16 && try_lin_fp16tc(B.wqkv_gate, xn_, qkv_gate_, n, true)) {
+#endif
             qkv_gate_is_f16 = true;
             proj = qkv_gate_;
             z = reinterpret_cast<float*>(reinterpret_cast<uint16_t*>(qkv_gate_) + conv_dim_);
@@ -4328,11 +4344,13 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     }
     const int hc_mid = (tp_rank_ == 0) ? hc_m0 : (hc_n_eff - hc_m0);
     const int hc_r0 = (tp_rank_ == 0) ? 0 : hc_m0;
-    hc_half_active_ = hc_half && ((n & 1) == 0) && (n >= 1024) && (tp2_hc_r0_pct == 50);
+    hc_half_active_ = hc_half && (n >= 1024) && (tp2_hc_r0_pct == 50);
     ao_rs_pushed_seq_ = 0u;
     fo_rs_pushed_seq_ = 0u;
     sh_own_done_ = false;
     sh_ag_f16_ = nullptr;
+    gdn_wqkv_own_done_ = false;
+    gdn_ag_f16_ = nullptr;
     const bool deferred = gr_deferred_write_;
     gr_deferred_write_ = false;
     const bool deferred_fo_f16 = std::exchange(gr_deferred_fo_f16_, false);
@@ -4406,8 +4424,34 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
         else gr_read(B.hc_attn, r_own, xn_own, nullptr, ia_own, hc_mid, false, false);
         tp_hc_split_now_ = false;
         size_t ag_f16_off = 0;
-        void* const ag_f16 = ((n & 1) == 0) ? xh_f16_buf((size_t) n * (size_t) n_embd_ * 2u, 0, &ag_f16_off) : nullptr;
+        void* const ag_f16 = xh_f16_buf((size_t) hc_n_eff * (size_t) n_embd_ * 2u, 0, &ag_f16_off);
         const bool skip_ag_f32 = tp2_ag_skip_f32_env && skip_attn_f32 && (ag_f16 != nullptr);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && defined(STRATA_POLY_GDN_MMA)
+        const int amode_attn = tp2_async_nvlink_mode();
+        const bool can_ov_attn_ag = amode_attn > 0 && tp_rt_ && hc_half_active_ && skip_ag_f32 && B.gdn &&
+                                    !rows_of_ && !recording_ && !snap_bits_ && !opt_.dump &&
+                                    B.wqkv_gate.p && B.wqkv_gate.scale == 1.0f && s_dim_ == 128 &&
+                                    (pf_m13_opt_mask() & 8) && (pf_m8_opt_mask() & 1) &&
+                                    gdn_mma_.enabled() && (qwen4_pf_m5_opt_mask() & 4) &&
+                                    gdn_mma_available(s_dim_, v_heads_, k_heads_) &&
+                                    can_fp16tc_prompt(B.wqkv_gate, n);
+        if (can_ov_attn_ag) {
+            const int peer_r0 = (tp_rank_ == 0) ? hc_m0 : 0;
+            const int own_m = (tp_rank_ == 0) ? hc_m0 : (n - hc_m0);
+            uint16_t* const ag16 = reinterpret_cast<uint16_t*>(ag_f16);
+            uint16_t* const ag_own  = ag16 + (size_t) hc_r0   * (size_t) n_embd_;
+            uint16_t* const ag_peer = ag16 + (size_t) peer_r0 * (size_t) n_embd_;
+            const size_t half_u4 = (size_t) hc_m0 * (size_t) n_embd_ * sizeof(uint16_t) / 16u;
+            const uint32_t ag_seq = ++tp_pf_seq_;
+            tp_rt_->prefill_ag_pack_only_and_push_async(tp_rank_, xn_own, ag_own, half_u4, ag_seq, cs(st_), amode_attn);
+            uint16_t* const qkv_own = reinterpret_cast<uint16_t*>(qkv_gate_) + (size_t) hc_r0 * (size_t) B.wqkv_gate.n_out;
+            if (try_lin_fp16tc_f16x(B.wqkv_gate, ag_own, qkv_own, own_m)) {
+                gdn_wqkv_own_done_ = true;
+                gdn_ag_f16_ = ag_f16;
+            }
+            tp_rt_->prefill_ag_wait_copy_only(tp_rank_, ag_peer, half_u4, ag_seq, cs(st_));
+        } else
+#endif
         tp2_prefill_ag_half_f32(xn_, hc_n_eff, n_embd_, ag_f16, skip_ag_f32, hc_m0);
         clear_mq_i8m();
         if (ag_f16) {
@@ -4544,7 +4588,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
         }
 #endif
         size_t ag_f16_off = 0;
-        void* const ag_f16 = ((n & 1) == 0) ? xh_f16_buf((size_t) n * (size_t) n_embd_ * 2u, 0, &ag_f16_off) : nullptr;
+        void* const ag_f16 = xh_f16_buf((size_t) hc_n_eff * (size_t) n_embd_ * 2u, 0, &ag_f16_off);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
         const int amode_ag = tp2_async_nvlink_mode();
         const bool can_ov_ag = amode_ag > 0 && tp_rt_ && hc_half_active_ && want_fo_f16_ && ag_f16 != nullptr &&
@@ -4554,6 +4598,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
                                can_fp16tc_prompt(L.sh_down, hc_mid);
         if (can_ov_ag) {
             const int peer_r0 = (tp_rank_ == 0) ? hc_mid : 0;
+            const int own_m = (tp_rank_ == 0) ? hc_mid : (n - hc_mid);
             uint16_t* const ag16 = reinterpret_cast<uint16_t*>(ag_f16);
             uint16_t* const ag_own  = ag16 + (size_t) hc_r0   * (size_t) n_embd_;
             uint16_t* const ag_peer = ag16 + (size_t) peer_r0 * (size_t) n_embd_;
@@ -4564,10 +4609,10 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
             uint16_t* const u_own  = reinterpret_cast<uint16_t*>(u_)  + (size_t) hc_r0 * (size_t) n_ff_shexp_;
             uint16_t* const h_own  = reinterpret_cast<uint16_t*>(h_)  + (size_t) hc_r0 * (size_t) n_ff_shexp_;
             uint16_t* const fo_own = reinterpret_cast<uint16_t*>(fo_) + (size_t) hc_r0 * (size_t) n_embd_;
-            if (try_lin_fp16tc_f16x(L.sh_gate, ag_own, g_own, hc_mid) &&
-                try_lin_fp16tc_f16x(L.sh_up,   ag_own, u_own, hc_mid)) {
-                swiglu_clamp_f16_io(g_own, u_own, h_own, hc_mid * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
-                if (try_lin_fp16tc_f16x(L.sh_down, h_own, fo_own, hc_mid)) {
+            if (try_lin_fp16tc_f16x(L.sh_gate, ag_own, g_own, own_m) &&
+                try_lin_fp16tc_f16x(L.sh_up,   ag_own, u_own, own_m)) {
+                swiglu_clamp_f16_io(g_own, u_own, h_own, own_m * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
+                if (try_lin_fp16tc_f16x(L.sh_down, h_own, fo_own, own_m)) {
                     sh_own_done_ = true;
                     sh_ag_f16_ = ag_f16;
                 }
@@ -5044,18 +5089,20 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
                         (n_ff_shexp_ % 32 == 0);
 #if !defined(STRATA_USE_HIP)
     if (std::exchange(sh_own_done_, false) && sh_ag_f16_ && !q_down && moe_batch_gate_fuse_ && !moe_sum_later(n) &&
-        n >= 1024 && (n & 1) == 0 && il < n_layer_) {
-        const int m0 = n >> 1;
+        n >= 1024 && il < n_layer_) {
+        const int n_eff = (n + 1) & ~1;
+        const int m0 = n_eff >> 1;
         const int peer_r0 = (tp_rank_ == 0) ? m0 : 0;
+        const int peer_m  = (tp_rank_ == 0) ? (n - m0) : m0;
         const uint16_t* const ag_peer = reinterpret_cast<const uint16_t*>(sh_ag_f16_) + (size_t) peer_r0 * (size_t) n_embd_;
         uint16_t* const g_peer  = reinterpret_cast<uint16_t*>(g_)  + (size_t) peer_r0 * (size_t) n_ff_shexp_;
         uint16_t* const u_peer  = reinterpret_cast<uint16_t*>(u_)  + (size_t) peer_r0 * (size_t) n_ff_shexp_;
         uint16_t* const h_peer  = reinterpret_cast<uint16_t*>(h_)  + (size_t) peer_r0 * (size_t) n_ff_shexp_;
         uint16_t* const fo_peer = reinterpret_cast<uint16_t*>(fo_) + (size_t) peer_r0 * (size_t) n_embd_;
-        if (try_lin_fp16tc_f16x(L.sh_gate, ag_peer, g_peer, m0) &&
-            try_lin_fp16tc_f16x(L.sh_up,   ag_peer, u_peer, m0)) {
-            swiglu_clamp_f16_io(g_peer, u_peer, h_peer, m0 * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
-            if (try_lin_fp16tc_f16x(L.sh_down, h_peer, fo_peer, m0)) {
+        if (try_lin_fp16tc_f16x(L.sh_gate, ag_peer, g_peer, peer_m) &&
+            try_lin_fp16tc_f16x(L.sh_up,   ag_peer, u_peer, peer_m)) {
+            swiglu_clamp_f16_io(g_peer, u_peer, h_peer, peer_m * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
+            if (try_lin_fp16tc_f16x(L.sh_down, h_peer, fo_peer, peer_m)) {
                 want_fo_f16_ = false;
                 fo_is_f16_ = true;
                 if (!fuse_sh_gate(L, il, n)) lin(blocks_[(size_t) il].sh_gate_inp, xn_, sg_, n);

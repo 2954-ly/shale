@@ -6764,8 +6764,9 @@ bool Engine::try_lin_fp16tc_split_rs(const Dev& w, const float* x, float* y, int
     (void) w; (void) x; (void) y; (void) n;
     return false;
 #else
+    // SHALE_V08_TP2_PHASE2G_STEP4: support odd n (e.g. Chunk 3 n=4095) with 1-row zero pad
     const int amode = tp2_async_nvlink_mode();
-    if (amode <= 0 || !tp2() || !tp_rt_ || !hc_half_active_ || n < 1024 || (n & 1) != 0) return false;
+    if (amode <= 0 || !tp2() || !tp_rt_ || !hc_half_active_ || n < 1024) return false;
     if (!can_fp16tc_prompt(w, n) || w.scale != 1.0f) return false;
     void* cw = tp2_get_cached_f16w(w);
     const size_t w_bytes = (size_t) w.n_out * (size_t) w.n_in * 2u;
@@ -6791,9 +6792,12 @@ bool Engine::try_lin_fp16tc_split_rs(const Dev& w, const float* x, float* y, int
             deq_ok = kernels::dense_q8_soa_dequant_f16(w.p, w.n_in, w.n_out, reinterpret_cast<uint16_t*>(cw), st_);
         if (!deq_ok) return false;
     }
-    const int m0 = n >> 1;
+    const int n_eff = (n + 1) & ~1;
+    const int m0 = n_eff >> 1;
     const int peer_r0 = (tp_rank_ == 0) ? m0 : 0;
     const int own_r0  = (tp_rank_ == 0) ? 0 : m0;
+    const int peer_m  = (tp_rank_ == 0) ? (n - m0) : m0;
+    const int own_m   = (tp_rank_ == 0) ? m0 : (n - m0);
     uint16_t* const xh_base = reinterpret_cast<uint16_t*>(x_buf);
     uint16_t* const yh_base = reinterpret_cast<uint16_t*>(y);
     uint16_t* const y_peer  = yh_base + (size_t) peer_r0 * (size_t) w.n_out;
@@ -6801,9 +6805,12 @@ bool Engine::try_lin_fp16tc_split_rs(const Dev& w, const float* x, float* y, int
     if (!gemm_f16w_f16tc_sm75(blas_, cw, x + (size_t) peer_r0 * (size_t) w.n_in,
                               reinterpret_cast<float*>(y_peer),
                               xh_base + (size_t) peer_r0 * (size_t) w.n_in, hit,
-                              w.n_in, w.n_out, m0, /*y_is_f16=*/true)) {
+                              w.n_in, w.n_out, peer_m, /*y_is_f16=*/true)) {
         clear_xh_f16();
         return false;
+    }
+    if ((n & 1) && tp_rank_ == 0) {
+        ck(cudaMemsetAsync(yh_base + (size_t) n * (size_t) w.n_out, 0, (size_t) w.n_out * 2u, cs(st_)), "ao odd pad");
     }
     const uint32_t seq = ++tp_pf_seq_;
     const size_t half_u4 = (size_t) m0 * (size_t) w.n_out * sizeof(uint16_t) / 16u;
@@ -6811,7 +6818,14 @@ bool Engine::try_lin_fp16tc_split_rs(const Dev& w, const float* x, float* y, int
     if (!gemm_f16w_f16tc_sm75(blas_, cw, x + (size_t) own_r0 * (size_t) w.n_in,
                               reinterpret_cast<float*>(y_own),
                               xh_base + (size_t) own_r0 * (size_t) w.n_in, hit,
-                              w.n_in, w.n_out, m0, /*y_is_f16=*/true)) {
+                              w.n_in, w.n_out, own_m, /*y_is_f16=*/true)) {
+        clear_xh_f16();
+        return false;
+    }
+    if ((n & 1) && tp_rank_ == 1) {
+        ck(cudaMemsetAsync(yh_base + (size_t) n * (size_t) w.n_out, 0, (size_t) w.n_out * 2u, cs(st_)), "ao odd pad");
+    }
+    if (false) {
         clear_xh_f16();
         return false;
     }
@@ -10409,23 +10423,32 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         const float* const g_ptr = std::exchange(moe_shared_gate_, nullptr);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
         const int amode = tp2_async_nvlink_mode();
-        if (amode > 0 && tp2() && tp_rt_ && fo_is_f16_ && hc_half_active_ && n >= 1024 && (n & 1) == 0 && n_cpu == 0) {
-            const int m0 = n >> 1;
+        if (amode > 0 && tp2() && tp_rt_ && fo_is_f16_ && hc_half_active_ && n >= 1024 && n_cpu == 0) {
+            const int n_eff = (n + 1) & ~1;
+            const int m0 = n_eff >> 1;
             const int peer_r0 = (tp_rank_ == 0) ? m0 : 0;
             const int own_r0  = (tp_rank_ == 0) ? 0 : m0;
+            const int peer_m  = (tp_rank_ == 0) ? (n - m0) : m0;
+            const int own_m   = (tp_rank_ == 0) ? m0 : (n - m0);
             const uint16_t* const dx16 = reinterpret_cast<const uint16_t*>(dx_);
             uint16_t* const fo16 = reinterpret_cast<uint16_t*>(fo_);
             uint16_t* const fo_peer = fo16 + (size_t) peer_r0 * (size_t) n_embd_;
             uint16_t* const fo_own  = fo16 + (size_t) own_r0  * (size_t) n_embd_;
             moe_sum_f16_io(dx16 + (size_t) peer_r0 * (size_t) n_used_ * (size_t) n_embd_,
                            d_w + (size_t) peer_r0 * (size_t) n_used_, fo_peer,
-                           n_embd_, n_used_, m0, st_, g_ptr ? (g_ptr + peer_r0) : nullptr);
+                           n_embd_, n_used_, peer_m, st_, g_ptr ? (g_ptr + peer_r0) : nullptr);
+            if ((n & 1) && tp_rank_ == 0) {
+                ck(cudaMemsetAsync(fo16 + (size_t) n * (size_t) n_embd_, 0, (size_t) n_embd_ * 2u, cs(st_)), "fo odd pad");
+            }
             const uint32_t seq = ++tp_pf_seq_;
             const size_t half_u4 = (size_t) m0 * (size_t) n_embd_ * sizeof(uint16_t) / 16u;
             tp_rt_->prefill_f16_push_async(tp_rank_, fo_peer, half_u4, seq, cs(st_), amode);
             moe_sum_f16_io(dx16 + (size_t) own_r0 * (size_t) n_used_ * (size_t) n_embd_,
                            d_w + (size_t) own_r0 * (size_t) n_used_, fo_own,
-                           n_embd_, n_used_, m0, st_, g_ptr ? (g_ptr + own_r0) : nullptr);
+                           n_embd_, n_used_, own_m, st_, g_ptr ? (g_ptr + own_r0) : nullptr);
+            if ((n & 1) && tp_rank_ == 1) {
+                ck(cudaMemsetAsync(fo16 + (size_t) n * (size_t) n_embd_, 0, (size_t) n_embd_ * 2u, cs(st_)), "fo odd pad");
+            }
             fo_rs_pushed_seq_ = seq;
         } else
 #endif

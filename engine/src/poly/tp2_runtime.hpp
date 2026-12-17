@@ -247,6 +247,11 @@ struct Tp2Runtime {
                                               uint32_t seq, cudaStream_t compute_st, int mode = 1) const;
     void prefill_ag_wait_unpack_only(int rank, float* peer_dst_f32, void* peer_dst_f16, size_t n_u4,
                                      uint32_t seq, cudaStream_t compute_st) const;
+    // SHALE_V08_TP2_PHASE2G_STEP4: skip_f32_out async AG for hc_attn (no FP32 writeback, pure FP16 Copy-Engine overlap)
+    void prefill_ag_pack_only_and_push_async(int rank, const float* own_ptr_f32, void* own_ptr_f16, size_t n_u4,
+                                             uint32_t seq, cudaStream_t compute_st, int mode = 1) const;
+    void prefill_ag_wait_copy_only(int rank, void* peer_dst_f16, size_t n_u4,
+                                   uint32_t seq, cudaStream_t compute_st) const;
 
     // AG raw FP32 (for full 4-stream residual r_ sync when MTP draft_ is active after layer 39)
     void prefill_ag_half_raw_f32(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st) const;

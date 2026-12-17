@@ -750,6 +750,35 @@ k_tp2_pf_pack_local_f16(float4* __restrict__ src_f32,
     if (local_err) atomicOr(err_flag, local_err);
 }
 
+// SHALE_V08_TP2_PHASE2G_STEP4: FP32 -> FP16 pack-only (no FP32 writeback) for skip_ag_f32 hc_attn async AG (0 spill)
+__global__ void __launch_bounds__(256)
+k_tp2_pf_pack_only_f16(const float4* __restrict__ src_f32,
+                       uint4* __restrict__ dst_f16,
+                       size_t n_u4_f16,
+                       uint32_t* __restrict__ err_flag) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t stride = (size_t)gridDim.x * blockDim.x;
+    uint32_t local_err = 0;
+    for (size_t i = idx; i < n_u4_f16; i += stride) {
+        const float4 a0 = src_f32[2 * i];
+        const float4 a1 = src_f32[2 * i + 1];
+        if (!isfinite(a0.x) || !isfinite(a0.y) || !isfinite(a0.z) || !isfinite(a0.w) ||
+            !isfinite(a1.x) || !isfinite(a1.y) || !isfinite(a1.z) || !isfinite(a1.w) ||
+            fabsf(a0.x) > 65000.f || fabsf(a0.y) > 65000.f || fabsf(a0.z) > 65000.f || fabsf(a0.w) > 65000.f ||
+            fabsf(a1.x) > 65000.f || fabsf(a1.y) > 65000.f || fabsf(a1.z) > 65000.f || fabsf(a1.w) > 65000.f) {
+            local_err |= 2u;
+        }
+        uint4 p;
+        __half2* ph = reinterpret_cast<__half2*>(&p);
+        ph[0] = __floats2half2_rn(a0.x, a0.y);
+        ph[1] = __floats2half2_rn(a0.z, a0.w);
+        ph[2] = __floats2half2_rn(a1.x, a1.y);
+        ph[3] = __floats2half2_rn(a1.z, a1.w);
+        dst_f16[i] = p;
+    }
+    if (local_err) atomicOr(err_flag, local_err);
+}
+
 void Tp2Runtime::init(int dev0, int dev1, int max_dec_tokens, int max_pf_tokens, int hidden,
                       int n_q_head, int n_kv_head, int n_gdn_k, int n_gdn_v,
                       int n_ff, int n_ff_shared, int n_vocab, bool gdn_v_interleaved) {
@@ -1065,6 +1094,23 @@ void Tp2Runtime::prefill_ag_wait_unpack_only(int rank, float* peer_dst_f32, void
     k_tp2_pf_wait_unpack16_f32<<<136, 256, 0, compute_st>>>(
         reinterpret_cast<const uint4*>(rb.pf_recv), reinterpret_cast<float4*>(peer_dst_f32),
         rb.pf_flag, n_u4, rb.max_pf_u4, seq, rb.err, reinterpret_cast<uint4*>(peer_dst_f16));
+    cudaStreamWaitEvent(compute_st, rb.pf_ev_done, 0);
+}
+
+void Tp2Runtime::prefill_ag_pack_only_and_push_async(int rank, const float* own_ptr_f32, void* own_ptr_f16, size_t n_u4,
+                                                     uint32_t seq, cudaStream_t compute_st, int mode) const {
+    const RankCommBuf& rb = r[rank];
+    k_tp2_pf_pack_only_f16<<<136, 256, 0, compute_st>>>(
+        reinterpret_cast<const float4*>(own_ptr_f32), reinterpret_cast<uint4*>(own_ptr_f16), n_u4, rb.err);
+    prefill_f16_push_async(rank, own_ptr_f16, n_u4, seq, compute_st, mode);
+}
+
+void Tp2Runtime::prefill_ag_wait_copy_only(int rank, void* peer_dst_f16, size_t n_u4,
+                                           uint32_t seq, cudaStream_t compute_st) const {
+    const RankCommBuf& rb = r[rank];
+    k_tp2_pf_wait_copy_u4<<<136, 256, 0, compute_st>>>(
+        reinterpret_cast<const uint4*>(rb.pf_recv), reinterpret_cast<uint4*>(peer_dst_f16),
+        rb.pf_flag, n_u4, rb.max_pf_u4, seq, rb.err);
     cudaStreamWaitEvent(compute_st, rb.pf_ev_done, 0);
 }
 

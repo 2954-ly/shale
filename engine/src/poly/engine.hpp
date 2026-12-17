@@ -1274,8 +1274,11 @@ protected:
     bool hc_half_active_ = false;
     uint32_t ao_rs_pushed_seq_ = 0;
     uint32_t fo_rs_pushed_seq_ = 0;
+    // SHALE_V08_TP2_PHASE2G_STEP4
     bool sh_own_done_ = false;
     void* sh_ag_f16_ = nullptr;
+    bool gdn_wqkv_own_done_ = false;
+    void* gdn_ag_f16_ = nullptr;
     void* tp2_get_cached_f16w(const Dev& w);
     bool try_lin_fp16tc_f16x(const Dev& w, const void* x_f16, void* y_f16, int n);
     bool try_lin_fp16tc_split_rs(const Dev& w, const float* x, float* y, int n);
