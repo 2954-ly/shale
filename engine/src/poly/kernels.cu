@@ -591,6 +591,111 @@ static bool try_gemv_m1_bf16_sm75(const uint16_t* w1, const uint16_t* w2, const 
     return true;
 }
 
+// SHALE_V08_TP2_PHASE3_STEP3A: 16-Row/CTA Dual-Buffered SMEM Turing HMMA BF16 GEMV for wide shapes (n_tot>=1024, M=5..8, 0 spill)
+__device__ __forceinline__ uint32_t k_bf16x2_to_f16x2(uint32_t q) {
+    const __half2 h = __floats2half2_rn(__uint_as_float(q << 16), __uint_as_float(q & 0xffff0000u));
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+__device__ __forceinline__ void k_hmma_m16n8k8_f32_sm75(float& d0, float& d1, float& d2, float& d3,
+                                                        uint32_t a0, uint32_t a1, uint32_t b0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(b0));
+#else
+    (void) d0; (void) d1; (void) d2; (void) d3; (void) a0; (void) a1; (void) b0;
+#endif
+}
+
+__global__ void __launch_bounds__(128, 4)
+gemv_rows_bf16_tc_sm75_kernel(const uint16_t* __restrict__ w1, const uint16_t* __restrict__ w2,
+                              const float* __restrict__ x, float* __restrict__ y1, float* __restrict__ y2,
+                              int n_in, int n_out1, int n_out2, int rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    __shared__ union {
+        uint32_t s_x_h2[2][16][32];
+        float    s_part[4][16][8];
+    } smem;
+
+    const int n_tot = n_out1 + n_out2;
+    const int r0    = int(blockIdx.x) << 4;
+    const int tid   = int(threadIdx.x);
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int r_in8 = lane >> 2;
+    const int k4    = lane & 3;
+
+    const int oa0 = r0 + r_in8;
+    const int oa1 = oa0 + 8;
+    const bool v0 = oa0 < n_tot;
+    const bool v1 = oa1 < n_tot;
+    auto w_ptr = [&](int oa) -> const uint4* {
+        const bool sec = oa >= n_out1;
+        const int r = sec ? (oa - n_out1) : oa;
+        return reinterpret_cast<const uint4*>((sec ? w2 : w1) + size_t(r) * size_t(n_in));
+    };
+    const uint4* const w0_u4 = v0 ? w_ptr(oa0) : nullptr;
+    const uint4* const w1_u4 = v1 ? w_ptr(oa1) : nullptr;
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    for (int k = 0, step = 0; k < n_in; k += 128, ++step) {
+        const int buf = step & 1;
+        const int w_idx = ((k + (warp << 5)) >> 3) + k4;
+        const uint4 q0 = v0 ? __ldcs(w0_u4 + w_idx) : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 q1 = v1 ? __ldcs(w1_u4 + w_idx) : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int i = it * 128 + tid;
+            const int t = i >> 6;
+            const int k2 = i & 63;
+            const int k32 = k2 >> 4;
+            const int kk4 = (k2 >> 2) & 3;
+            const int ksub = k2 & 3;
+            uint32_t h2_u32 = 0u;
+            if (t < rows) {
+                const float2 xv = __ldg(reinterpret_cast<const float2*>(x + size_t(t) * size_t(n_in) + size_t(k)) + k2);
+                const __half2 hv = __float22half2_rn(xv);
+                h2_u32 = *reinterpret_cast<const uint32_t*>(&hv);
+            }
+            smem.s_x_h2[buf][k32 * 4 + ksub][t * 4 + kk4] = h2_u32;
+        }
+        __syncthreads();
+        const int sb = warp << 2;
+        k_hmma_m16n8k8_f32_sm75(d0, d1, d2, d3, k_bf16x2_to_f16x2(q0.x), k_bf16x2_to_f16x2(q1.x), smem.s_x_h2[buf][sb + 0][lane]);
+        k_hmma_m16n8k8_f32_sm75(d0, d1, d2, d3, k_bf16x2_to_f16x2(q0.y), k_bf16x2_to_f16x2(q1.y), smem.s_x_h2[buf][sb + 1][lane]);
+        k_hmma_m16n8k8_f32_sm75(d0, d1, d2, d3, k_bf16x2_to_f16x2(q0.z), k_bf16x2_to_f16x2(q1.z), smem.s_x_h2[buf][sb + 2][lane]);
+        k_hmma_m16n8k8_f32_sm75(d0, d1, d2, d3, k_bf16x2_to_f16x2(q0.w), k_bf16x2_to_f16x2(q1.w), smem.s_x_h2[buf][sb + 3][lane]);
+    }
+    __syncthreads();
+    const int t0 = k4 << 1;
+    const int t1 = t0 + 1;
+    smem.s_part[warp][r_in8][t0]     = d0;
+    smem.s_part[warp][r_in8][t1]     = d1;
+    smem.s_part[warp][r_in8 + 8][t0] = d2;
+    smem.s_part[warp][r_in8 + 8][t1] = d3;
+    __syncthreads();
+
+    if (tid < 16 * rows) {
+        const int lr = tid & 15;
+        const int t  = tid >> 4;
+        const int oa = r0 + lr;
+        if (oa < n_tot) {
+            const float sum = (smem.s_part[0][lr][t] + smem.s_part[1][lr][t]) +
+                              (smem.s_part[2][lr][t] + smem.s_part[3][lr][t]);
+            const bool sec = oa >= n_out1;
+            const int ro = sec ? (oa - n_out1) : oa;
+            const int no = sec ? n_out2 : n_out1;
+            (sec ? y2 : y1)[size_t(t) * size_t(no) + size_t(ro)] = sum;
+        }
+    }
+#else
+    (void) w1; (void) w2; (void) x; (void) y1; (void) y2; (void) n_in; (void) n_out1; (void) n_out2; (void) rows;
+#endif
+}
+
 static bool try_gemv_rows_bf16_sm75(const uint16_t* w1, const uint16_t* w2, const float* x,
                                     float* y1, float* y2, int n_in, int n_out1, int n_out2,
                                     int rows, cudaStream_t s) {
@@ -599,6 +704,22 @@ static bool try_gemv_rows_bf16_sm75(const uint16_t* w1, const uint16_t* w2, cons
     const int n_tot = n_out1 + n_out2;
     if ((poly_bf16_gemv_v06_mask() & 1) != 0 && n_in >= 1024) {
         const bool align16 = ((((uintptr_t) w1 | (uintptr_t) w2) & 15u) == 0u);
+        // SHALE_V08_TP2_PHASE3_STEP3A: Route 256x2048 routers to 128-bit 4-row u4_4r<8> (64 CTAs x 256T, 4x x-reuse!) & wide shapes to HMMA
+        // SHALE_V08_TP2_PHASE3_STEP3B: default 0 (Step 3A A/B winner)
+        static const int bf16_v08_on = [] {
+            const char* v = std::getenv("STRATA_BF16_GEMV_V08");
+            if (v && v[0] != '\0') return std::atoi(v);
+            return 0;
+        }();
+        if (bf16_v08_on >= 1 && align16 && n_tot >= 1024 && rows >= 5) {
+            gemv_rows_bf16_tc_sm75_kernel<<<(unsigned) ((n_tot + 15) >> 4), 128, 0, s>>>(
+                w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows);
+            return true;
+        }
+        if (bf16_v08_on >= 1 && align16 && n_tot > 96 && n_tot <= 512 && rows >= 4) {
+            launch_gemv_bf16_v06_u4_4r<8>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows, s);
+            return true;
+        }
         if (n_tot <= 160) {
             if (align16 && n_tot <= 96 && rows <= 4)
                 launch_gemv_bf16_v06_u4_4r<4>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows, s);

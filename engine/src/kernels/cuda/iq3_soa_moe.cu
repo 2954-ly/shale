@@ -910,6 +910,85 @@ __device__ __forceinline__ float gu_pair_m1(
     }
 }
 
+// SHALE_V08_TP2_PHASE3_STEP3B: Fused Single-SMEM-Read Q4_K (T=12) Gate+Up helper (2x fewer SMEM loads, 0 intermediate s_h_buf roundtrip, 0 spill)
+template <int M>
+__device__ __forceinline__ void subblock_dp4a_q4k_gu_smem_pair(
+    uint4 qg, uint4 qu, const int* __restrict__ s_xq, int lane,
+    int (&sumg)[M], int (&sumu)[M]) {
+    auto step2 = [&](uint32_t g0, uint32_t g1, uint32_t u0, uint32_t u1, int base_j) {
+        const int wg0 = (int) (g0 & 0x0F0F0F0Fu);
+        const int wg1 = (int) ((g0 >> 4) & 0x0F0F0F0Fu);
+        const int wg2 = (int) (g1 & 0x0F0F0F0Fu);
+        const int wg3 = (int) ((g1 >> 4) & 0x0F0F0F0Fu);
+        const int wu0 = (int) (u0 & 0x0F0F0F0Fu);
+        const int wu1 = (int) ((u0 >> 4) & 0x0F0F0F0Fu);
+        const int wu2 = (int) (u1 & 0x0F0F0F0Fu);
+        const int wu3 = (int) ((u1 >> 4) & 0x0F0F0F0Fu);
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            const int* base = s_xq + t * 512 + lane;
+            const int x0 = base[(base_j + 0) * 32];
+            const int x1 = base[(base_j + 1) * 32];
+            const int x2 = base[(base_j + 2) * 32];
+            const int x3 = base[(base_j + 3) * 32];
+            sumg[t] = soa_dp4a(wg0, x0, sumg[t]);
+            sumu[t] = soa_dp4a(wu0, x0, sumu[t]);
+            sumg[t] = soa_dp4a(wg1, x1, sumg[t]);
+            sumu[t] = soa_dp4a(wu1, x1, sumu[t]);
+            sumg[t] = soa_dp4a(wg2, x2, sumg[t]);
+            sumu[t] = soa_dp4a(wu2, x2, sumu[t]);
+            sumg[t] = soa_dp4a(wg3, x3, sumg[t]);
+            sumu[t] = soa_dp4a(wu3, x3, sumu[t]);
+        }
+    };
+    step2(qg.x, qg.y, qu.x, qu.y, 0);
+    step2(qg.z, qg.w, qu.z, qu.w, 4);
+}
+
+template <int M>
+__device__ __forceinline__ void gu_pair_smem_fused_q4k(
+    const GateUpSoaTile16_Q4K* Tg, const GateUpSoaTile16_Q4K* Tu, int lr, int lane, int sb, int b0, int b1,
+    const int* __restrict__ s_xq, const float* __restrict__ s_dx, int dx_stride,
+    const float* __restrict__ s_sx, float (&out_g)[M], float (&out_u)[M]) {
+    const int ti = lr * 32 + lane;
+    const uint32_t dmv_g = (lane < 8) ? __ldcs(Tg->dm + lr * 8 + lane) : 0u;
+    const uint32_t dmv_u = (lane < 8) ? __ldcs(Tu->dm + lr * 8 + lane) : 0u;
+    const uint4 qg0 = __ldcs(reinterpret_cast<const uint4*>(Tg->qs_ev) + ti);
+    const uint4 qu0 = __ldcs(reinterpret_cast<const uint4*>(Tu->qs_ev) + ti);
+    const uint32_t scg = (uint32_t) __ldcs(Tg->sc_lo + ti) | ((uint32_t) __ldcs(Tg->sc_hi + ti) << 16);
+    const uint32_t scu = (uint32_t) __ldcs(Tu->sc_lo + ti) | ((uint32_t) __ldcs(Tu->sc_hi + ti) << 16);
+
+    const uint32_t dm_g = (uint32_t) __shfl_sync(0xffffffffu, (int) dmv_g, sb);
+    const uint32_t dm_u = (uint32_t) __shfl_sync(0xffffffffu, (int) dmv_u, sb);
+    const float d_g    = __half2float(__ushort_as_half((uint16_t) (dm_g & 0xFFFFu)));
+    const float dmin_g = __half2float(__ushort_as_half((uint16_t) (dm_g >> 16)));
+    const float d_u    = __half2float(__ushort_as_half((uint16_t) (dm_u & 0xFFFFu)));
+    const float dmin_u = __half2float(__ushort_as_half((uint16_t) (dm_u >> 16)));
+
+    int sg0[M] = {}, su0[M] = {};
+    subblock_dp4a_q4k_gu_smem_pair<M>(qg0, qu0, s_xq, lane, sg0, su0);
+
+    const uint4 qg1 = __ldcs(reinterpret_cast<const uint4*>(Tg->qs_od) + ti);
+    const uint4 qu1 = __ldcs(reinterpret_cast<const uint4*>(Tu->qs_od) + ti);
+    int sg1[M] = {}, su1[M] = {};
+    subblock_dp4a_q4k_gu_smem_pair<M>(qg1, qu1, s_xq + 256, lane, sg1, su1);
+
+    const float dwg0 = d_g * (float) (scg & 63u),        mwg0 = dmin_g * (float) ((scg >> 6) & 63u);
+    const float dwg1 = d_g * (float) ((scg >> 12) & 63u), mwg1 = dmin_g * (float) ((scg >> 18) & 63u);
+    const float dwu0 = d_u * (float) (scu & 63u),        mwu0 = dmin_u * (float) ((scu >> 6) & 63u);
+    const float dwu1 = d_u * (float) ((scu >> 12) & 63u), mwu1 = dmin_u * (float) ((scu >> 18) & 63u);
+
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+        const float dx0 = s_dx[t * dx_stride + b0];
+        const float dx1 = s_dx[t * dx_stride + b1];
+        const float sx0 = s_sx[t * dx_stride + b0];
+        const float sx1 = s_sx[t * dx_stride + b1];
+        out_g[t] = fmaf(dwg0 * dx0, (float) sg0[t], -mwg0 * sx0) + fmaf(dwg1 * dx1, (float) sg1[t], -mwg1 * sx1);
+        out_u[t] = fmaf(dwu0 * dx0, (float) su0[t], -mwu0 * sx0) + fmaf(dwu1 * dx1, (float) su1[t], -mwu1 * sx1);
+    }
+}
+
 template <int T, int M>
 __device__ __forceinline__ void gu_pair_smem(
     const typename SoaTraits<T>::GuTile* Tile, int lr, int lane, int sb, int b0, int b1,
@@ -1756,10 +1835,28 @@ __global__ void __launch_bounds__(128, 6) persistent_slice_fused_moe_s8_kernel(
                         }
                     }
                 };
+                if constexpr (GU_T == 12) {
 #pragma unroll 1
-                for (int lr = 0; lr < 16; ++lr) {
-                    do_gu_pass(Tg, lr, false);
-                    do_gu_pass(Tu, lr, true);
+                    for (int lr = 0; lr < 16; ++lr) {
+                        float ag[M_TOK], au[M_TOK];
+                        gu_pair_smem_fused_q4k<M_TOK>(Tg, Tu, lr, lane, sb, b0, b1, s_xq, s_dx, 64, s_sx, ag, au);
+#pragma unroll
+                        for (int t = 0; t < M_TOK; ++t) {
+                            if (M_TOK < 4 || t < active_m) {
+                                const float gv = warp_sum(ag[t]);
+                                const float uv = warp_sum(au[t]);
+                                if (lane == 0) {
+                                    s_h_buf[t][warp >> 1][(warp & 1) * 16 + lr] = swiglu_clamp_val(gv, uv, clamp_limit);
+                                }
+                            }
+                        }
+                    }
+                } else {
+#pragma unroll 1
+                    for (int lr = 0; lr < 16; ++lr) {
+                        do_gu_pass(Tg, lr, false);
+                        do_gu_pass(Tu, lr, true);
+                    }
                 }
             }
 
@@ -1818,6 +1915,33 @@ __global__ void __launch_bounds__(128, 6) persistent_slice_fused_moe_s8_kernel(
                     cur   = nxt;
                 }
                 emit_dn(row_0, cur);
+            } else if constexpr (M_TOK == 2) {
+                int it0   = it_shift & 15;
+                int t64_0 = it0 * 2 + w_hi;
+                int row_0 = t64_0 * 64 + lr64;
+                DnRaw<DN_T> cur = load_dn_raw<DN_T>(dn_base + t64_0, lr64, d_ptr, row_0);
+                auto emit_dn2 = [&](int row_out, const DnRaw<DN_T>& raw) {
+                    float acc[2];
+                    eval_dn_raw<DN_T, 2>(raw, s_dn_grid, s_hq4, s_hd, 0, 1, kSliceSb * 2, kSliceSb, acc,
+                                         soa_has_min(DN_T) ? s_hsx : nullptr);
+#pragma unroll
+                    for (int t = 0; t < 2; ++t) {
+                        const float val = rw_r[t] * acc[t];
+                        if constexpr (DET_INT32) atomicAdd(out_i32 + (size_t) tok_r[t] * kDownOut + row_out, __float2int_rn(val * kMoeDetFixScale));
+                        else                     atomicAdd(out_f32 + (size_t) tok_r[t] * kDownOut + row_out, val);
+                    }
+                };
+#pragma unroll 1
+                for (int it_raw = 0; it_raw < 15; ++it_raw) {
+                    const int it1   = (it_raw + 1 + it_shift) & 15;
+                    const int t64_1 = it1 * 2 + w_hi;
+                    const int row_1 = t64_1 * 64 + lr64;
+                    const DnRaw<DN_T> nxt = load_dn_raw<DN_T>(dn_base + t64_1, lr64, d_ptr, row_1);
+                    emit_dn2(row_0, cur);
+                    row_0 = row_1;
+                    cur   = nxt;
+                }
+                emit_dn2(row_0, cur);
             } else {
 #pragma unroll 1
                 for (int it_raw = 0; it_raw < 16; ++it_raw) {
