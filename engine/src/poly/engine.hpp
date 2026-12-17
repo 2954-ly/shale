@@ -531,8 +531,8 @@ public:
     // A sequence's state, to leave the sequence and come back to it.  The recurrent layers have a state that
     // every token changes.  Each token also leaves a row in the attention caches, which stays as it was written.
     // On several cards: the first card's part, then the next one's.
-    size_t state_bytes() const { return card_state_bytes() + (next_ ? next_->state_bytes() : 0); }
-    size_t row_bytes() const { return card_row_bytes() + (next_ ? next_->row_bytes() : 0); }
+    size_t state_bytes() const { /* SHALE_V08_TP2_PHASE3_STEP2C */  const size_t _sb_base = card_state_bytes() + (next_ ? next_->state_bytes() : 0); return _sb_base + (tp2_master() ? tp_peer_->card_state_bytes() : 0); }
+    size_t row_bytes() const { /* SHALE_V08_TP2_PHASE3_STEP2C */  const size_t _rb_base = card_row_bytes() + (next_ ? next_->row_bytes() : 0); return _rb_base + (tp2_master() ? tp_peer_->card_row_bytes() : 0); }
     /// The bytes of the mapped files that the cards' expert caches hold, on every card.
     size_t cached_file_bytes() const;
     size_t covering(int pct) const;

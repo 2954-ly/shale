@@ -2242,9 +2242,13 @@ int64_t Engine::kv_ahead() const {
 #endif
 }
 
+// SHALE_V08_TP2_PHASE3_STEP2C_ENG_CPP: mirror trim_kv / concurrent save_state / load_state / save_rows / load_rows + dual-GPU async behind_states
 size_t Engine::trim_kv(int64_t end) {
     size_t freed = 0;
     for (Engine* e = this; e; e = e->next_.get()) freed += e->trim_card_kv(end);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (tp2_master() && !tp_in_dispatch_) freed += tp_peer_->trim_kv(end);
+#endif
     return freed;
 }
 
@@ -5871,6 +5875,53 @@ void Engine::refreeze_experts() {
 // that to dst.  Straight into dst, which is pageable, Qwen3.6's 66 MB took 44 ms with the card idle, three times in
 // a 4,833-token prompt (a conversation's checkpoints).
 void Engine::save_state(uint8_t* dst) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (tp2_master() && !tp_in_dispatch_) {
+        const size_t b0 = card_state_bytes();
+        const size_t b1 = tp_peer_->card_state_bytes();
+        tp_in_dispatch_ = true;
+        try {
+            {
+                OnCard here0(device_, split_);
+                on_state_barrier();
+                if (h_state_bytes_ < b0) {
+                    hfree(h_state_);
+                    h_state_ = nullptr;
+                    h_state_ = (uint8_t*) hmalloc(b0, "pinned memory");
+                    h_state_bytes_ = b0;
+                }
+                for (int il = 0; il < (int) layers_.size(); ++il)
+                    if (runs(il)) save_layer(il, pos_, h_state_);
+                save_last(h_state_);
+            }
+            {
+                OnCard here1(tp_peer_->device_, tp_peer_->split_);
+                tp_peer_->on_state_barrier();
+                if (tp_peer_->h_state_bytes_ < b1) {
+                    hfree(tp_peer_->h_state_);
+                    tp_peer_->h_state_ = nullptr;
+                    tp_peer_->h_state_ = (uint8_t*) hmalloc(b1, "pinned memory");
+                    tp_peer_->h_state_bytes_ = b1;
+                }
+                for (int il = 0; il < (int) tp_peer_->layers_.size(); ++il)
+                    if (tp_peer_->runs(il)) tp_peer_->save_layer(il, tp_peer_->pos_, tp_peer_->h_state_);
+                tp_peer_->save_last(tp_peer_->h_state_);
+            }
+            {
+                OnCard here0(device_, split_);
+                ck(cudaStreamSynchronize(cs(st_)), "save state");
+                state_out(h_state_, dst);
+            }
+            {
+                OnCard here1(tp_peer_->device_, tp_peer_->split_);
+                ck(cudaStreamSynchronize(cs(tp_peer_->st_)), "save state peer");
+                tp_peer_->state_out(tp_peer_->h_state_, dst + b0);
+            }
+        } catch (...) { tp_in_dispatch_ = false; throw; }
+        tp_in_dispatch_ = false;
+        return;
+    }
+#endif
     OnCard here(device_, split_);
     on_state_barrier();
     const size_t bytes = card_state_bytes();
@@ -5964,6 +6015,18 @@ void Engine::save_last(uint8_t* dst) {
 
 void Engine::load_state(const uint8_t* src, int64_t pos) {
     if (pos < 0 || pos > opt_.max_context) throw std::logic_error("load_state: the position is outside the context");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (tp2_master() && !tp_in_dispatch_) {
+        const size_t b0 = card_state_bytes();
+        tp_in_dispatch_ = true;
+        try {
+            load_state(src, pos);
+            tp_peer_->load_state(src + b0, pos);
+        } catch (...) { tp_in_dispatch_ = false; throw; }
+        tp_in_dispatch_ = false;
+        return;
+    }
+#endif
     OnCard here(device_, split_);
     ck(cudaStreamSynchronize(cs(st_)), "load state");
     h2d(state_, src, state_n_ * sizeof(float));
@@ -5980,12 +6043,18 @@ void Engine::save_rows(int64_t first, int64_t n, uint8_t* dst) {
     OnCard here(device_, split_);
     save_card_rows(first, n, dst);
     if (next_) next_->save_rows(first, n, dst + (size_t) n * card_row_bytes());
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (tp2_master() && !tp_in_dispatch_) tp_peer_->save_rows(first, n, dst + (size_t) n * card_row_bytes());
+#endif
 }
 
 void Engine::load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
     OnCard here(device_, split_);
     load_card_rows(src, from, count, first, n);
     if (next_) next_->load_rows(src + (size_t) count * card_row_bytes(), from, count, first, n);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (tp2_master() && !tp_in_dispatch_) tp_peer_->load_rows(src + (size_t) count * card_row_bytes(), from, count, first, n);
+#endif
 }
 
 // The CPU reads an expert the card has only after an answer moves it out of the cache (follow() gives away the
@@ -12590,12 +12659,45 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         // On one card a checkpoint's state goes to pinned memory in the stream, behind its call, and from there to
         // the checkpoint on aside_ while the card reads the next call.  As save_state() it held the card 8 ms a
         // checkpoint of Qwen3.6 (66 MB), most of it the copy into the checkpoint's fresh pageable memory.
-        const bool behind_states = !next_ && aside_ && ev_saved_ && h_state_bytes_ >= card_state_bytes();
+        // SHALE_V08_TP2_PHASE3_STEP2C: True zero-stall dual-GPU async behind_states (default ON; =0 falls back to sync save_state)
+        static const bool tp2_behind_on = [] {
+            const char* v = std::getenv("STRATA_TP2_BEHIND_STATES");
+            return !(v != nullptr && v[0] != '\0' && std::atoi(v) == 0);
+        }();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        if (tp2_master() && tp2_behind_on && !next_ && aside_ && ev_saved_ && h_state_bytes_ >= card_state_bytes()) {
+            const size_t b1 = tp_peer_->card_state_bytes();
+            if (b1 > 0 && tp_peer_->h_state_bytes_ < b1) {
+                OnCard here1(tp_peer_->device_, tp_peer_->split_);
+                hfree(tp_peer_->h_state_);
+                tp_peer_->h_state_ = nullptr;
+                tp_peer_->h_state_ = (uint8_t*) hmalloc(b1, "pinned memory");
+                tp_peer_->h_state_bytes_ = b1;
+            }
+            if (!tp_peer_->ev_saved_) {
+                OnCard here1(tp_peer_->device_, tp_peer_->split_);
+                cudaEvent_t ev = nullptr;
+                ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate peer");
+                tp_peer_->ev_saved_ = ev;
+            }
+        }
+        const bool tp2_peer_behind_ok = !tp2_master() || (tp2_behind_on && tp_peer_->ev_saved_ && tp_peer_->h_state_bytes_ >= tp_peer_->card_state_bytes());
+#else
+        const bool tp2_peer_behind_ok = !tp2();
+#endif
+        const bool behind_states = !next_ && tp2_peer_behind_ok && aside_ && ev_saved_ && h_state_bytes_ >= card_state_bytes();
         uint8_t* stage = h_state_;
         uint8_t* stage_to = nullptr;
         const std::function<void()> state_copy = [&] {
+            const size_t b0 = card_state_bytes();
             ck(cudaEventSynchronize((cudaEvent_t) ev_saved_), "read");
-            std::memcpy(stage_to, stage, card_state_bytes());
+            std::memcpy(stage_to, stage, b0);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+            if (tp2_master()) {
+                ck(cudaEventSynchronize((cudaEvent_t) tp_peer_->ev_saved_), "read peer");
+                std::memcpy(stage_to + b0, tp_peer_->h_state_, tp_peer_->card_state_bytes());
+            }
+#endif
         };
         struct Settle {   // the copy is done before the checkpoint is anyone's, however the read ends
             Aside* a;
@@ -12665,6 +12767,49 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                     save_last(stage);
                     ck(cudaEventRecord((cudaEvent_t) ev_saved_, cs(st_)), "read");
                 }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+                if (tp2_master()) {
+                    OnCard here1(tp_peer_->device_, tp_peer_->split_);
+                    tp_peer_->on_state_barrier();
+                    uint8_t* const pstage = tp_peer_->h_state_;
+                    bool peer_async_ok = false;
+                    if ((pf_m8_opt_mask() & 4) && tp_peer_->can_async_state_snap() && tp_peer_->rs_ &&
+                        tp_peer_->state_ && tp_peer_->state_n_ > 0) {
+                        const size_t sb1 = tp_peer_->state_n_ * sizeof(float);
+                        if (tp_peer_->d_state_snap_bytes_ < sb1) {
+                            void* p = nullptr;
+                            if (cudaMalloc(&p, sb1) == cudaSuccess) {
+                                tp_peer_->dev_allocs_.push_back(p);
+                                tp_peer_->d_state_snap_ = p;
+                                tp_peer_->d_state_snap_bytes_ = sb1;
+                            } else {
+                                (void) cudaGetLastError();
+                            }
+                        }
+                        if (tp_peer_->d_state_snap_ && tp_peer_->d_state_snap_bytes_ >= sb1) {
+                            if (!tp_peer_->ev_state_snap_) {
+                                cudaEvent_t ev = nullptr;
+                                ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate peer snap");
+                                tp_peer_->ev_state_snap_ = ev;
+                            }
+                            ck(cudaMemcpyAsync(tp_peer_->d_state_snap_, tp_peer_->state_, sb1, cudaMemcpyDeviceToDevice, cs(tp_peer_->st_)), "snap state d2d peer");
+                            for (int il = 0; il < (int) tp_peer_->layers_.size(); ++il)
+                                if (tp_peer_->runs(il)) tp_peer_->save_extra_layer(il, tp_peer_->pos_, pstage);
+                            ck(cudaEventRecord((cudaEvent_t) tp_peer_->ev_state_snap_, cs(tp_peer_->st_)), "snap state ev peer");
+                            ck(cudaStreamWaitEvent(cs(tp_peer_->rs_), (cudaEvent_t) tp_peer_->ev_state_snap_, 0), "snap state wait peer");
+                            ck(cudaMemcpyAsync(pstage, tp_peer_->d_state_snap_, sb1, cudaMemcpyDeviceToHost, cs(tp_peer_->rs_)), "snap state d2h peer");
+                            ck(cudaEventRecord((cudaEvent_t) tp_peer_->ev_saved_, cs(tp_peer_->rs_)), "read peer");
+                            peer_async_ok = true;
+                        }
+                    }
+                    if (!peer_async_ok) {
+                        for (int il = 0; il < (int) tp_peer_->layers_.size(); ++il)
+                            if (tp_peer_->runs(il)) tp_peer_->save_layer(il, tp_peer_->pos_, pstage);
+                        tp_peer_->save_last(pstage);
+                        ck(cudaEventRecord((cudaEvent_t) tp_peer_->ev_saved_, cs(tp_peer_->st_)), "read peer");
+                    }
+                }
+#endif
                 aside_->start(state_copy);
                 settle.on = true;
             } else if (call.mark >= 0 && marks[call.mark].state) {
