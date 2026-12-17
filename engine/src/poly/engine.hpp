@@ -1269,7 +1269,8 @@ protected:
                                    const float* d_scale, const int32_t* d_ids, int n_embd, int n_used,
                                    int n_rows, uint32_t dec_call_id);
     void tp2_prefill_rs_half(void* buf, int n_rows, int cols, bool is_f16);
-    void tp2_prefill_ag_half_f32(float* buf, int n_rows, int cols);
+    // SHALE_V08_TP2_PHASE2B_P2
+    void tp2_prefill_ag_half_f32(float* buf, int n_rows, int cols, void* out_f16 = nullptr);
     void tp2_prefill_ag_raw_f32(float* buf, int n_rows, int cols);
     void tp2_prefill_bcast_last_r(float* buf, int n_rows, int cols);
     int64_t read_draft_calls_ = 0;               ///< read_draft_calls_for_test()

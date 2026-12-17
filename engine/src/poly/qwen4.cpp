@@ -4292,10 +4292,17 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
         float* if_own = gr_inj_ffn_ + (size_t) hc_r0 * (size_t) hc_;
         if (deferred) gr_read_after_write(B.hc_attn, r_own, fo_, if_own, xn_own, nullptr, ia_own, hc_mid, false, false);
         else gr_read(B.hc_attn, r_own, xn_own, nullptr, ia_own, hc_mid, false, false);
+        // SHALE_V08_TP2_PHASE2B_P2: populate xh_f16 directly during AG to kill f32_to_f16_v4 overhead
         tp_hc_split_now_ = false;
-        tp2_prefill_ag_half_f32(xn_, n, n_embd_);
+        size_t ag_f16_off = 0;
+        void* const ag_f16 = xh_f16_buf((size_t) n * (size_t) n_embd_ * 2u, 0, &ag_f16_off);
+        tp2_prefill_ag_half_f32(xn_, n, n_embd_, ag_f16);
         clear_mq_i8m();
-        clear_xh_f16();
+        if (ag_f16) {
+            xh_f16_x_ = xn_; xh_f16_n_ = n; xh_f16_k_ = n_embd_; xh_f16_off_ = ag_f16_off;
+        } else {
+            clear_xh_f16();
+        }
     } else if (deferred) gr_read_after_write(B.hc_attn, r_, fo_, gr_inj_ffn_, xn_, eff_xq, gr_inj_attn_, n, false, skip_attn_f32);
     else gr_read(B.hc_attn, r_, xn_, eff_xq, gr_inj_attn_, n, false, skip_attn_f32);
     dbg("attn_in", il, xn_, n_embd_);
@@ -4370,10 +4377,17 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
         float* ia_own = gr_inj_attn_ + (size_t) hc_r0 * (size_t) hc_;
         float* if_own = gr_inj_ffn_ + (size_t) hc_r0 * (size_t) hc_;
         gr_read_after_write(B.hc_ffn, r_own, ao_, ia_own, xn_own, nullptr, if_own, hc_mid, false, false, ao_f16);
+        // SHALE_V08_TP2_PHASE2B_P2: populate xh_f16 directly during AG to kill f32_to_f16_v4 overhead
         tp_hc_split_now_ = false;
-        tp2_prefill_ag_half_f32(xn_, n, n_embd_);
+        size_t ag_f16_off = 0;
+        void* const ag_f16 = xh_f16_buf((size_t) n * (size_t) n_embd_ * 2u, 0, &ag_f16_off);
+        tp2_prefill_ag_half_f32(xn_, n, n_embd_, ag_f16);
         clear_mq_i8m();
-        clear_xh_f16();
+        if (ag_f16) {
+            xh_f16_x_ = xn_; xh_f16_n_ = n; xh_f16_k_ = n_embd_; xh_f16_off_ = ag_f16_off;
+        } else {
+            clear_xh_f16();
+        }
     } else {
         if (tp2()) tp2_allreduce(ao_, n, n_embd_, ao_f16, (uint32_t) (2 * il));
         if (!ao_f16) dbg("attn", il, ao_, n_embd_);

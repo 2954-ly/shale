@@ -380,6 +380,7 @@ k_tp2_pf_push_u4(const uint4* __restrict__ src,
 }
 
 // Pack F32 -> FP16 on wire; SYM_ROUND=true also writes back FP16-rounded F32 to src so both GPUs are bit-identical!
+// SHALE_V08_TP2_PHASE2B_P2
 template <bool SYM_ROUND>
 __global__ void __launch_bounds__(256)
 k_tp2_pf_push_f32_pack16(float4* __restrict__ src_f32,
@@ -389,7 +390,8 @@ k_tp2_pf_push_f32_pack16(float4* __restrict__ src_f32,
                          size_t n_u4_f16,
                          size_t slot_stride_u4,
                          uint32_t seq,
-                         uint32_t* __restrict__ err_flag) {
+                         uint32_t* __restrict__ err_flag,
+                         uint4* __restrict__ out_f16_own = nullptr) {
     uint4* dst = peer_recv_base + (size_t)(seq & 1u) * slot_stride_u4;
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     size_t stride = (size_t)gridDim.x * blockDim.x;
@@ -409,6 +411,7 @@ k_tp2_pf_push_f32_pack16(float4* __restrict__ src_f32,
         ph[2] = __floats2half2_rn(b.x, b.y);
         ph[3] = __floats2half2_rn(b.z, b.w);
         dst[i] = packed;
+        if (out_f16_own) out_f16_own[i] = packed;
         if constexpr (SYM_ROUND) {
             const float2 r0 = __half22float2(ph[0]);
             const float2 r1 = __half22float2(ph[1]);
@@ -566,7 +569,8 @@ k_tp2_pf_wait_unpack16_f32(const uint4* __restrict__ local_recv_base,
                            size_t n_u4_f16,
                            size_t slot_stride_u4,
                            uint32_t seq,
-                           uint32_t* __restrict__ err_flag) {
+                           uint32_t* __restrict__ err_flag,
+                           uint4* __restrict__ out_f16_peer = nullptr) {
     __shared__ uint32_t s_err;
     if (threadIdx.x == 0) {
         uint32_t to = 0;
@@ -589,6 +593,7 @@ k_tp2_pf_wait_unpack16_f32(const uint4* __restrict__ local_recv_base,
     size_t stride = (size_t)gridDim.x * blockDim.x;
     for (size_t i = idx; i < n_u4_f16; i += stride) {
         const uint4 rb = ld_cv_v4_u32(recv + i);
+        if (out_f16_peer) out_f16_peer[i] = rb;
         const __half2* bh = reinterpret_cast<const __half2*>(&rb);
         const float2 p0 = __half22float2(bh[0]);
         const float2 p1 = __half22float2(bh[1]);
@@ -801,8 +806,9 @@ void Tp2Runtime::allreduce_decode_f32(int rank, float* x, int n_elems, uint32_t 
             x, rb.dec_mbox, rb.peer_dec_mbox, rb.step_tag, call_id, n_elems, rb.err);
     } else {
         const int n_pairs = n_elems / 2;
-        const int grid = std::min(32, std::max(1, (n_pairs + 255) / 256));
-        k_tp2_dec_ll_ar_f32_wire16<<<grid, 256, 0, st>>>(
+        const int bdim = (n_pairs <= 2048) ? 64 : 256;
+        const int grid = std::min(32, std::max(1, (n_pairs + bdim - 1) / bdim));
+        k_tp2_dec_ll_ar_f32_wire16<<<grid, bdim, 0, st>>>(
             x, rb.dec_mbox, rb.peer_dec_mbox, rb.step_tag, call_id, n_pairs, rb.err);
     }
 }
@@ -830,12 +836,14 @@ void Tp2Runtime::allreduce_decode_moe_persistent(int rank, float* fo, const floa
             k_tp2_dec_ll_ar_moe_pers<true, false><<<grid, 256, 0, st>>>(
                 fo, sg, d_buf, n_embd, n_rows, rb.dec_mbox, rb.peer_dec_mbox, rb.step_tag, call_id, rb.err);
     } else {
-        const int grid = std::min(32, std::max(1, ((n_elems / 2) + 255) / 256));
+        const int n_pairs = n_elems / 2;
+        const int bdim = (n_pairs <= 2048) ? 64 : 256;
+        const int grid = std::min(32, std::max(1, (n_pairs + bdim - 1) / bdim));
         if (det_int32)
-            k_tp2_dec_ll_ar_moe_pers<false, true><<<grid, 256, 0, st>>>(
+            k_tp2_dec_ll_ar_moe_pers<false, true><<<grid, bdim, 0, st>>>(
                 fo, sg, d_buf, n_embd, n_rows, rb.dec_mbox, rb.peer_dec_mbox, rb.step_tag, call_id, rb.err);
         else
-            k_tp2_dec_ll_ar_moe_pers<false, false><<<grid, 256, 0, st>>>(
+            k_tp2_dec_ll_ar_moe_pers<false, false><<<grid, bdim, 0, st>>>(
                 fo, sg, d_buf, n_embd, n_rows, rb.dec_mbox, rb.peer_dec_mbox, rb.step_tag, call_id, rb.err);
     }
 }
@@ -926,20 +934,23 @@ void Tp2Runtime::prefill_rs_half_f16(int rank, void* buf_half, int M_rows, int c
         half_u4, rb.max_pf_u4, seq, rb.err);
 }
 
-void Tp2Runtime::prefill_ag_half_f32_sym16(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st) const {
+void Tp2Runtime::prefill_ag_half_f32_sym16(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st,
+                                           void* out_f16) const {
     const RankCommBuf& rb = r[rank];
     const int mid = M_rows / 2;
     const size_t half_elems = (size_t)mid * (size_t)cols;
     float* own_ptr  = buf + (rank == 0 ? 0ull : half_elems);
     float* peer_dst = buf + (rank == 0 ? half_elems : 0ull);
     const size_t n_u4_f16 = half_elems / 8;
-    // SYM_ROUND=true ensures both GPUs hold bit-identical F32 values (identical MoE router top-k!)
+    uint4* f16_base = reinterpret_cast<uint4*>(out_f16);
+    uint4* f16_own  = f16_base ? (f16_base + (rank == 0 ? 0ull : n_u4_f16)) : nullptr;
+    uint4* f16_peer = f16_base ? (f16_base + (rank == 0 ? n_u4_f16 : 0ull)) : nullptr;
     k_tp2_pf_push_f32_pack16<true><<<136, 256, 0, st>>>(
         reinterpret_cast<float4*>(own_ptr), reinterpret_cast<uint4*>(rb.peer_pf_recv),
-        rb.peer_pf_flag, rb.pf_done_cnt, n_u4_f16, rb.max_pf_u4, seq, rb.err);
+        rb.peer_pf_flag, rb.pf_done_cnt, n_u4_f16, rb.max_pf_u4, seq, rb.err, f16_own);
     k_tp2_pf_wait_unpack16_f32<<<136, 256, 0, st>>>(
         reinterpret_cast<const uint4*>(rb.pf_recv), reinterpret_cast<float4*>(peer_dst),
-        rb.pf_flag, n_u4_f16, rb.max_pf_u4, seq, rb.err);
+        rb.pf_flag, n_u4_f16, rb.max_pf_u4, seq, rb.err, f16_peer);
 }
 
 void Tp2Runtime::prefill_ag_half_raw_f32(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st) const {

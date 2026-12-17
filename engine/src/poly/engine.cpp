@@ -2753,7 +2753,9 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         if (ndev < 2 || dev0 == dev1)
             throw std::runtime_error("--tp 2 requires 2 visible CUDA GPUs");
         // SHALE_V08_TP2_PHASE2A
+        // SHALE_V08_TP2_PHASE2B_P2
         setenv("STRATA_GDN_MMA_TURING", "1", 0);
+        setenv("STRATA_PF_F16ACC_SM75", "3", 0);
         Options to = o;
         const char* mtp_env = std::getenv("STRATA_TP2_MTP");
         if (mtp_env && mtp_env[0] != '\0' && std::atoi(mtp_env) == 0) {
@@ -3153,13 +3155,13 @@ void Engine::tp2_prefill_rs_half(void* buf, int n_rows, int cols, bool is_f16) {
 #endif
 }
 
-void Engine::tp2_prefill_ag_half_f32(float* buf, int n_rows, int cols) {
+void Engine::tp2_prefill_ag_half_f32(float* buf, int n_rows, int cols, void* out_f16) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     if (!tp2() || !tp_rt_) return;
     const uint32_t seq = ++tp_pf_seq_;
-    tp_rt_->prefill_ag_half_f32_sym16(tp_rank_, buf, n_rows, cols, seq, cs(st_));
+    tp_rt_->prefill_ag_half_f32_sym16(tp_rank_, buf, n_rows, cols, seq, cs(st_), out_f16);
 #else
-    (void) buf; (void) n_rows; (void) cols;
+    (void) buf; (void) n_rows; (void) cols; (void) out_f16;
 #endif
 }
 
@@ -10728,7 +10730,7 @@ void Engine::run(const int32_t* tokens, int n) {
     carry_in(pos_ - pass_at_, n);
 
     int split_first = whole_first_layers();
-    if (split_first == 0 && (d4_mask & 4) && !block_pass_ && hi_ - lo_ > 4 && !bell_on(n)) split_first = 1;
+    if (split_first == 0 && !tp2() && (d4_mask & 4) && !block_pass_ && hi_ - lo_ > 4 && !bell_on(n)) split_first = 1;
     bool defer_begin = false;
     if (split_first > 0 && replay && n < kStageRows && !bell_on(n) && card_moe(n) && defer_begin_step_after_first(n)) {
         bool all_ok = true;
@@ -11994,7 +11996,10 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
         } else {
             tail();
         }
-        if (want_logits) ck(cudaStreamSynchronize(cs(st_)), "eval");
+        if (want_logits) {
+            ck(cudaStreamSynchronize(cs(st_)), "eval");
+            if (!draft_) { st_synced_ = true; dr_buf_synced_ = true; }
+        }
         if (sampled_ok_ && gpu_sample_.h_sampled[0] < 0) {
             // Degenerate flat-distribution fallback: copy logits row to host for CPU Sampler::pick
             ck(cudaMemcpyAsync(h_logits_, logits_, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,
