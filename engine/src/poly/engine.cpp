@@ -6390,6 +6390,12 @@ void Engine::embed(int32_t token, float* dst) const {
 }
 
 void Engine::images(const Image* im, int n) {
+    // SHALE_V08_TP2_PHASE2H: mirror multimodal patch descriptors & IMRoPE grids to Rank 1 for TP=2 GPU Vision
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (tp2_master() && !tp_in_dispatch_) {
+        tp_peer_->images(im, n);
+    }
+#endif
     for (int i = 0; i < n; ++i) {
         const Image& a = im[i];
         if (a.n < 1 || a.nx < 1 || a.n % a.nx != 0 || !a.rows || a.at < (i ? im[i - 1].at + im[i - 1].n : 0))
@@ -6699,23 +6705,27 @@ int Engine::tp2_async_nvlink_mode() {
 #endif
 }
 
-void* Engine::tp2_get_cached_f16w(const Dev& w) {
+// SHALE_V08_TP2_PHASE2H: 2100 MiB single-arena FP16 weight cache (covers dense + 80x GR down_inject, >=3 GiB headroom)
+void* Engine::tp2_alloc_f16w_slot(const void* key, size_t bytes, bool& existed) {
+    existed = false;
 #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
-    (void) w;
+    (void) key; (void) bytes;
     return nullptr;
 #else
     static const bool tp2_f16w_cache_on = [] {
         const char* v = std::getenv("STRATA_TP2_F16W_CACHE");
         return !(v != nullptr && v[0] != '\0' && std::atoi(v) == 0);
     }();
-    if (!tp2() || !tp2_f16w_cache_on || recording_ || !w.p) return nullptr;
-    auto it = tp2_f16w_cache_.find(w.p);
-    if (it != tp2_f16w_cache_.end()) return it->second;
-    const size_t w_bytes = (size_t) w.n_out * (size_t) w.n_in * 2u;
-    const size_t aligned = (w_bytes + 255u) & ~size_t(255u);
+    if (!tp2() || !tp2_f16w_cache_on || recording_ || !key || bytes == 0) return nullptr;
+    auto it = tp2_f16w_cache_.find(key);
+    if (it != tp2_f16w_cache_.end()) {
+        existed = true;
+        return it->second;
+    }
+    const size_t aligned = (bytes + 255u) & ~size_t(255u);
     if (!tp2_f16w_arena_tried_) {
         tp2_f16w_arena_tried_ = true;
-        constexpr size_t kArenaWant = size_t(1600) << 20;
+        constexpr size_t kArenaWant = size_t(2100) << 20;
         constexpr size_t kMinFreeHeadroom = size_t(3072) << 20;
         size_t free_b = 0, tot_b = 0;
         if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b > kMinFreeHeadroom + (size_t(256) << 20)) {
@@ -6733,15 +6743,32 @@ void* Engine::tp2_get_cached_f16w(const Dev& w) {
     }
     if (!tp2_f16w_arena_ || tp2_f16w_arena_off_ + aligned > tp2_f16w_arena_cap_) return nullptr;
     void* cw = tp2_f16w_arena_ + tp2_f16w_arena_off_;
+    tp2_f16w_arena_off_ += aligned;
+    tp2_f16w_bytes_ += aligned;
+    tp2_f16w_cache_.emplace(key, cw);
+    return cw;
+#endif
+}
+
+void* Engine::tp2_get_cached_f16w(const Dev& w) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
+    (void) w;
+    return nullptr;
+#else
+    if (!w.p) return nullptr;
+    bool existed = false;
+    const size_t w_bytes = (size_t) w.n_out * (size_t) w.n_in * 2u;
+    void* cw = tp2_alloc_f16w_slot(w.p, w_bytes, existed);
+    if (!cw || existed) return cw;
     bool deq_ok = false;
     if (w.soa == 1)
         deq_ok = kernels::dense_soa32_dequant_f16((int) w.type, w.p, w.n_in, w.n_out, reinterpret_cast<uint16_t*>(cw), st_);
     else if (w.soa == 2)
         deq_ok = kernels::dense_q8_soa_dequant_f16(w.p, w.n_in, w.n_out, reinterpret_cast<uint16_t*>(cw), st_);
-    if (!deq_ok) return nullptr;
-    tp2_f16w_arena_off_ += aligned;
-    tp2_f16w_bytes_ += aligned;
-    tp2_f16w_cache_.emplace(w.p, cw);
+    if (!deq_ok) {
+        tp2_f16w_cache_.erase(w.p);
+        return nullptr;
+    }
     return cw;
 #endif
 }
@@ -6756,6 +6783,19 @@ bool Engine::try_lin_fp16tc_f16x(const Dev& w, const void* x_f16, void* y_f16, i
     if (!cw) return false;
     return gemm_f16w_f16tc_sm75(blas_, cw, reinterpret_cast<const float*>(x_f16), reinterpret_cast<float*>(y_f16),
                                 const_cast<void*>(x_f16), /*x_cached=*/true, w.n_in, w.n_out, n, /*y_is_f16=*/true);
+#endif
+}
+
+bool Engine::try_lin_fp16tc_f16x_f32out(const Dev& w, const void* x_f16, float* y_f32, int n) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
+    (void) w; (void) x_f16; (void) y_f32; (void) n;
+    return false;
+#else
+    if (!can_fp16tc_prompt(w, n) || w.scale != 1.0f || !x_f16 || !y_f32) return false;
+    void* cw = tp2_get_cached_f16w(w);
+    if (!cw) return false;
+    return gemm_f16w_f16tc_sm75(blas_, cw, reinterpret_cast<const float*>(x_f16), y_f32,
+                                const_cast<void*>(x_f16), /*x_cached=*/true, w.n_in, w.n_out, n, /*y_is_f16=*/false);
 #endif
 }
 
@@ -12135,7 +12175,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
             });
         } catch (...) { tp_in_dispatch_ = false; throw; }
         tp_in_dispatch_ = false;
-        if (n > 16 || (tp_rt_->dec_step_seq & 63u) == 0u) {
+        if (!in_read_ && (n > 16 || (tp_rt_->dec_step_seq & 63u) == 0u)) {
             if (const uint32_t eb = tp_rt_->check_errors(); eb != 0)
                 throw std::runtime_error("TP=2 NVLink comm error bitmask=" + std::to_string(eb));
         }
@@ -12600,6 +12640,12 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         }
         behind.wait();
         settle.now();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        if (tp2_master() && tp_rt_) {
+            if (const uint32_t eb = tp_rt_->check_errors(); eb != 0)
+                throw std::runtime_error("TP=2 NVLink comm error bitmask=" + std::to_string(eb));
+        }
+#endif
         if (n > 0) on_read_done(fast_pos0, n);
         return true;
     }

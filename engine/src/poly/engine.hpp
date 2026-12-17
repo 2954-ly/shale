@@ -1277,10 +1277,14 @@ protected:
     // SHALE_V08_TP2_PHASE2G_STEP4
     bool sh_own_done_ = false;
     void* sh_ag_f16_ = nullptr;
+    // SHALE_V08_TP2_PHASE2H
     bool gdn_wqkv_own_done_ = false;
+    bool qsa_wq_own_done_ = false;
     void* gdn_ag_f16_ = nullptr;
+    void* tp2_alloc_f16w_slot(const void* key, size_t bytes, bool& existed);
     void* tp2_get_cached_f16w(const Dev& w);
     bool try_lin_fp16tc_f16x(const Dev& w, const void* x_f16, void* y_f16, int n);
+    bool try_lin_fp16tc_f16x_f32out(const Dev& w, const void* x_f16, float* y_f32, int n);
     bool try_lin_fp16tc_split_rs(const Dev& w, const float* x, float* y, int n);
     static int tp2_async_nvlink_mode();
     bool tp2() const { return tp_size_ == 2; }

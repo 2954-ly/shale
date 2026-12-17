@@ -825,7 +825,10 @@ void Tp2Runtime::init(int dev0, int dev1, int max_dec_tokens, int max_pf_tokens,
         ck(cudaMemset(r[i].argmax_keys, 0, (size_t)max_dec_tokens * sizeof(unsigned long long)), "argmax_keys memset");
         ck(cudaMalloc(&r[i].err, sizeof(uint32_t)), "err");
         ck(cudaMemset(r[i].err, 0, sizeof(uint32_t)), "err memset");
-        ck(cudaStreamCreateWithFlags(&r[i].pf_comm_st, cudaStreamNonBlocking), "pf_comm_st");
+        // SHALE_V08_TP2_PHASE2H: high-priority comm stream lets 1-thread release signal preempt GEMM waves (<2 us)
+        int lo_prio = 0, hi_prio = 0;
+        (void) cudaDeviceGetStreamPriorityRange(&lo_prio, &hi_prio);
+        ck(cudaStreamCreateWithPriority(&r[i].pf_comm_st, cudaStreamNonBlocking, hi_prio), "pf_comm_st");
         ck(cudaEventCreateWithFlags(&r[i].pf_ev_ready, cudaEventDisableTiming), "pf_ev_ready");
         ck(cudaEventCreateWithFlags(&r[i].pf_ev_done,  cudaEventDisableTiming), "pf_ev_done");
     }

@@ -1641,10 +1641,26 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
             }
             return;
         }
-        uint16_t* const w_f16 = reinterpret_cast<uint16_t*>(tc_base);
-        q4_q8_soa_dequant_rows_f16(w.down_inject.p, w.down_inject.n_in, w.down_inject.n_out,
-                                   0, hc_lr_, w_f16, st_);
-        gemm_f16w_f16tc_sm75(blas_, w_f16, gr_xn_, gr_lo_, gr_xn_, true, hc_dim_, hc_lr_, n);
+        // SHALE_V08_TP2_PHASE2H: cache GR w.down_inject [0..hc_lr_) FP16 slice in single bump arena (0 repeated dequants)
+        void* w_f16_ptr = tc_base;
+#if !defined(STRATA_USE_HIP)
+        if (tp2() && !recording_) {
+            bool existed = false;
+            const void* const gr_key = reinterpret_cast<const uint8_t*>(w.down_inject.p) + 1;
+            if (void* cw = tp2_alloc_f16w_slot(gr_key, (size_t) hc_dim_ * (size_t) hc_lr_ * 2u, existed)) {
+                if (!existed) {
+                    q4_q8_soa_dequant_rows_f16(w.down_inject.p, w.down_inject.n_in, w.down_inject.n_out,
+                                               0, hc_lr_, reinterpret_cast<uint16_t*>(cw), st_);
+                }
+                w_f16_ptr = cw;
+            }
+        }
+#endif
+        if (w_f16_ptr == tc_base) {
+            q4_q8_soa_dequant_rows_f16(w.down_inject.p, w.down_inject.n_in, w.down_inject.n_out,
+                                       0, hc_lr_, reinterpret_cast<uint16_t*>(tc_base), st_);
+        }
+        gemm_f16w_f16tc_sm75(blas_, w_f16_ptr, gr_xn_, gr_lo_, gr_xn_, true, hc_dim_, hc_lr_, n);
         q4_gr_silu_i8m_inj4(gr_lo_, gr_lo_inj_, mqx_, out_inj, hc_lr_, hc_, n, st_);
         down_done = true;
     }
@@ -3636,7 +3652,23 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
         }
         idx_store_pool(B, pos, n);
     }
-    if (!qkv_proj_done) lin_xn_prompt(B.wq, qg_, n);
+    if (!qkv_proj_done) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        bool wq_split_ok = false;
+        if (std::exchange(qsa_wq_own_done_, false) && gdn_ag_f16_ && n >= 1024) {
+            const int n_eff = (n + 1) & ~1;
+            const int m0 = n_eff >> 1;
+            const int peer_r0 = (tp_rank_ == 0) ? m0 : 0;
+            const int peer_m  = (tp_rank_ == 0) ? (n - m0) : m0;
+            const uint16_t* const ag_peer = reinterpret_cast<const uint16_t*>(gdn_ag_f16_) + (size_t) peer_r0 * (size_t) n_embd_;
+            float* const qg_peer = qg_ + (size_t) peer_r0 * (size_t) B.wq.n_out;
+            wq_split_ok = try_lin_fp16tc_f16x_f32out(B.wq, ag_peer, qg_peer, peer_m);
+        }
+        if (!wq_split_ok) lin_xn_prompt(B.wq, qg_, n);
+#else
+        lin_xn_prompt(B.wq, qg_, n);
+#endif
+    }
 #endif
     head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
                    st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
@@ -4350,6 +4382,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     sh_own_done_ = false;
     sh_ag_f16_ = nullptr;
     gdn_wqkv_own_done_ = false;
+    qsa_wq_own_done_ = false;
     gdn_ag_f16_ = nullptr;
     const bool deferred = gr_deferred_write_;
     gr_deferred_write_ = false;
@@ -4447,6 +4480,23 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
             uint16_t* const qkv_own = reinterpret_cast<uint16_t*>(qkv_gate_) + (size_t) hc_r0 * (size_t) B.wqkv_gate.n_out;
             if (try_lin_fp16tc_f16x(B.wqkv_gate, ag_own, qkv_own, own_m)) {
                 gdn_wqkv_own_done_ = true;
+                gdn_ag_f16_ = ag_f16;
+            }
+            tp_rt_->prefill_ag_wait_copy_only(tp_rank_, ag_peer, half_u4, ag_seq, cs(st_));
+        } else if (amode_attn > 0 && tp_rt_ && hc_half_active_ && skip_ag_f32 && !B.gdn &&
+                   !rows_of_ && !recording_ && !opt_.dump && B.wq.p && B.wq.scale == 1.0f &&
+                   can_fp16tc_prompt(B.wq, n)) {
+            const int peer_r0 = (tp_rank_ == 0) ? hc_m0 : 0;
+            const int own_m = (tp_rank_ == 0) ? hc_m0 : (n - hc_m0);
+            uint16_t* const ag16 = reinterpret_cast<uint16_t*>(ag_f16);
+            uint16_t* const ag_own  = ag16 + (size_t) hc_r0   * (size_t) n_embd_;
+            uint16_t* const ag_peer = ag16 + (size_t) peer_r0 * (size_t) n_embd_;
+            const size_t half_u4 = (size_t) hc_m0 * (size_t) n_embd_ * sizeof(uint16_t) / 16u;
+            const uint32_t ag_seq = ++tp_pf_seq_;
+            tp_rt_->prefill_ag_pack_only_and_push_async(tp_rank_, xn_own, ag_own, half_u4, ag_seq, cs(st_), amode_attn);
+            float* const qg_own = qg_ + (size_t) hc_r0 * (size_t) B.wq.n_out;
+            if (try_lin_fp16tc_f16x_f32out(B.wq, ag_own, qg_own, own_m)) {
+                qsa_wq_own_done_ = true;
                 gdn_ag_f16_ = ag_f16;
             }
             tp_rt_->prefill_ag_wait_copy_only(tp_rank_, ag_peer, half_u4, ag_seq, cs(st_));
