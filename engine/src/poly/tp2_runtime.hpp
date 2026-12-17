@@ -235,8 +235,10 @@ struct Tp2Runtime {
     // Broadcast single last row buf[M_rows-1] from Rank 1 to Rank 0 (32 KB for hc_dim=8192, ~1 us)
     void prefill_bcast_last_row_f32(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st) const;
 
-    // Vocab-Parallel LM Head Local Argmax
+    // SHALE_V08_TP2_PHASE2B_P1
+    // Vocab-Parallel LM Head Local Argmax (raw logit, exact global token id)
     void vocab_argmax(int rank, const float* logits, int T, float* best_v, int* best_i, cudaStream_t st) const;
+    void vocab_argmax_likeliest(int rank, const float* logits, int T, void* out_likeliest, cudaStream_t st) const;
 
     uint32_t check_errors() const;
 };

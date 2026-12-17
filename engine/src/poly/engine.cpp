@@ -11871,20 +11871,21 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
         if (n <= 16) tp_rt_->next_decode_step_tag();
         tp_in_dispatch_ = true;
         try {
+            // SHALE_V08_TP2_PHASE2B_P1
             tp_coord_->run([&](int r) {
                 Engine* eng = (r == 0 ? this : tp_peer_.get());
                 eng->eval(tokens, n, want_logits);
-                if (want_logits) ck(cudaStreamSynchronize(cs(eng->st_)), "tp2 eval sync");
             });
         } catch (...) { tp_in_dispatch_ = false; throw; }
         tp_in_dispatch_ = false;
-        if (const uint32_t eb = tp_rt_->check_errors(); eb != 0)
-            throw std::runtime_error("TP=2 NVLink comm error bitmask=" + std::to_string(eb));
+        if (n > 16 || (tp_rt_->dec_step_seq & 63u) == 0u) {
+            if (const uint32_t eb = tp_rt_->check_errors(); eb != 0)
+                throw std::runtime_error("TP=2 NVLink comm error bitmask=" + std::to_string(eb));
+        }
         if (want_logits) {
             if (want_picks && picks_ && tp_peer_->picks_) {
                 const Likeliest a = h_picks_[0];
-                Likeliest b = tp_peer_->h_picks_[0];
-                b.token += tp_peer_->tp_vocab_lo_;
+                const Likeliest b = tp_peer_->h_picks_[0];
                 if (b.prob > a.prob || (b.prob == a.prob && b.token < a.token)) h_picks_[0] = b;
             } else {
                 std::memcpy(h_logits_ + tp_peer_->tp_vocab_lo_, tp_peer_->h_logits_,
@@ -11967,6 +11968,10 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
             finish_logits(logits_, 1);
             const int lv = tp2() ? tp_vocab_n_ : n_vocab_;
             if (picks) {   // the lowest id of the largest score, as most_likely() picks it
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+                if (tp2() && tp_rt_) tp_rt_->vocab_argmax_likeliest(tp_rank_, logits_, 1, d_picks_, cs(st_));
+                else
+#endif
                 likeliest(logits_, lv, d_picks_, st_);
                 ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)), "logits");
                 return;
@@ -12686,17 +12691,17 @@ void Engine::window(const int32_t* tokens, int t) {
             tp_coord_->run([&](int r) {
                 Engine* eng = (r == 0 ? this : tp_peer_.get());
                 eng->window(tokens, t);
-                ck(cudaStreamSynchronize(cs(eng->st_)), "tp2 window sync");
             });
         } catch (...) { tp_in_dispatch_ = false; throw; }
         tp_in_dispatch_ = false;
-        if (const uint32_t eb = tp_rt_->check_errors(); eb != 0)
-            throw std::runtime_error("TP=2 NVLink comm error bitmask=" + std::to_string(eb));
+        if ((tp_rt_->dec_step_seq & 63u) == 0u) {
+            if (const uint32_t eb = tp_rt_->check_errors(); eb != 0)
+                throw std::runtime_error("TP=2 NVLink comm error bitmask=" + std::to_string(eb));
+        }
         if (want_picks && picks_ && tp_peer_->picks_) {
             for (int i = 0; i < t; ++i) {
                 const Likeliest a = h_picks_[i];
-                Likeliest b = tp_peer_->h_picks_[i];
-                b.token += tp_peer_->tp_vocab_lo_;
+                const Likeliest b = tp_peer_->h_picks_[i];
                 if (b.prob > a.prob || (b.prob == a.prob && b.token < a.token)) h_picks_[i] = b;
             }
         } else {
@@ -12795,7 +12800,7 @@ void Engine::window(const int32_t* tokens, int t) {
 #if defined(STRATA_GPU_METAL)
         false;
 #else
-        !opt_.dump && !tp2() && decode_graph_sm75() && tail_graph_on && !want_fuse && t >= 1 && t <= 8 && t < kStageRows;
+        !opt_.dump && decode_graph_sm75() && tail_graph_on && !want_fuse && t >= 1 && t <= 8 && t < kStageRows;
 #endif
     int tail_mode = 0;
     if (tail_can_graph) {
@@ -12844,6 +12849,10 @@ void Engine::window(const int32_t* tokens, int t) {
                         lin(output_, h, wlogits_, t);
                         finish_logits(wlogits_, t);
                         if (tail_mode == 3) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+                            if (tp2() && tp_rt_) tp_rt_->vocab_argmax_likeliest(tp_rank_, wlogits_, t, d_picks_, cs(st_));
+                            else
+#endif
                             likeliest_rows(wlogits_, tp2() ? tp_vocab_n_ : n_vocab_, t, d_picks_, st_);
                             ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost,
                                                cs(st_)),
@@ -12882,6 +12891,10 @@ void Engine::window(const int32_t* tokens, int t) {
             finish_logits(wlogits_, t);
             const int lv = tp2() ? tp_vocab_n_ : n_vocab_;
             if (picks) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+                if (tp2() && tp_rt_) tp_rt_->vocab_argmax_likeliest(tp_rank_, wlogits_, t, d_picks_, cs(st_));
+                else
+#endif
                 likeliest_rows(wlogits_, lv, t, d_picks_, st_);
                 ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
                    "logits");
@@ -13239,8 +13252,10 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
             });
         } catch (...) { tp_in_dispatch_ = false; throw; }
         tp_in_dispatch_ = false;
-        if (const uint32_t eb = tp_rt_->check_errors(); eb != 0)
-            throw std::runtime_error("TP=2 NVLink draft comm error bitmask=" + std::to_string(eb));
+        if ((tp_rt_->dec_step_seq & 63u) == 0u) {
+            if (const uint32_t eb = tp_rt_->check_errors(); eb != 0)
+                throw std::runtime_error("TP=2 NVLink draft comm error bitmask=" + std::to_string(eb));
+        }
         if (prob) *prob = out_prob;
         return out_tok;
     }

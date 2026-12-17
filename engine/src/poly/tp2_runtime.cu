@@ -671,6 +671,7 @@ k_tp2_vocab_argmax(const float* __restrict__ logits,
     if ((threadIdx.x & 31) == 0) atomicMax(&tmp_keys[t], best);
 }
 
+// SHALE_V08_TP2_PHASE2B_P1
 __global__ void k_tp2_vocab_argmax_fin(unsigned long long* __restrict__ tmp_keys,
                                        int T,
                                        float* __restrict__ best_v,
@@ -680,6 +681,19 @@ __global__ void k_tp2_vocab_argmax_fin(unsigned long long* __restrict__ tmp_keys
     const unsigned long long k = tmp_keys[t];
     best_v[t] = ordered_u32_to_float((uint32_t)(k >> 32));
     best_i[t] = (int)(~(uint32_t)k);
+    tmp_keys[t] = 0ULL;
+}
+
+// Writes strata::poly::Likeliest { int32_t token; float prob(raw_logit); } directly for Graph-safe TP=2 picks!
+struct Tp2LikeliestOut { int32_t token; float logit; };
+__global__ void k_tp2_vocab_argmax_likeliest_fin(unsigned long long* __restrict__ tmp_keys,
+                                                 int T,
+                                                 Tp2LikeliestOut* __restrict__ out) {
+    const int t = threadIdx.x;
+    if (t >= T) return;
+    const unsigned long long k = tmp_keys[t];
+    out[t].token = (int32_t)(~(uint32_t)k);
+    out[t].logit = ordered_u32_to_float((uint32_t)(k >> 32));
     tmp_keys[t] = 0ULL;
 }
 
@@ -964,6 +978,14 @@ void Tp2Runtime::vocab_argmax(int rank, const float* logits, int T, float* best_
     const Qwen4Tp2Shard& sh = shard[rank];
     k_tp2_vocab_argmax<<<dim3(32, T), 256, 0, st>>>(logits, sh.vocab_n, sh.vocab_lo, rb.argmax_keys, rb.err);
     k_tp2_vocab_argmax_fin<<<1, std::max(32, T), 0, st>>>(rb.argmax_keys, T, best_v, best_i);
+}
+
+void Tp2Runtime::vocab_argmax_likeliest(int rank, const float* logits, int T, void* out_likeliest, cudaStream_t st) const {
+    const RankCommBuf& rb = r[rank];
+    const Qwen4Tp2Shard& sh = shard[rank];
+    k_tp2_vocab_argmax<<<dim3(32, T), 256, 0, st>>>(logits, sh.vocab_n, sh.vocab_lo, rb.argmax_keys, rb.err);
+    k_tp2_vocab_argmax_likeliest_fin<<<1, std::max(32, T), 0, st>>>(
+        rb.argmax_keys, T, reinterpret_cast<Tp2LikeliestOut*>(out_likeliest));
 }
 
 uint32_t Tp2Runtime::check_errors() const {
