@@ -1,9 +1,10 @@
-# Shale v0.6 Hardware Presets (`sm_75` Turing)
+# Shale v0.8 Hardware Presets (`sm_75` Turing)
 
 > **Honesty & Verification Policy**: We strictly label which presets have been **locally benchmarked on physical hardware** vs. which are **VRAM-budgeted reference configurations** calculated from model/KV/expert memory footprints. We never fabricate throughput numbers for untested cards. All paths use `/path/to/...` placeholders.
 
 | Preset File | Target GPU (`sm_75`) | VRAM / Bandwidth | Status | Recommended Quant & Strategy |
 | :--- | :--- | :---: | :---: | :--- |
+| [`rtx2080ti-22gb-tp2-nvlink.sh`](./rtx2080ti-22gb-tp2-nvlink.sh) / [`.json`](./rtx2080ti-22gb-tp2-nvlink.json) | **2× Modded RTX 2080 Ti 22GB (NVLink TP=2)** | 44 GiB / 2× 616 GB/s *(stock clocks & stock 250W PL)* | **Hardware-Verified (`v0.8`)** | `Qwen4-35B-A3B` (`v4-Standard-Mixed-Q4_K_M` + 39G PLE) + `DFlash2-Q4 (W=8)` or `MTP-1207 (W=16)` + `80,512` bilingual draft vocab, **10,240/10,240 experts 100% VRAM-resident**, **True `1M` full-VRAM `q8_0` KV (`19.4–20.4 GiB/card`)**, co-resident CUDA `strata-vision --gpu` (`819 MiB`). |
 | [`rtx2080ti-22gb-mod.sh`](./rtx2080ti-22gb-mod.sh) / [`.json`](./rtx2080ti-22gb-mod.json) | **Modded RTX 2080 Ti 22GB** | 22 GiB / 616 GB/s *(sweet spot: 7400 MHz MEM / +90 MHz GR)* | **Hardware-Verified (`v0.6`)** | `Qwen4-35B-A3B` (`SC117` abliterated `GSQ-RCO IQ3_XXS`) + `qwen4-draft-80512-bilingual.bin` + `1207 MTP`, **10,496/10,496 experts 100% VRAM-resident**, **`256K` pure VRAM hot ring (`--kv-resident 262144`) + `512K` UVA hybrid ring (`--max-context 524288`)**, steady peak **`~21.0–21.3 GiB`**, `T=0.7, top_p=0.9`, `answer_room: false`, `min_max_tokens: 32768`. |
 | [`tesla-t4-16gb.sh`](./tesla-t4-16gb.sh) | **NVIDIA Tesla T4 16GB** | 16 GiB / 320 GB/s | **VRAM-Budget Reference** *(untested locally)* | `Qwen4-35B-A3B` (`IQ3_XXS` / `IQ2_S`) with `--vram-pool` dynamic expert streaming (`--kv-resident 8192`, `STRATA_LMHEAD_PRUNE_SM75=0` to save 225 MiB for resident experts). |
 | [`rtx2080ti-11gb.sh`](./rtx2080ti-11gb.sh) | **Stock RTX 2080 Ti 11GB** | 11 GiB / 616 GB/s | **VRAM-Budget Reference** *(untested locally)* | `Qwen4-35B-A3B` (`IQ3_XXS` / `IQ2_XXS`) with partial VRAM expert pool + CPU/PCIe expert offload (`--kv-resident 4096`, `STRATA_LMHEAD_PRUNE_SM75=0`), or 7B–14B dense / smaller MoE models 100% in VRAM. |

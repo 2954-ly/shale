@@ -1,6 +1,6 @@
-# Shale (v0.6)
+# Shale (v0.8)
 
-**High-efficiency LLM inference engine pushing legacy & budget NVIDIA GPUs to their silicon limits — engineered at the register & SASS level for NVIDIA Turing (`sm_75`).**
+**High-efficiency LLM inference engine pushing legacy & budget NVIDIA GPUs to their silicon limits — engineered at the register & SASS level for NVIDIA Turing (`sm_75`), now scaling cleanly across Dual-GPU NVLink Tensor Parallelism (`--tp 2`).**
 
 > **Upstream Attribution & License**: **Shale** is a downstream fork of **[PolyStrata](https://github.com/simplexai-labs/PolyStrata)** (by VecSzn and the PolyStrata contributors) and **[Strata](https://github.com/Niko1221/Strata)** (by Niko1221 and the Strata contributors). Full upstream Git commit history and the original MIT [`LICENSE`](./LICENSE) are preserved intact.
 
@@ -8,7 +8,36 @@
 
 ---
 
-## Headline Results — Single Modded RTX 2080 Ti 22GB (`sm_75`, 320W) · `Qwen4-35B-A3B`
+## Headline Results — Dual RTX 2080 Ti 22GB NVLink TP=2 (`sm_75`, Stock 250W PL) · `Qwen4-35B-A3B` (`Q4_K_M`)
+
+- **Hardware**: **2× Modded NVIDIA RTX 2080 Ti 22GB** (`44 GiB` total VRAM, `TU102` Turing `sm_75`, **NVLink NV2 P2P**, **stock clocks & stock 250W power limit** — zero overclocking).
+- **Model & Footprint**: `Qwen4-35B-A3B` **`v4-Standard-Mixed-Q4_K_M`** + external 39G BF16 PLE + **`DFlash2-Q4` (`W=8`)** or **`MTP-1207` (`W=16`)** + `80,512` bilingual draft vocab. All **`10,240 / 10,240` routed experts 100% VRAM-resident** (`7.8 GiB/card`), **True `1M` (`1,048,576`) full-VRAM `q8_0` KV cache** (`19.4–20.4 GiB/card`, `58–61°C`, `0` CPU spill), plus co-resident CUDA `sm_75` **`strata-vision --gpu`** (`819 MiB` VRAM, `0.4 s` load).
+
+| Workload (`Shale v0.8`, 2× RTX 2080 Ti 22GB NVLink TP=2, Stock 250W) | Mode / Setting | Measured Throughput / Result |
+| :--- | :---: | :--- |
+| **16K Cold Prefill Breakthrough** | `IQ3_XXS Bare` / `Q4_K_M Bare` | **`10,007.3 tok/s`** (`IQ3`) · **`9,800.8 tok/s`** (`Q4_K_M`) |
+| **Peak Code Decode (`CODE16K_T0`)** | `Q4_K_M` + `MTP W=16`, `T=0` | **`929.9–973.4 tok/s`** (`100%` bit-exact `SHA16=a048525e58ee3635` vs `--tp 1`) |
+| **All-Round 13-Task Suite (`df2_full13`)** | `Q4_K_M` + `DFlash2-Q4 (W=8)` | **`443.7 tok/s` mean** (`378.2` agg) · 6-task core **`467.7 tok/s`** (`CF128 420.1`, `ZH 336.8`) |
+| **20-Task IQ Quality Benchmark (`IQ20`)** | `MTP W=16` / `DFlash2-Q4` | **`19 / 20 PASS`** (`MTP W=16`, `0` anomalies) · **`18 / 20 PASS`** (`DFlash2-Q4`, `434.8` agg) |
+| **True `1M` Full-VRAM `q8_0` (`1,048,192` tok)** | `DFlash2-Q4 (W=8)` · `Phase 6F` | Cold PF **`6,156.3 tok/s`** (`170.26 s`) · Decode **`268.8 tok/s`** (`20.0/19.4 GiB`, `58–61°C`) |
+| **True `1M` Full-VRAM `q8_0` (`1,048,192` tok)** | `MTP (W=16)` · `Phase 6F` | Cold PF **`6,058.0 tok/s`** (`173.03 s`) · Decode **`226.1 tok/s`** (`20.4/20.3 GiB`, `58–61°C`) |
+| **GPU Vision Co-Residency (`1M` + `Q4_K_M`)** | `strata-vision --gpu` (`mmproj Q8_0`) | `0.4 s` GPU load (`819 MiB`), **`20.7 / 19.0 GiB`** total VRAM (`38–40°C`) |
+| **Single-Card `--tp 1` Parity & Zero-Spill** | `cuobjdump` / `CODE16K_T0` | **`0` spill across all kernels**, **`0%` `--tp 1` regression**, bit-exact parity |
+
+### Dual-GPU `16K → 1M` Full-VRAM Scaling Curve (`Shale v0.8`, `Q4_K_M`, Warmed Single-Process Cold PF)
+
+| Context (`q8_0` Full-VRAM) | `DFlash2-Q4 (W=8)` PF (`tok/s`) | `DFlash2-Q4 (W=8)` DEC (`tok/s`) | `MTP (W=16)` PF (`tok/s`) | `MTP (W=16)` DEC (`tok/s`) | VRAM / Temp (`GPU0 / GPU1`) |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| `16K` (`16,000`) | `8,984.7` (`1.78 s`) | `335.6` | `8,923.1` (`1.79 s`) | `435.7` | `19.8 / 19.2 GiB` · `38–50°C` |
+| `64K` (`65,152`) | `8,975.1` (`7.26 s`) | `308.8` | `8,702.1` (`7.49 s`) | `353.6` | `19.8 / 19.2 GiB` · `43–53°C` |
+| `128K` (`130,688`) | `8,642.6` (`15.12 s`) | `285.7` | `8,389.7` (`15.58 s`) | `373.9` | `19.9 / 19.3 GiB` · `50–58°C` |
+| `256K` (`261,760`) | `8,073.8` (`32.42 s`) | **`340.1`** | `7,856.0` (`33.32 s`) | `295.3` | `19.9 / 19.3 GiB` · `56–61°C` |
+| `512K` (`523,904`) | `7,303.8` (`71.73 s`) | `229.3` | `7,152.5` (`73.25 s`) | `214.6` | `20.0 / 19.4 GiB` · `58–61°C` |
+| **`1M` (`1,048,192`)** | **`6,156.3` (`170.26 s`)** | **`268.8`** | **`6,058.0` (`173.03 s`)** | **`226.1`** | **`20.0 / 19.4 GiB` · `58–61°C`** |
+
+---
+
+## Single-Card Reference — Single Modded RTX 2080 Ti 22GB (`sm_75`, 320W) · `Shale v0.6`
 
 - **Hardware**: Single modded **NVIDIA RTX 2080 Ti 22GB** (`TU102`, Turing `sm_75`, 68 SMs, 352-bit GDDR6 **616 GB/s** @ 7400 MHz MEM / +90 MHz GR sweet spot, 320W TDP, 64 KiB max dynamic SMEM, no `cp.async`, no native BF16/FP8) + Intel Xeon E5-2698B v3 (2014 Haswell-EP) + 128 GB DDR3 + PCIe 3.0.
 - **Model & Memory Footprint**: `Qwen4-35B-A3B` (`SC117` weight-level abliterated **`GSQ-RCO IQ3_XXS`**, 40 Trunk layers [30 GDN + 10 QSA] + 1 MTP layer `qwen4-mtp-1207.gguf` + `80,512`-row wave-aligned bilingual draft vocab `qwen4-draft-80512-bilingual.bin`), **`10,496 / 10,496` experts 100% VRAM-resident** (`11.8 GiB`, `0` CPU spill), **`256K` pure VRAM hot ring (`--kv-resident 262144`) + `512K` UVA hybrid ring (`--max-context 524288`)**, steady peak **`~21.0–21.3 GiB`** VRAM.
@@ -69,14 +98,13 @@ Seeing `IQ3` in the filename often triggers skepticism about severe accuracy los
    - **Avoid high default `presence_penalty`**: We tested `presence_penalty=0.6` and intentionally removed it from the default preset because it degrades complex coding/3D geometry accuracy; only apply a mild penalty (e.g., `0.2–0.4`, accelerated by `STRATA_GPU_PENALTY_V05=1`) if an alternative quant still loops.
    - **Prevent silent 4K/8K client truncation**: Keep `"answer_room": false` and `"min_max_tokens": 32768` in server config so frontends sending small default `max_tokens` (e.g., `4096`/`8192`) do not cut off the model mid-`<think>` and produce empty answers.
    - **Engine-level fixes included in `v0.6`**: Fixed the `gpu_sample` `top_k=0` flat fallback edge case and `Engine::load_state()` async sync reset, eliminating sampling-path anomalies across long sessions.
-3. **Do NOT enable the GPU Vision Tower (`"vision": { "gpu": true }`) yet**:
-   - Shale has **not yet developed or integrated a dedicated low-overhead GPU vision tower** for single-card 22GB deployments.
-   - Enabling `strata-vision --gpu` reserves an extra `~1.1 GiB` of VRAM alongside the text engine — on a 22GB RTX 2080 Ti running the `256K` pure-VRAM hot ring + 100% resident experts, this causes OOM or forces shrinking the KV hot ring and degrades sustained throughput.
-   - Keep `"vision": { "gpu": false }` (CPU vision encoder) when multimodal input is needed, or omit the `vision` section completely for pure text/code workloads.
+3. **GPU Vision Tower (`"vision": { "gpu": true }`) — Dual-GPU v0.8 Supported vs Single-Card 22GB Caution**:
+   - **Dual-GPU 44GB (`--tp 2`, `v0.8`)**: Fully verified! Build `strata-vision` with `-DSTRATA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75-real` (`terminal/tools/vision`), set `--vram-reserve-mib 1536`, and enable `"vision": { "gpu": true }` (`819 MiB` VRAM, `0.4 s` GPU load alongside `1M` full-VRAM `Q4_K_M` + `DFlash2-Q4`).
+   - **Single-Card 22GB**: Keep `"vision": { "gpu": false }` (CPU vision encoder) when running a `256K` hot ring + 100% resident experts to avoid OOM.
 
 ---
 
-## Version Evolution (`v0.1` → `v0.6`)
+## Version Evolution (`v0.1` → `v0.8`)
 
 > **Benchmark Discipline**: `v0.1`–`v0.3.1` progression was measured on frozen `Qwen4-35B-A3B` (`IQ3_S`) cleanly separating Pure-SW vs `+1207 MTP`. From `v0.3.3`–`v0.6`, universal `5×5` persistent `IQ2/IQ3` MoE runs `SC117` abliterated `GSQ-RCO IQ3_XXS` + `1207 MTP` with all `10,496/10,496` experts 100% VRAM-resident (`256K` pure VRAM hot ring + `512K` UVA hybrid ring + `80,512` bilingual draft vocab in `v0.6`).
 
@@ -89,6 +117,7 @@ Seeing `IQ3` in the filename often triggers skepticism about severe accuracy los
 | **`v0.4`** (`shale-v0.4-m15-hotfix-release`, `M1–M15`) | **End-to-end Turing FP16 Tensor Core prefill pipeline (`0 B` extra VRAM)**: QSA Union bitmap (`M1`), zero-spill `i8m_k128` + `IQ1_M (T=29)` (`M2/M12`), 2-CTA single-plane FP16TC GDN (`M3/M13`), full-rate FP16TC Dense K-Quant/`Q8_0`/BF16 (`M7/M10`), FP16TC QSA indexer (`M9`, `4.65×`), MoE 128-bit dead-SMEM FP16 epilogue + Dual-KV `Bc=16` (`M14`), GDN `qkv_`/B.wo FP16 direct + half-size FP16 Embed H2D (`M15`). | 16K cold prefill **`2,808 → 5,571.7 med / 5,941.6 peak tok/s`** (**`2.00×–2.11×`**), `0.0%` M=1 decode regression, `0 B` extra VRAM. |
 | **`v0.5`** (`v0.5.0`, `D1–D6-D` + `81a234f42`) | **Six-stage Turing decode & penalty overhaul**: Dense SoA & BF16 Router Split-K (`D1`), fused GR down TC & SharedExp SwiGLU+Q8_1 (`D2`), **zero-snapshot GDN ping-pong banks** (`D3`), single-graph bank swap + Layer-0 PLE overlap + spin sync (`D4`), SMEM bitmask `route_and_group_lpt` (`D5`), fused K+V UVA store + 68-SM `fdec` Split-KV (`D6-B`), **zero-spill full-GPU sliding-window penalty kernel + Tail Graph Mode 4 (`D6-D`)**. | 4K `T=0.7` code **`534.1 tok/s`**; 16K code **`505.8–511.1 tok/s`**; penalized ZH **`250.64 tok/s` (`+18.1%`)**; 40-turn 3D pelican **`245.93 tok/s`** avg (peak **`315.3`**). |
 | **`v0.6`** (`v0.6.0`, `STRATA_*_V06`) | **512K long-context & decode-bubble breakthrough**: 2-pass `float4`+`MATCH.ANY` QSA Top-K & L2 multi-T FP16 TC QSA Score (`STRATA_PF_LONGCTX_V06`), SM-aware persistent MoE CTA scheduling (`STRATA_MOE_CTA_V06`), **coalesced 2KB/block UVA cold-KV prefill staging (`STRATA_PF_512K_V06`, `+34.5%` 510K PF)**, **`0 B`-extra-VRAM per-layer GPU cold-block cache & 15-bit QSA Top-K (`STRATA_DEC_512K_V06`)**, **`80,512` wave-aligned bilingual draft vocab + `O(1)`/Top-64 `spec_finalize` (`A-1`, `-34.6%` Draft Head, `-84 MiB` VRAM)**, graph recapture & RAM poll elimination (`A-2a`), low-reg Split-K & `uint4` 4-row BF16 GEMV (`A-3a`), `Engine::load_state()` sync fix, `gpu_sample` `top_k=0` fallback, and **`server.py` `min_max_tokens` anti-truncation floor**. | 16K PF **`5,954.6 tok/s`**; `ZH_2048` **`266.1` (`288.6` peak)**; `CODE_16K` **`549.5` (`583.8` peak)**; `510K` PF **`3,987.8`** / DEC **`188.0 tok/s`**; `B=8` **`413.4 tok/s` (`3.29×`)**; `256K` VRAM hot ring + `512K` UVA. |
+| **`v0.8`** (`v0.8.0`, `08f81ff09` + `a97400797`) | **Dual-GPU NVLink TP=2 (`--tp 2`) & Full-VRAM `1M` Q4_K_M Overhaul (100% 0-spill)**: Lock-free P2P NVLink runtime (`tp2_runtime.{hpp,cu}`), zero-dequant GGML weight sharding (`tp2_weight_slice.hpp`), 0-SM Copy-Engine async NVLink 3-way overlap, TP=2 persistent FP16 weight cache + `PB=4096` prefill, 8/8 0-spill `fattn_q8` HMMA, dual-GPU async `behind_states`, Load-Time Dual-Plane `Q8_0` SoA GR, 128-slot LPT persistent MoE (`W=1..16`), `Q6_K m8_4w` + `bfly Q8 IMMA M5..16` + `uint4 BF16 M16` + TP=2 `DFlash2-Q4` & `D-cut` (`0.03`), plus `serve.server` read-only loop-guard & duplicate tool-call suppression (`a97400797`) and CUDA `sm_75` GPU `strata-vision` co-residency. | **16K PF `10,007.3` (`IQ3`) / `9,800.8` (`Q4`)**; **Peak Code `929.9–973.4 tok/s` (`W=16`)**; **13-task mean `443.7` (core `467.7`)**; **True `1M` full-VRAM `q8_0` `6,156.3 PF / 268.8 DEC`**; **`19/20` IQ20 PASS**; `--tp 1` zero regression. |
 
 ### Why the `80,512` Bilingual-Balanced Draft Vocabulary (`v0.6 A-1`) Matters
 In `Qwen4-35B-A3B`'s 248,320-token vocabulary, IDs `[0..95k)` cover English/code/bytes while core Chinese multi-character tokens reside in `[95k..152k)`. `v0.3.5` fixed the `-26.4 tok/s` Chinese truncation penalty with a `131,072`-row vocabulary; `v0.6` introduces `--mode bilingual-balanced --wave-align 2176` (`68 SMs × 32 rows`), shrinking the draft head to **`80,512` rows** (`qwen4-draft-80512-bilingual.bin`) while preserving bytes, control tokens, UTF-8 partials, Markdown/math symbols, and high-frequency EN+ZH+Code tokens — **saving `84 MiB` VRAM** and cutting Draft Head latency by **`-34.6%`** (`191.0 → 124.9 µs/step`) with zero acceptance loss.
