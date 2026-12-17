@@ -3155,13 +3155,14 @@ void Engine::tp2_prefill_rs_half(void* buf, int n_rows, int cols, bool is_f16) {
 #endif
 }
 
-void Engine::tp2_prefill_ag_half_f32(float* buf, int n_rows, int cols, void* out_f16) {
+// SHALE_V08_TP2_PHASE2C
+void Engine::tp2_prefill_ag_half_f32(float* buf, int n_rows, int cols, void* out_f16, bool skip_f32_out) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     if (!tp2() || !tp_rt_) return;
     const uint32_t seq = ++tp_pf_seq_;
-    tp_rt_->prefill_ag_half_f32_sym16(tp_rank_, buf, n_rows, cols, seq, cs(st_), out_f16);
+    tp_rt_->prefill_ag_half_f32_sym16(tp_rank_, buf, n_rows, cols, seq, cs(st_), out_f16, skip_f32_out);
 #else
-    (void) buf; (void) n_rows; (void) cols; (void) out_f16;
+    (void) buf; (void) n_rows; (void) cols; (void) out_f16; (void) skip_f32_out;
 #endif
 }
 

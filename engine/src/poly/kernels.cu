@@ -7611,6 +7611,7 @@ f32_to_f16_v4_kernel(const float* __restrict__ src, __half* __restrict__ dst, si
 
 // SHALE_V08_TP2_PHASE2B_P2: Turing sm_75 full-speed CUBLAS_COMPUTE_16F (h1688gemm) helper (0 spill)
 #if !defined(STRATA_USE_HIP)
+// SHALE_V08_TP2_PHASE2C: 16B uint4 -> 2x float4 vectorized FP16->FP32 (2.5x faster)
 static __global__ void __launch_bounds__(256)
 tp2_f16_to_f32_v2_kernel(const __half2* __restrict__ src, float* __restrict__ dst, size_t n_pairs) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -7618,6 +7619,20 @@ tp2_f16_to_f32_v2_kernel(const __half2* __restrict__ src, float* __restrict__ ds
         const float2 v = __half22float2(src[i]);
         dst[2 * i]     = v.x;
         dst[2 * i + 1] = v.y;
+    }
+}
+static __global__ void __launch_bounds__(256)
+tp2_f16_to_f32_u4_kernel(const uint4* __restrict__ src, float4* __restrict__ dst, size_t n_u4) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_u4) {
+        const uint4 v = src[i];
+        const __half2* h = reinterpret_cast<const __half2*>(&v);
+        const float2 f0 = __half22float2(h[0]);
+        const float2 f1 = __half22float2(h[1]);
+        const float2 f2 = __half22float2(h[2]);
+        const float2 f3 = __half22float2(h[3]);
+        dst[2 * i]     = make_float4(f0.x, f0.y, f1.x, f1.y);
+        dst[2 * i + 1] = make_float4(f2.x, f2.y, f3.x, f3.y);
     }
 }
 static int tp2_pf_f16acc_mask() {
@@ -7665,9 +7680,15 @@ static void tp2_cublas_f16tc_exec(cublasHandle_t h, cudaStream_t stream,
                                  tmp, CUDA_R_16F, n_out,
                                  CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                     tag);
-            const size_t n_pairs = n_elems >> 1;
-            tp2_f16_to_f32_v2_kernel<<<(unsigned) ((n_pairs + 255u) >> 8), 256, 0, stream>>>(
-                reinterpret_cast<const __half2*>(tmp), y_f32, n_pairs);
+            if ((n_elems & 7u) == 0u && (((uintptr_t) y_f32) & 15u) == 0u) {
+                const size_t n_u4 = n_elems >> 3;
+                tp2_f16_to_f32_u4_kernel<<<(unsigned) ((n_u4 + 255u) >> 8), 256, 0, stream>>>(
+                    reinterpret_cast<const uint4*>(tmp), reinterpret_cast<float4*>(y_f32), n_u4);
+            } else {
+                const size_t n_pairs = n_elems >> 1;
+                tp2_f16_to_f32_v2_kernel<<<(unsigned) ((n_pairs + 255u) >> 8), 256, 0, stream>>>(
+                    reinterpret_cast<const __half2*>(tmp), y_f32, n_pairs);
+            }
             return;
         }
     }

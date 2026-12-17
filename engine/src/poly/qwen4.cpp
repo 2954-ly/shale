@@ -4224,9 +4224,15 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
         const char* v = std::getenv("STRATA_TP2_HC_SPLIT");
         return !(v != nullptr && v[0] != '\0' && std::atoi(v) == 0);
     }();
+    // SHALE_V08_TP2_PHASE2C: support odd n (e.g. 2047 on 16K Chunk 8) via 1 zero-padded row when n+1 <= rows_
+    static const bool tp2_ag_skip_f32_env = [] {
+        const char* v = std::getenv("STRATA_TP2_AG_SKIP_F32");
+        return !(v != nullptr && v[0] != '\0' && std::atoi(v) == 0);
+    }();
     const bool hc_half = tp2() && tp2_hc_split_env && il >= 1 && !opt_.dump && !rows_of_ && !recording_ &&
-                         n >= 512 && (n & 1) == 0 && (!tp_rt_ || !tp_rt_->wire_f32_exact);
-    const int hc_mid = n >> 1;
+                         n >= 512 && (((n & 1) == 0) || (n + 1 <= rows_)) && (!tp_rt_ || !tp_rt_->wire_f32_exact);
+    const int hc_n_eff = (n + 1) & ~1;
+    const int hc_mid = hc_n_eff >> 1;
     const int hc_r0 = tp_rank_ * hc_mid;
     const bool deferred = gr_deferred_write_;
     gr_deferred_write_ = false;
@@ -4284,6 +4290,9 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     } else
 #endif
     if (hc_half) {
+        if ((n & 1) && il == 1 && tp_rank_ == 1) {
+            ck(cudaMemsetAsync(r_ + (size_t) n * (size_t) hc_dim_, 0, (size_t) hc_dim_ * sizeof(float), cs(st_)), "hc odd r pad");
+        }
         tp_hc_r_sharded_ = true;
         tp_hc_split_now_ = true;
         float* r_own = r_ + (size_t) hc_r0 * (size_t) hc_dim_;
@@ -4292,11 +4301,11 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
         float* if_own = gr_inj_ffn_ + (size_t) hc_r0 * (size_t) hc_;
         if (deferred) gr_read_after_write(B.hc_attn, r_own, fo_, if_own, xn_own, nullptr, ia_own, hc_mid, false, false);
         else gr_read(B.hc_attn, r_own, xn_own, nullptr, ia_own, hc_mid, false, false);
-        // SHALE_V08_TP2_PHASE2B_P2: populate xh_f16 directly during AG to kill f32_to_f16_v4 overhead
         tp_hc_split_now_ = false;
         size_t ag_f16_off = 0;
-        void* const ag_f16 = xh_f16_buf((size_t) n * (size_t) n_embd_ * 2u, 0, &ag_f16_off);
-        tp2_prefill_ag_half_f32(xn_, n, n_embd_, ag_f16);
+        void* const ag_f16 = ((n & 1) == 0) ? xh_f16_buf((size_t) n * (size_t) n_embd_ * 2u, 0, &ag_f16_off) : nullptr;
+        const bool skip_ag_f32 = tp2_ag_skip_f32_env && skip_attn_f32 && (ag_f16 != nullptr);
+        tp2_prefill_ag_half_f32(xn_, hc_n_eff, n_embd_, ag_f16, skip_ag_f32);
         clear_mq_i8m();
         if (ag_f16) {
             xh_f16_x_ = xn_; xh_f16_n_ = n; xh_f16_k_ = n_embd_; xh_f16_off_ = ag_f16_off;
@@ -4370,18 +4379,21 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     const bool ao_f16 = std::exchange(ao_is_f16_, false);
     want_ao_f16_ = false;
     if (hc_half) {
-        tp2_prefill_rs_half(ao_, n, n_embd_, ao_f16);
+        if (n & 1) {
+            if (ao_f16) ck(cudaMemsetAsync(reinterpret_cast<uint16_t*>(ao_) + (size_t) n * (size_t) n_embd_, 0, (size_t) n_embd_ * 2u, cs(st_)), "hc odd ao16");
+            else ck(cudaMemsetAsync(ao_ + (size_t) n * (size_t) n_embd_, 0, (size_t) n_embd_ * sizeof(float), cs(st_)), "hc odd ao32");
+        }
+        tp2_prefill_rs_half(ao_, hc_n_eff, n_embd_, ao_f16);
         tp_hc_split_now_ = true;
         float* r_own = r_ + (size_t) hc_r0 * (size_t) hc_dim_;
         float* xn_own = xn_ + (size_t) hc_r0 * (size_t) n_embd_;
         float* ia_own = gr_inj_attn_ + (size_t) hc_r0 * (size_t) hc_;
         float* if_own = gr_inj_ffn_ + (size_t) hc_r0 * (size_t) hc_;
         gr_read_after_write(B.hc_ffn, r_own, ao_, ia_own, xn_own, nullptr, if_own, hc_mid, false, false, ao_f16);
-        // SHALE_V08_TP2_PHASE2B_P2: populate xh_f16 directly during AG to kill f32_to_f16_v4 overhead
         tp_hc_split_now_ = false;
         size_t ag_f16_off = 0;
-        void* const ag_f16 = xh_f16_buf((size_t) n * (size_t) n_embd_ * 2u, 0, &ag_f16_off);
-        tp2_prefill_ag_half_f32(xn_, n, n_embd_, ag_f16);
+        void* const ag_f16 = ((n & 1) == 0) ? xh_f16_buf((size_t) n * (size_t) n_embd_ * 2u, 0, &ag_f16_off) : nullptr;
+        tp2_prefill_ag_half_f32(xn_, hc_n_eff, n_embd_, ag_f16, false);
         clear_mq_i8m();
         if (ag_f16) {
             xh_f16_x_ = xn_; xh_f16_n_ = n; xh_f16_k_ = n_embd_; xh_f16_off_ = ag_f16_off;
@@ -4400,17 +4412,19 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
 void Qwen4::layer_tail(Layer&, int il, int n) {
     if (tp2()) {
         if (tp_hc_r_sharded_) {
-            tp2_prefill_rs_half(fo_, n, n_embd_, false);
+            const int hc_n_eff = (n + 1) & ~1;
+            if (n & 1) ck(cudaMemsetAsync(fo_ + (size_t) n * (size_t) n_embd_, 0, (size_t) n_embd_ * sizeof(float), cs(st_)), "hc odd fo");
+            tp2_prefill_rs_half(fo_, hc_n_eff, n_embd_, false);
             const bool can_defer_hc = !opt_.dump && !shared_ahead_ && il + 1 < hi_ && !blocks_[(size_t) (il + 1)].has_ple;
             if (can_defer_hc) {
                 gr_deferred_write_ = true;
                 return;
             }
-            const int hc_mid = n >> 1;
+            const int hc_mid = hc_n_eff >> 1;
             const int hc_r0 = tp_rank_ * hc_mid;
             q4_gr_write(r_ + (size_t) hc_r0 * (size_t) hc_dim_, fo_, gr_inj_ffn_ + (size_t) hc_r0 * (size_t) hc_,
                         n_embd_, hc_, hc_mid, st_);
-            if (draft_) tp2_prefill_ag_raw_f32(r_, n, hc_dim_);
+            if (draft_) tp2_prefill_ag_half_f32(r_, hc_n_eff, hc_dim_, nullptr, false);
             else if (eval_wants_logits_) tp2_prefill_bcast_last_r(r_, n, hc_dim_);
             tp_hc_r_sharded_ = false;
             return;

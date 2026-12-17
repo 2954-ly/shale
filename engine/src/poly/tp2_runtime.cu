@@ -934,8 +934,9 @@ void Tp2Runtime::prefill_rs_half_f16(int rank, void* buf_half, int M_rows, int c
         half_u4, rb.max_pf_u4, seq, rb.err);
 }
 
+// SHALE_V08_TP2_PHASE2C: skip dead FP32 writeback & unpack when downstream only consumes xh_f16
 void Tp2Runtime::prefill_ag_half_f32_sym16(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st,
-                                           void* out_f16) const {
+                                           void* out_f16, bool skip_f32_out) const {
     const RankCommBuf& rb = r[rank];
     const int mid = M_rows / 2;
     const size_t half_elems = (size_t)mid * (size_t)cols;
@@ -945,6 +946,15 @@ void Tp2Runtime::prefill_ag_half_f32_sym16(int rank, float* buf, int M_rows, int
     uint4* f16_base = reinterpret_cast<uint4*>(out_f16);
     uint4* f16_own  = f16_base ? (f16_base + (rank == 0 ? 0ull : n_u4_f16)) : nullptr;
     uint4* f16_peer = f16_base ? (f16_base + (rank == 0 ? n_u4_f16 : 0ull)) : nullptr;
+    if (skip_f32_out && f16_base != nullptr) {
+        k_tp2_pf_push_f32_pack16<false><<<136, 256, 0, st>>>(
+            reinterpret_cast<float4*>(own_ptr), reinterpret_cast<uint4*>(rb.peer_pf_recv),
+            rb.peer_pf_flag, rb.pf_done_cnt, n_u4_f16, rb.max_pf_u4, seq, rb.err, f16_own);
+        k_tp2_pf_wait_copy_u4<<<136, 256, 0, st>>>(
+            reinterpret_cast<const uint4*>(rb.pf_recv), f16_peer,
+            rb.pf_flag, n_u4_f16, rb.max_pf_u4, seq, rb.err);
+        return;
+    }
     k_tp2_pf_push_f32_pack16<true><<<136, 256, 0, st>>>(
         reinterpret_cast<float4*>(own_ptr), reinterpret_cast<uint4*>(rb.peer_pf_recv),
         rb.peer_pf_flag, rb.pf_done_cnt, n_u4_f16, rb.max_pf_u4, seq, rb.err, f16_own);

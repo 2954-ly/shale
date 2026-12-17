@@ -228,8 +228,9 @@ struct Tp2Runtime {
     // AG: rank 0 owns buf[0..mid), rank 1 owns buf[mid..n); exchanges via symmetric FP16 wire so both GPUs
     // receive 100% bit-identical full buf[0..M_rows) (ensuring identical MoE routing on both GPUs!).
     // SHALE_V08_TP2_PHASE2B_P2
+    // SHALE_V08_TP2_PHASE2C
     void prefill_ag_half_f32_sym16(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st,
-                                   void* out_f16 = nullptr) const;
+                                   void* out_f16 = nullptr, bool skip_f32_out = false) const;
 
     // AG raw FP32 (for full 4-stream residual r_ sync when MTP draft_ is active after layer 39)
     void prefill_ag_half_raw_f32(int rank, float* buf, int M_rows, int cols, uint32_t seq, cudaStream_t st) const;
