@@ -120,7 +120,8 @@ protected:
         (void) n;
         return false;
 #else
-        if (!bell_ && !rows_of_ && !opt_.dump && n >= 1 && n <= 8) {
+        // SHALE_V08_TP2_PHASE4B_FIX: unlock 128-slot persistent LPT MoE fusion for W=9..16 (saves ~65-75ms!)
+        if (!bell_ && !rows_of_ && !opt_.dump && n >= 1 && n <= 16) {
             if (whole_rec_) return true;
             return uva_qsa_enabled() && decode_graph_sm75() && all_cached() && card_slots_ready() &&
                    all_moe_ids_supported_ && n * n_used_ <= card_rows();

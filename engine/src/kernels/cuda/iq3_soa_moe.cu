@@ -1681,7 +1681,8 @@ __global__ void __launch_bounds__(128, 6) persistent_slice_fused_moe_s8_kernel(
     int n_used,
     int n_slices,
     float* __restrict__ out_f32,
-    int32_t* __restrict__ out_i32) {
+    int32_t* __restrict__ out_i32,
+    int is_grp128 = 0) { // SHALE_V08_TP2_PHASE4B_W16
     static_assert(moe_soa_type_any(GU_T) && moe_soa_type_any(DN_T));
     constexpr bool kSameFmt = (GU_T == DN_T);
     constexpr int  kGridGu  = SoaTraits<GU_T>::kGridWords;
@@ -1718,7 +1719,11 @@ __global__ void __launch_bounds__(128, 6) persistent_slice_fused_moe_s8_kernel(
     const uint32_t* s_gu_grid = s_grid_gu;
     const uint32_t* s_dn_grid = kSameFmt ? s_grid_gu : s_grid_dn;
 
-    const int U = grp->count;
+    const auto* grp128 = reinterpret_cast<const MoeLptGroups128*>(grp);
+    auto get_slot = [&](int g, int t) -> int {
+        return is_grp128 ? (int) grp128->slot[g][t] : (int) grp->slot[g][t];
+    };
+    const int U = is_grp128 ? grp128->count : grp->count;
     const int sl_shift = (n_slices == 4) ? 2 : 3;
     const int total_tasks = U * n_slices;
     const int sb = lane >> 2;
@@ -1746,7 +1751,7 @@ __global__ void __launch_bounds__(128, 6) persistent_slice_fused_moe_s8_kernel(
         if (lane == 0) s_hd[t * kSliceSb + sb_loc] = d_f16;
     };
 
-    int* work_ctr_ptr = const_cast<int*>(&grp->work_ctr);
+    int* work_ctr_ptr = is_grp128 ? const_cast<int*>(&grp128->work_ctr) : const_cast<int*>(&grp->work_ctr);
 
     while (true) {
         if (tid == 0) s_task = atomicAdd(work_ctr_ptr, 1);
@@ -1756,8 +1761,8 @@ __global__ void __launch_bounds__(128, 6) persistent_slice_fused_moe_s8_kernel(
 
         const int g_idx = task >> sl_shift;
         const int sl    = task & (n_slices - 1);
-        const int cur_e = grp->expert[g_idx];
-        const int cur_m = (int) grp->n[g_idx];
+        const int cur_e = is_grp128 ? grp128->expert[g_idx] : grp->expert[g_idx];
+        const int cur_m = is_grp128 ? (int) grp128->n[g_idx] : (int) grp->n[g_idx];
 
         const uint8_t* exp_base = reinterpret_cast<const uint8_t*>(table[cur_e]);
         const GuTileT* gu_tiles = reinterpret_cast<const GuTileT*>(exp_base);
@@ -1770,7 +1775,7 @@ __global__ void __launch_bounds__(128, 6) persistent_slice_fused_moe_s8_kernel(
             constexpr int M_TOK = decltype(m_tag)::value;
             const int active_m = (M_TOK == 4) ? cur_m : M_TOK;
             if constexpr (M_TOK == 1) {
-                const int slot0 = (int) grp->slot[g_idx][0];
+                const int slot0 = get_slot(g_idx, 0);
                 const int tok0  = slot0 / n_used;
                 const Q81Blk* xe = x_tok + (size_t) tok0 * 64u;
                 const float rdx0 = __low2float(__ldg(&xe[b0].ds));
@@ -1802,7 +1807,7 @@ __global__ void __launch_bounds__(128, 6) persistent_slice_fused_moe_s8_kernel(
                     const int b = idx & 63;
                     const int l = b >> 1;
                     const int h = b & 1;
-                    const int tok_t = (int) grp->slot[g_idx][t] / n_used;
+                    const int tok_t = get_slot(g_idx, t) / n_used;
                     const Q81Blk& blk = x_tok[(size_t) tok_t * 64u + b];
                     const float d_val = __low2float(__ldg(&blk.ds));
                     s_dx[idx] = d_val;
@@ -1876,7 +1881,7 @@ __global__ void __launch_bounds__(128, 6) persistent_slice_fused_moe_s8_kernel(
 #pragma unroll
             for (int t = 0; t < M_TOK; ++t) {
                 if (M_TOK < 4 || t < active_m) {
-                    const int slot_t = (int) grp->slot[g_idx][t];
+                    const int slot_t = get_slot(g_idx, t);
                     tok_r[t] = slot_t / n_used;
                     rw_r[t]  = wts[slot_t];
                 } else {
@@ -2799,10 +2804,11 @@ void launch_persistent_s8(const void* const* table, size_t down_offset, const Mo
         n_ctas = (n_tokens <= 1) ? std::min(sm_count, n_used * n_slices)
                : (n_tokens <= 6) ? (2 * sm_count) : (3 * sm_count);
     }
+    const int is_grp128 = (n_tokens > 8 || n_tokens * n_used > 64) ? 1 : 0;
     persistent_slice_fused_moe_s8_kernel<GU_T, DN_T, DET_INT32><<<n_ctas, dim3(32, 4), 0, st>>>(
         table, down_offset, grp, wts, xq, clamp_limit, n_used, n_slices,
         DET_INT32 ? nullptr : reinterpret_cast<float*>(out_buf),
-        DET_INT32 ? reinterpret_cast<int32_t*>(out_buf) : nullptr);
+        DET_INT32 ? reinterpret_cast<int32_t*>(out_buf) : nullptr, is_grp128);
 }
 
 }  // namespace
@@ -2853,7 +2859,7 @@ bool moe_persistent_iq3_soa(int gu_ty, int dn_ty, const void* const* table, size
                             int n_tokens, int n_used, int n_embd, int n_ff,
                             void* out_buf, bool det_int32, void* stream) {
     if (!iq3_soa_dims_supported(n_embd, n_ff) || !moe_soa_type_supported(gu_ty) || !moe_soa_type_supported(dn_ty) ||
-        !grp_lpt || !out_buf || n_tokens < 1 || n_tokens > 8 || n_tokens * n_used > 64) {
+        /* SHALE_V08_TP2_PHASE4B_W16 */ !grp_lpt || !out_buf || n_tokens < 1 || n_tokens > 16 || n_tokens * n_used > 128) {
         return false;
     }
     const auto* grp = reinterpret_cast<const MoeLptGroups*>(grp_lpt);

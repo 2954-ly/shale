@@ -60,6 +60,16 @@ struct MoeLptGroups {
 };
 static_assert(sizeof(MoeLptGroups) <= kMmvqIdsGroupBytes, "MoeLptGroups must fit kMmvqIdsGroupBytes");
 
+// SHALE_V08_TP2_PHASE4B_W16: 128-slot unified LPT group table for W=9..16 (1,160 B <= 2,048 B)
+struct MoeLptGroups128 {
+    int32_t count;
+    int32_t expert[128];
+    uint8_t n[128];
+    uint8_t slot[128][4];
+    int32_t work_ctr;
+};
+static_assert(sizeof(MoeLptGroups128) <= kMmvqIdsGroupBytes, "MoeLptGroups128 must fit kMmvqIdsGroupBytes");
+
 // ============================================================================
 // Tile-Local Slice-First True SoA Layouts (EXACTLY 0 B PADDING, 16 B aligned!)
 // For Qwen4-35B-A3B MoE geometry: n_embd = 2048 (8 superblocks), n_ff = 512 (2 superblocks), S = 8 slices.

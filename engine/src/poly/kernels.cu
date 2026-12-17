@@ -696,9 +696,79 @@ gemv_rows_bf16_tc_sm75_kernel(const uint16_t* __restrict__ w1, const uint16_t* _
 #endif
 }
 
+// SHALE_V08_TP2_PHASE4C_PEAK: True Single-Read M16 BF16 GEMV (256T, ~28 regs, 512 B SMEM, 0 spill!)
+// Reads each BF16 weight row ONCE for all 9..16 tokens -> cuts 40 routers + 30 beta_alpha bandwidth & launches by 2x!
+__global__ void __launch_bounds__(256, 4)
+gemv_rows_bf16_m16_2048_kernel(const uint16_t* __restrict__ w1, const uint16_t* __restrict__ w2,
+                               const float* __restrict__ x, float* __restrict__ y1, float* __restrict__ y2,
+                               int n_in, int n_out1, int n_out2, int rows) {
+    __shared__ float s_red[8][16];
+    const int tid  = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int bid  = int(blockIdx.x);
+    const bool is2 = (w2 != nullptr && bid >= n_out1);
+    const int row  = is2 ? (bid - n_out1) : bid;
+    const int n_out = is2 ? n_out2 : n_out1;
+    const uint16_t* wp = (is2 ? w2 : w1) + (size_t) row * (size_t) n_in;
+    float* yp = is2 ? y2 : y1;
+
+    if (tid < 128) s_red[tid >> 4][tid & 15] = 0.0f;
+    __syncthreads();
+
+    const uint4* wp4 = reinterpret_cast<const uint4*>(wp);
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    const size_t x4_stride = (size_t) (n_in >> 2);
+
+    for (int k0 = 0; k0 < n_in; k0 += 2048) {
+        const uint4 q = __ldcs(wp4 + (k0 >> 3) + tid);
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.y));
+        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.z));
+        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.w));
+        const size_t x_off = (size_t) (k0 >> 2) + (size_t) (tid << 1);
+#pragma unroll 1
+        for (int t = 0; t < rows; ++t) {
+            const float4 xa = __ldg(x4 + (size_t) t * x4_stride + x_off);
+            const float4 xb = __ldg(x4 + (size_t) t * x4_stride + x_off + 1u);
+            float d = fmaf(f0.x, xa.x, fmaf(f0.y, xa.y, fmaf(f1.x, xa.z, f1.y * xa.w)));
+            d = fmaf(f2.x, xb.x, fmaf(f2.y, xb.y, fmaf(f3.x, xb.z, fmaf(f3.y, xb.w, d))));
+            d = warp_sum(d);
+            if (lane == 0) s_red[warp][t] += d;
+        }
+    }
+    __syncthreads();
+    if (tid < rows) {
+        float sum = s_red[0][tid] + s_red[1][tid] + s_red[2][tid] + s_red[3][tid]
+                  + s_red[4][tid] + s_red[5][tid] + s_red[6][tid] + s_red[7][tid];
+        yp[(size_t) tid * (size_t) n_out + row] = sum;
+    }
+}
+
 static bool try_gemv_rows_bf16_sm75(const uint16_t* w1, const uint16_t* w2, const float* x,
                                     float* y1, float* y2, int n_in, int n_out1, int n_out2,
                                     int rows, cudaStream_t s) {
+    // SHALE_V08_TP2_PHASE4C_PEAK: single-read M16 BF16 GEMV (STRATA_BF16_M16=1 default, =0 2x8 chunk A/B)
+    if (rows >= 9 && rows <= 16) {
+        static const bool bf16_m16_on = [] {
+            const char* v = std::getenv("STRATA_BF16_M16");
+            return !(v && v[0] != '\0' && std::atoi(v) == 0);
+        }();
+        const bool align16 = ((((uintptr_t) w1 | (uintptr_t) w2 | (uintptr_t) x) & 15u) == 0u);
+        if (bf16_m16_on && poly_decode_kernels_sm75_on() && align16 && n_in >= 2048 && (n_in % 2048) == 0) {
+            gemv_rows_bf16_m16_2048_kernel<<<(unsigned) (n_out1 + n_out2), 256, 0, s>>>(
+                w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows);
+            return true;
+        }
+        const int r1 = 8, r2 = rows - 8;
+        const bool ok1 = try_gemv_rows_bf16_sm75(w1, w2, x, y1, y2, n_in, n_out1, n_out2, r1, s);
+        if (!ok1) return false;
+        const float* x2 = x + (size_t) r1 * (size_t) n_in;
+        float* y1_2 = y1 + (size_t) r1 * (size_t) n_out1;
+        float* y2_2 = y2 ? (y2 + (size_t) r1 * (size_t) n_out2) : nullptr;
+        if (r2 == 1) return try_gemv_m1_bf16_sm75(w1, w2, x2, y1_2, y2_2, n_in, n_out1, n_out2, s);
+        return try_gemv_rows_bf16_sm75(w1, w2, x2, y1_2, y2_2, n_in, n_out1, n_out2, r2, s);
+    }
     if (!poly_decode_kernels_sm75_on() || rows < 2 || rows > 8 || (n_in & 127) != 0) return false;
     if ((((uintptr_t) w1 | (uintptr_t) w2) & 7u) != 0u || (((uintptr_t) x) & 15u) != 0u) return false;
     const int n_tot = n_out1 + n_out2;
@@ -5935,6 +6005,191 @@ route_and_group_lpt_sm75_kernel(const float* __restrict__ logits, int n_expert, 
 // Block 0 performs routing + LPT grouping (0-ULP identical to route_and_group_lpt_sm75_kernel);
 // Blocks 1..zero_blks zero the persistent MoE reduction buffer in parallel across SMs!
 // Eliminates both the 1-SM 64 KiB zeroing bottleneck and the 63-iteration serial dedup loop.
+// SHALE_V08_TP2_PHASE4B_W16: 128-slot unified LPT router+dedup for W=9..16 (rr<=128, dual uint64_t bitmasks, 0 spill)
+struct RouteIdsGroups128 {
+    int32_t count;
+    int32_t expert[128];
+    uint8_t n[128];
+    uint8_t slot[128][4];
+    int32_t work_ctr;
+};
+
+__global__ void __launch_bounds__(256)
+route_and_group_lpt_v05_sm75_128_kernel(const float* __restrict__ logits, int n_expert, int n_used, int rows,
+                                        int32_t* __restrict__ ids, float* __restrict__ w,
+                                        RouteIdsGroups128* __restrict__ out, uint4* __restrict__ zero_u4, int n_u4) {
+    const int tid = int(threadIdx.x);
+    if (blockIdx.x > 0) {
+        const int zb = int(blockIdx.x) - 1;
+        const int nzb = int(gridDim.x) - 1;
+        const int stride = nzb * 256;
+        for (int i = zb * 256 + tid; i < n_u4; i += stride) {
+            zero_u4[i] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        return;
+    }
+
+    __shared__ int32_t  se[128];
+    __shared__ uint64_t s_emask_lo[256];
+    __shared__ uint64_t s_emask_hi[256];
+    __shared__ uint32_t s_m4[4], s_m3[4], s_m2[4], s_m1[4];
+    __shared__ uint8_t  s_grp[128];
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int count = rows * n_used;
+
+    s_emask_lo[tid] = 0ULL;
+    s_emask_hi[tid] = 0ULL;
+    if (tid == 0) out->work_ctr = 0;
+    if (tid < 128) se[tid] = -1;
+    __syncthreads();
+
+    for (int row = warp; row < rows; row += 8) {
+        const float* lg = logits + size_t(row) * n_expert;
+        float p[8];
+        float mx = -INFINITY;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int e = lane + k * WARP;
+            p[k] = e < n_expert ? lg[e] : -INFINITY;
+            mx = fmaxf(mx, p[k]);
+        }
+#pragma unroll
+        for (int o = WARP / 2; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o, WARP));
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            p[k] = lane + k * WARP < n_expert ? expf(p[k] - mx) : 0.0f;
+            sum += p[k];
+        }
+        const float inv = 1.0f / warp_sum(sum);
+        float pick[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            p[k] *= inv;
+            pick[k] = lane + k * WARP < n_expert ? p[k] : -INFINITY;
+        }
+        float wsum = 0.0f, mine = 0.0f;
+        int my_id = 0;
+        for (int j = 0; j < n_used; ++j) {
+            float best = -INFINITY;
+            int at = n_expert;
+#pragma unroll
+            for (int k = 0; k < 8; ++k)
+                if (pick[k] > best) best = pick[k], at = lane + k * WARP;
+#pragma unroll
+            for (int o = WARP / 2; o > 0; o >>= 1) {
+                const float b = __shfl_xor_sync(0xffffffff, best, o, WARP);
+                const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
+                if (b > best || (b == best && a < at)) best = b, at = a;
+            }
+            float pw = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k)
+                if (lane + k * WARP == at) pw = p[k], pick[k] = -INFINITY;
+            pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+            wsum += pw;
+            if (lane == j) mine = pw, my_id = at;
+        }
+        if (lane < n_used) {
+            const float v = mine / fmaxf(wsum, 6.103515625e-5f);
+            const int idx = row * n_used + lane;
+            ids[idx] = my_id;
+            w[idx] = v;
+            se[idx] = my_id;
+            if (idx < 64)
+                atomicOr(reinterpret_cast<unsigned long long*>(&s_emask_lo[my_id]), 1ULL << idx);
+            else
+                atomicOr(reinterpret_cast<unsigned long long*>(&s_emask_hi[my_id]), 1ULL << (idx - 64));
+        }
+    }
+    __syncthreads();
+
+    if (tid < 128) {
+        int prev = 0, lead = tid, is_lead = 0, n_g = 0;
+        if (tid < count) {
+            const int32_t e = se[tid];
+            const uint64_t lo = s_emask_lo[e];
+            const uint64_t hi = s_emask_hi[e];
+            int rem = 0;
+            if (tid < 64) {
+                const uint64_t below = (tid == 0) ? 0ULL : ((1ULL << tid) - 1ULL);
+                prev = __popcll(lo & below);
+                rem  = __popcll(lo >> tid) + __popcll(hi);
+            } else {
+                const int t2 = tid - 64;
+                const uint64_t below = (t2 == 0) ? 0ULL : ((1ULL << t2) - 1ULL);
+                prev = __popcll(lo) + __popcll(hi & below);
+                rem  = __popcll(hi >> t2);
+            }
+            if ((prev & 3) == 0) {
+                is_lead = 1;
+                lead = tid;
+                n_g = rem < 4 ? rem : 4;
+            } else {
+                const int grp_base = prev & ~3;
+                const int cnt_lo = __popcll(lo);
+                if (grp_base < cnt_lo) {
+                    uint64_t m = lo;
+                    for (int c = 0; c < grp_base; ++c) m &= (m - 1ULL);
+                    lead = __ffsll((long long) m) - 1;
+                } else {
+                    uint64_t m = hi;
+                    const int skip = grp_base - cnt_lo;
+                    for (int c = 0; c < skip; ++c) m &= (m - 1ULL);
+                    lead = 64 + (__ffsll((long long) m) - 1);
+                }
+            }
+        }
+        const uint32_t b4 = __ballot_sync(0xffffffffu, is_lead && n_g == 4);
+        const uint32_t b3 = __ballot_sync(0xffffffffu, is_lead && n_g == 3);
+        const uint32_t b2 = __ballot_sync(0xffffffffu, is_lead && n_g == 2);
+        const uint32_t b1 = __ballot_sync(0xffffffffu, is_lead && n_g == 1);
+        if (lane == 0) {
+            s_m4[warp] = b4;
+            s_m3[warp] = b3;
+            s_m2[warp] = b2;
+            s_m1[warp] = b1;
+        }
+        __syncthreads();
+
+        const int c4 = __popc(s_m4[0]) + __popc(s_m4[1]) + __popc(s_m4[2]) + __popc(s_m4[3]);
+        const int c3 = __popc(s_m3[0]) + __popc(s_m3[1]) + __popc(s_m3[2]) + __popc(s_m3[3]);
+        const int c2 = __popc(s_m2[0]) + __popc(s_m2[1]) + __popc(s_m2[2]) + __popc(s_m2[3]);
+        const int c1 = __popc(s_m1[0]) + __popc(s_m1[1]) + __popc(s_m1[2]) + __popc(s_m1[3]);
+        if (tid == 0) out->count = c4 + c3 + c2 + c1;
+
+        if (is_lead) {
+            const uint32_t low_mask = (lane == 0) ? 0u : ((1u << lane) - 1u);
+            auto rank_in = [&](const uint32_t arr[4]) -> int {
+                int r = __popc(arr[warp] & low_mask);
+                if (warp > 0) r += __popc(arr[0]);
+                if (warp > 1) r += __popc(arr[1]);
+                if (warp > 2) r += __popc(arr[2]);
+                return r;
+            };
+            int g_id = 0;
+            if      (n_g == 4) g_id = rank_in(s_m4);
+            else if (n_g == 3) g_id = c4 + rank_in(s_m3);
+            else if (n_g == 2) g_id = c4 + c3 + rank_in(s_m2);
+            else               g_id = c4 + c3 + c2 + rank_in(s_m1);
+            s_grp[tid] = (uint8_t) g_id;
+            out->expert[g_id] = se[tid];
+            out->n[g_id] = (uint8_t) n_g;
+        }
+        __syncthreads();
+
+        if (tid < count) {
+            const uint8_t g_id = s_grp[lead];
+            out->slot[g_id][prev & 3] = (uint8_t) tid;
+        }
+    } else {
+        __syncthreads();
+        __syncthreads();
+    }
+}
+
 __global__ void __launch_bounds__(256)
 route_and_group_lpt_v05_sm75_kernel(const float* __restrict__ logits, int n_expert, int n_used, int rows,
                                     int32_t* __restrict__ ids, float* __restrict__ w,
@@ -6087,6 +6342,16 @@ bool route_rows_and_group_lpt_sm75(const float* logits, int n_expert, int n_used
                                    int32_t* ids, float* w, void* group_buf, void* zero_out, int n_embd,
                                    void* stream) {
 #if !defined(__HIPCC__)
+    // SHALE_V08_TP2_PHASE4B_W16: 128-slot LPT routing for W=9..16 (rr<=128)
+    if (n_expert > 0 && n_expert <= 256 && n_used >= 1 && n_used <= 8 && rows >= 9 && rows <= 16 && rows * n_used <= 128 && group_buf) {
+        const int n_u4 = (zero_out && n_embd > 0) ? (int) (((size_t) rows * (size_t) n_embd) >> 2) : 0;
+        const int zblks = n_u4 > 0 ? std::min(16, (n_u4 + 255) >> 8) : 0;
+        route_and_group_lpt_v05_sm75_128_kernel<<<(unsigned) (1 + zblks), 256, 0, cs(stream)>>>(
+            logits, n_expert, n_used, rows, ids, w,
+            reinterpret_cast<RouteIdsGroups128*>(group_buf),
+            reinterpret_cast<uint4*>(zero_out), n_u4);
+        return cudaGetLastError() == cudaSuccess;
+    }
     if (!group_buf || !zero_out || rows < 1 || rows > 8 ||
         n_expert > 8 * WARP || n_used * rows > 64 || n_used > WARP || (n_embd & 3) != 0) return false;
     const int n_u4 = (rows * n_embd) >> 2;

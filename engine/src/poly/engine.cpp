@@ -4707,8 +4707,9 @@ void Engine::load(const Options& o) {
     if (opt_.stage_ahead < 0) throw std::runtime_error("the batch size to stage ahead from cannot be negative");
     if (opt_.expert_swaps < -1 || opt_.expert_swaps > 256)
         throw std::runtime_error("0 to 256 experts can be on their way into the cache at a time (-1: the default)");
-    if (opt_.window < 0 || opt_.window > 8)
-        throw std::runtime_error("a window is 1 to 8 tokens, or 0 for the model's own");
+    // SHALE_V08_TP2_PHASE4B_W16: unlock W=1..16 verification window (kStageRows=32, DraftPolicy::kMaxT=16)
+    if (opt_.window < 0 || opt_.window > 16)
+        throw std::runtime_error("a window is 1 to 16 tokens, or 0 for the model's own");
     if (opt_.tail_skip < 0) throw std::runtime_error("--tail-skip (STRATA_ROUTE_TAIL_SKIP) cannot be negative");
     if (opt_.defer_rank < -1)
         throw std::runtime_error("--defer-rank (STRATA_DEFER_RANK) must be -1 (off) or non-negative");
@@ -5265,8 +5266,8 @@ void Engine::load(const Options& o) {
             prefetch_k_ = 8;
             const size_t part = 16 * (size_t) n_expert_;   // a part's rows: up to 16
             if (!ahead_dev_) {
-                ahead_dev_ = (float*) dmalloc(8 * part * sizeof(float), "scratch");
-                h_ahead_ = (float*) hmalloc(8 * part * sizeof(float), "pinned memory");
+                /* SHALE_V08_TP2_PHASE4C_PEAK */ ahead_dev_ = (float*) dmalloc(16 * part * sizeof(float), "scratch");
+                /* SHALE_V08_TP2_PHASE4C_PEAK */ h_ahead_ = (float*) hmalloc(16 * part * sizeof(float), "pinned memory");
             }
         }
     } else if (opt_.lock_experts) {
@@ -5462,7 +5463,7 @@ void Engine::alloc() {
         h_mtp_r_ = (float*) hmalloc((size_t) streams() * n_embd_ * sizeof(float), "pinned memory");
         h_mtp_at_ = (long long*) hmalloc(2 * sizeof(long long), "pinned memory");
         d_mtp_at_ = (long long*) dmalloc(2 * sizeof(long long), "scratch");
-        h_dr_r_ = (float*) hmalloc((size_t) 8 * (size_t) std::max(1, streams()) * n_embd_ * sizeof(float), "pinned memory");
+        h_dr_r_ = (float*) hmalloc((size_t) 16 * (size_t) std::max(1, streams()) * n_embd_ * sizeof(float), "pinned memory");
         h_dr_at_ = (long long*) hmalloc(2 * sizeof(long long), "pinned memory");
         d_dr_at_ = (long long*) dmalloc(2 * sizeof(long long), "scratch");
     }
@@ -5744,8 +5745,8 @@ void Engine::alloc() {
         // the next MoE layer's router on a layer's input (moe_router()), for vram_ahead() or pool_ahead(): here, so
         // that the expert cache is sized without it
         const size_t part = 16 * (size_t) n_expert_;
-        ahead_dev_ = (float*) dmalloc(8 * part * sizeof(float), "scratch");
-        h_ahead_ = (float*) hmalloc(8 * part * sizeof(float), "pinned memory");
+        /* SHALE_V08_TP2_PHASE4C_PEAK */ ahead_dev_ = (float*) dmalloc(16 * part * sizeof(float), "scratch");
+        /* SHALE_V08_TP2_PHASE4C_PEAK */ h_ahead_ = (float*) hmalloc(16 * part * sizeof(float), "pinned memory");
 
         // One layer's experts pass through it at a time, so it never holds more than a layer has.  A model of
         // small experts has a few hundred MiB a layer, and the rest of the default would be VRAM that the
@@ -7097,7 +7098,8 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
         gemv_pair(w1.type == kTypeBF16 ? 1 : 0, w1.p, w2.p, x, y1, y2, w1.n_in, w1.n_out, w2.n_out, n, st_);
         return;
     }
-    if (n >= 1 && n <= 8 && w1.soa == 2 && w2.soa == 2 && w1.type == 8u && w2.type == 8u &&
+    // SHALE_V08_TP2_PHASE4B_W16: single-read Q8_0 SoA pair for n <= 16
+    if (n >= 1 && n <= 16 && w1.soa == 2 && w2.soa == 2 && w1.type == 8u && w2.type == 8u &&
         w1.n_in == w2.n_in && w1.scale == 1.0f && w2.scale == 1.0f && !(mmq_ && n >= kStageRows)) {
         const void* qin = xq;
         if (!qin && (w1.n_in % 32) == 0) {
@@ -7227,6 +7229,13 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         kernels::native_quantize_q8_1(x, q8_, w.n_in * n, 1, st_);
         xq = q8_;
     }
+    // SHALE_V08_TP2_PHASE4B_W16: single-read weight reuse for n=9..16 on Q8_0 SoA (soa==2) and Q6_K SoA (soa==1)
+#if !defined(STRATA_GPU_METAL)
+    if (n >= 9 && n <= 16) {
+        if (w.soa == 2 && kernels::dense_q8_soa_mmvq(w.p, xq, y, w.n_in, w.n_out, n, st_)) return;
+        if (w.soa == 1 && (int) w.type == 14 && kernels::dense_soa32_mmvq((int) w.type, w.p, xq, y, w.n_in, w.n_out, n, st_)) return;
+    }
+#endif
     // a launch takes up to 8 tokens, and each comes out as it would alone
     const size_t token = kernels::native_q8_1_bytes(w.n_in);
     for (int at = 0; at < n; at += 8) {
@@ -8740,7 +8749,7 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     // Zero host sync, Whole-Trunk CUDA Graph compatible, fuses DET_INT32 finalize directly into layer_tail!
     const bool try_persistent = L.gu_soa && L.d_soa && kernels::moe_persistent_enabled() && !rings && all_cached() &&
                                 !L.mixed() && L.h_s_gate.empty() && L.h_s_up.empty() && L.h_s_down.empty() &&
-                                situ_beta_ <= 0 && !gelu_ && n >= 1 && n <= 8 && rr <= 64 && d_grp_ &&
+                                /* SHALE_V08_TP2_PHASE4B_W16 */ situ_beta_ <= 0 && !gelu_ && n >= 1 && n <= 16 && rr <= 128 && d_grp_ &&
                                 moe_sum_later(n);
     if (try_persistent && route_card_group_lpt(il, n, d_ids_, d_wts_, d_grp_, d_, n_embd_)) {
         L.card = 1;
@@ -13290,11 +13299,12 @@ void Engine::window(const int32_t* tokens, int t) {
 #if defined(STRATA_GPU_METAL)
         false;
 #else
-        !opt_.dump && decode_graph_sm75() && tail_graph_on && !want_fuse && t >= 1 && t <= 8 && t < kStageRows;
+        /* SHALE_V08_TP2_PHASE4B_W16 */ !opt_.dump && decode_graph_sm75() && tail_graph_on && !want_fuse && t >= 1 && t <= 16 && t < kStageRows;
 #endif
     int tail_mode = 0;
     if (tail_can_graph) {
-        if (picks && lmhead_prune_.ready && output_.scale == 1.0f) tail_mode = 2;
+        /* SHALE_V08_TP2_PHASE4B_W16: lmhead_prune kMaxTok==8, t>8 uses tail_mode=3 (Q8/Q6K m16 + likeliest) inside Tail Graph! */
+        if (picks && t <= 8 && lmhead_prune_.ready && output_.scale == 1.0f) tail_mode = 2;
         else if (picks) tail_mode = 3;
         else if (do_sample && eval_sample_params_.n_pen == 0) tail_mode = 1;
         else if (do_sample && eval_sample_params_.n_pen > 0 &&
@@ -13566,7 +13576,7 @@ bool Engine::draft_rows_graphed(int first, int n) {
     return false;
 #else
     if (opt_.dump || !draft_ || !mtp_graph_enabled() || !decode_graph_sm75() || !h_dr_r_ || !h_dr_at_ || !d_dr_at_ ||
-        !all_cached() || first >= n || n > 8 || layers_.size() <= (size_t) n_layer_ || layers_[(size_t) n_layer_].card != 1)
+        /* SHALE_V08_TP2_PHASE4B_FIX */ !all_cached() || first >= n || n > ((std::getenv("STRATA_DRAFT_ROWS_GRAPH_MAX") && std::atoi(std::getenv("STRATA_DRAFT_ROWS_GRAPH_MAX")) > 0) ? std::atoi(std::getenv("STRATA_DRAFT_ROWS_GRAPH_MAX")) : 16) || layers_.size() <= (size_t) n_layer_ || layers_[(size_t) n_layer_].card != 1)
         return false;
     const int m = n - first;
     for (int t = first; t < n; ++t)

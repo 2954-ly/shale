@@ -1417,7 +1417,8 @@ void Qwen4::alloc_caches() {
     gr_q8_cnt_ = (unsigned*) dmalloc(cnt_bytes, "GR Q8_1 counters");
     zero_vram(gr_q8_cnt_, cnt_bytes);
     if (hc_lr_ % 32 == 0)
-        gr_lo_q8_ = dmalloc(8 * kernels::native_q8_1_bytes(hc_lr_), "GR lo Q8_1 scratch");
+        // SHALE_V08_TP2_PHASE4C_PEAK: fix W=9..16 GPU heap overflow (was hardcoded to 8 tokens -> overwrote adjacent VRAM!)
+        gr_lo_q8_ = dmalloc(16 * kernels::native_q8_1_bytes(hc_lr_), "GR lo Q8_1 scratch");
 
     if (gdn_pingpong_enabled()) {
         gdn_pp_active_ = true;
@@ -1690,7 +1691,8 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
 
 #if !defined(STRATA_GPU_METAL)
     bool down_done = false;
-    if (n >= 1 && n <= 8 && gr_q8_cnt_) {
+    // SHALE_V08_TP2_PHASE4B_W16: unlock GR Down TC fused for n <= 16
+    if (n >= 1 && n <= 16 && gr_q8_cnt_) {
         void* const dst_lo_q8 = q_up ? gr_lo_q8_ : nullptr;
         if (w.down_inject.p && (w.down_inject.soa == 0 || w.down_inject.soa == 2) && w.down_inject.scale == 1.0f && (!q_up || dst_lo_q8)) {
             down_done = q4_gr_down_silu_quant((int) w.down_inject.type, w.down_inject.p,
@@ -1819,7 +1821,8 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
     }
 
 #if !defined(STRATA_GPU_METAL)
-    if (n >= 1 && n <= 8 && w.up.p && (w.up.soa == 0 || w.up.soa == 2) && w.up.scale == 1.0f &&
+    // SHALE_V08_TP2_PHASE4B_W16: unlock GR Up TC fused for n <= 16
+    if (n >= 1 && n <= 16 && w.up.p && (w.up.soa == 0 || w.up.soa == 2) && w.up.scale == 1.0f &&
         q4_gr_up_gate_mean_quant((int) w.up.type, w.up.p, lo_xq_buf, gr_lo_, gr_xn_, out_mixed, out_xq, gr_q8_cnt_,
                                  n_embd_, hc_, hc_lr_, n, st_, w.up.soa == 2)) {
         return;
@@ -2265,7 +2268,8 @@ void Qwen4::gdn(Block& B, int n) {
     // Fast fused decode/verify path (n < 16, merged qkv_gate + beta_alpha, s_dim == 128, single sequence):
     // replaces 2x q4_split_2d + conv4_silu + gdn_norm + gdn_gates + gdn_state + gdn_out + B.wo Q8_1 quant
     // (8 launches -> 3 launches, eliminating 150 launches/step and all intermediate split/quant DRAM traffic).
-    if (!rows_of_ && B.wqkv_gate.p && B.beta_alpha.p && s_dim_ == 128 && n < 16) {
+    // SHALE_V08_TP2_PHASE4B_FIX: include n == 16 in fused 3-kernel q4_gdn_decode_fused_pp_ind path!
+    if (!rows_of_ && B.wqkv_gate.p && B.beta_alpha.p && s_dim_ == 128 && n <= 16) {
         const Dev* ws[2] = {&B.wqkv_gate, &B.beta_alpha};
         float* ys[2] = {qkv_gate_, beta_alpha_};
         if (!lin_mixed(ws, ys, 2, n)) {
@@ -5092,7 +5096,8 @@ bool Qwen4::gdn_pingpong_enabled() const {
 #if defined(STRATA_GPU_METAL)
     return false;
 #else
-    if (!q4_gdn_v05_enabled() || opt_.window <= 1 || opt_.window > 8 || opt_.batch > 0 || n_gdn_ <= 0 || s_dim_ != 128)
+    // SHALE_V08_TP2_PHASE4B_W16: unlock GDN ping-pong buffers for opt_.window <= 16
+    if (!q4_gdn_v05_enabled() || opt_.window <= 1 || opt_.window > 16 || opt_.batch > 0 || n_gdn_ <= 0 || s_dim_ != 128)
         return false;
     for (int il = 0; il < (int) blocks_.size(); ++il) {
         if (!runs(il) || !blocks_[(size_t) il].gdn) continue;
@@ -5349,7 +5354,8 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
         }
     }
 #endif
-    if (q_down && n >= 1 && n <= 8 && (q4_gr_v05_mask() & 8) && xq_ && gr_q8_cnt_ &&
+    // SHALE_V08_TP2_PHASE4B_W16: unlock SharedExp fused SwiGLU+Q8_1 for n <= 16
+    if (q_down && n >= 1 && n <= 16 && (q4_gr_v05_mask() & 8) && xq_ && gr_q8_cnt_ &&
         L.sh_gate.p && L.sh_up.p &&
         (int) L.sh_gate.type == 8 && (int) L.sh_up.type == 8 &&
         L.sh_gate.soa == 2 && L.sh_up.soa == 2 &&
