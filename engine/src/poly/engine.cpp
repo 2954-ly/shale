@@ -13270,18 +13270,20 @@ bool Engine::mtp_graph_enabled() {
 int32_t Engine::draft(int32_t token, int i, float* prob) {
     if (next_) return next_->draft(token, i, prob);   // the last card has the draft block
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    // SHALE_V08_TP2_PHASE2F_STEP2: Dual-GPU 40K+40K MTP draft head exact CPU log-sum-exp merge (0 NVLink comms)
     if (tp2_master() && !tp_in_dispatch_ && !own_blocks()) {
         tp_rt_->next_decode_step_tag();
-        int32_t out_tok = 0;
-        float out_prob = 0.f;
+        int32_t out_tok0 = 0, out_tok1 = 0;
+        float out_prob0 = 0.f, out_prob1 = 0.f;
+        const bool spec_m = gpu_sample_.ready && gpu_sample_.d_draft_spec && gpu_sample_.h_draft_spec &&
+                            kernels::spec_reject_enabled() && gpu_sample_.h_draft_spec->temperature > 0.0f;
         tp_in_dispatch_ = true;
         try {
             tp_coord_->run([&](int r) {
                 if (r == 0) {
-                    out_tok = this->draft(token, i, &out_prob);
+                    out_tok0 = this->draft(token, i, &out_prob0);
                 } else {
-                    float dummy_p = 0.f;
-                    (void) tp_peer_->draft(token, i, &dummy_p);
+                    out_tok1 = tp_peer_->draft(token, i, &out_prob1);
                 }
             });
         } catch (...) { tp_in_dispatch_ = false; throw; }
@@ -13289,6 +13291,20 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
         if ((tp_rt_->dec_step_seq & 63u) == 0u) {
             if (const uint32_t eb = tp_rt_->check_errors(); eb != 0)
                 throw std::runtime_error("TP=2 NVLink draft comm error bitmask=" + std::to_string(eb));
+        }
+        int32_t out_tok = out_tok0;
+        float out_prob = out_prob0;
+        if (tp_draft_head_split_ && tp_peer_->tp_draft_head_split_ && h_mtp_lse_ && tp_peer_->h_mtp_lse_ && !spec_m) {
+            const float m0 = h_mtp_lse_[0], s0 = h_mtp_lse_[1];
+            const float m1 = tp_peer_->h_mtp_lse_[0], s1 = tp_peer_->h_mtp_lse_[1];
+            const bool pick1 = (m1 > m0) || (m1 == m0 && out_tok1 < out_tok0);
+            const float gm = pick1 ? m1 : m0;
+            const float lo_m = pick1 ? m0 : m1;
+            const float hi_s = pick1 ? s1 : s0;
+            const float lo_s = pick1 ? s0 : s1;
+            const float gs = hi_s + (std::isfinite(lo_m) && std::isfinite(gm) ? lo_s * std::exp(lo_m - gm) : 0.0f);
+            out_tok = pick1 ? out_tok1 : out_tok0;
+            out_prob = (gs > 0.0f) ? (1.0f / gs) : 0.0f;
         }
         if (prob) *prob = out_prob;
         return out_tok;
@@ -13396,7 +13412,7 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
     ck(cudaStreamSynchronize(cs(st_)), "draft");
     st_synced_ = true;
     dr_buf_synced_ = true;
-    if (tp2() && tp_rank_ == 1) {
+    if (tp2() && tp_rank_ == 1 && !tp_draft_head_split_) {
         if (i == 0) { ahead_pos_ = pos_; ahead_tok_ = token; }
         if (prob) *prob = 0.f;
         return 0;

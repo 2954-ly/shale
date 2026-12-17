@@ -10,6 +10,13 @@
 #include "q35_scratch_arena.hpp"
 #include "qwen4_kernels.hpp"
 #include "draft_head_q4.hpp"
+// SHALE_V08_TP2_PHASE2F_STEP2
+namespace strata::poly {
+void q4_draft_head_split22_pick_lse(const void* split22_head, const float* x, void* act_buf, float* y_scratch,
+                                    int n_in, int64_t n_rows, float scale, Likeliest* out_guess, void* stream,
+                                    const kernels::DraftSpecParams* d_spec, const int32_t* vocab_dev,
+                                    kernels::DraftDistSlot* d_slots, float* out_lse);
+}
 #include "runtime.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
@@ -123,6 +130,7 @@ Qwen4::~Qwen4() {
     if (ev_df2_tap_) cudaEventDestroy((cudaEvent_t) ev_df2_tap_);
     df2_.reset();
     if (df2_tp2_head_) { cudaFree(df2_tp2_head_); df2_tp2_head_ = nullptr; }
+    if (h_mtp_lse_) { cudaFreeHost(h_mtp_lse_); h_mtp_lse_ = nullptr; d_mtp_lse_ = nullptr; }
     basinkv_.reset();
     if (ple_stream_) cudaStreamSynchronize(cs(ple_stream_));
     if (ev_ple_) cudaEventDestroy((cudaEvent_t) ev_ple_);
@@ -560,7 +568,13 @@ void Qwen4::load_drafter() {
         const char* hq = std::getenv("STRATA_DRAFT_HEAD_Q4");
         draft_head_q4_ = !(hq != nullptr && hq[0] == '0');
         const bool mtp_active = opt_.draft && opt_.window != 1 && (opt_.draft_model.empty() || dg_ != nullptr);
-        if (tp2() && tp_rank_ == 1) {
+        static const bool tp2_dh_split_env = [] {
+            const char* v = std::getenv("STRATA_TP2_DRAFT_HEAD_SPLIT");
+            return !(v != nullptr && v[0] != '\0' && std::atoi(v) == 0);
+        }();
+        const bool tp2_dh_split = tp2() && tp2_dh_split_env && draft_head_q4_ && mtp_active &&
+                                  output_.p && q4_draft_head_opt_enabled();
+        if (tp2() && tp_rank_ == 1 && !tp2_dh_split) {
             // Rank 1 runs TP=2 blk.40 Attn + MoE in lockstep with Rank 0 and skips the draft LM head.
         } else if (draft_head_q4_ && mtp_active && output_.p) {
             if (!q4_draft_head_type_supported(output_.type))
@@ -574,11 +588,29 @@ void Qwen4::load_drafter() {
                 std::string err;
                 if (!load_draft_vocab_file(opt_.draft_vocab_file, n_vocab_, dv_ids, err))
                     throw std::runtime_error("qwen4: " + err);
+            }
+            const int64_t full_rows = !dv_ids.empty() ? (int64_t) dv_ids.size() : (int64_t) Engine::draft_rows();
+            int64_t r_lo = 0;
+            int64_t n_rows = full_rows;
+            if (tp2_dh_split && full_rows >= 64) {
+                const int64_t half0 = ((full_rows / 2) + 31) & ~int64_t(31);
+                r_lo = (tp_rank_ == 0) ? 0 : half0;
+                n_rows = (tp_rank_ == 0) ? half0 : (full_rows - half0);
+                draft_ids_.resize((size_t) n_rows);
+                for (int64_t r = 0; r < n_rows; ++r)
+                    draft_ids_[(size_t) r] = !dv_ids.empty() ? dv_ids[(size_t) (r_lo + r)] : (int32_t) (r_lo + r);
+                mtp_dvocab_ = (int32_t*) dmalloc(draft_ids_.size() * sizeof(int32_t), "Q4 draft head vocab map");
+                h2d(mtp_dvocab_, draft_ids_.data(), draft_ids_.size() * sizeof(int32_t));
+                ck(cudaHostAlloc((void**) &h_mtp_lse_, 2 * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable),
+                   "TP2 h_mtp_lse_");
+                h_mtp_lse_[0] = -1e30f; h_mtp_lse_[1] = 0.0f;
+                ck(cudaHostGetDevicePointer((void**) &d_mtp_lse_, h_mtp_lse_, 0), "TP2 d_mtp_lse_");
+                tp_draft_head_split_ = true;
+            } else if (!dv_ids.empty()) {
                 draft_ids_ = dv_ids;   // compact row -> real token id (mapping for the pick)
                 mtp_dvocab_ = (int32_t*) dmalloc(dv_ids.size() * sizeof(int32_t), "Q4 draft head vocab map");
                 h2d(mtp_dvocab_, dv_ids.data(), dv_ids.size() * sizeof(int32_t));
             }
-            const int64_t n_rows = !dv_ids.empty() ? (int64_t) dv_ids.size() : (int64_t) Engine::draft_rows();
             mtp_head_split22_ = q4_draft_head_opt_enabled();
             const size_t q4_bytes =
                 mtp_head_split22_ ? q4_draft_head_split22_bytes(n_embd_, n_rows) : q4_draft_head_bytes(n_embd_, n_rows);
@@ -587,14 +619,14 @@ void Qwen4::load_drafter() {
             mtp_head_q4_ = dmalloc(q4_bytes, "Q4 draft head");
             mtp_head_q4_act_ = dmalloc(act_bytes, "Q4 draft head scratch");
             if (tp2()) {
-                // Gather selected rows directly from full GGUF output.weight into transient GPU buffer
+                // Gather this rank's rows directly from full GGUF output.weight into transient GPU buffer
                 const TensorInfo* hsrc = gg_->find("output.weight");
                 if (!hsrc) hsrc = gg_->find("token_embd.weight");
                 const size_t rb = shale::tp2::quant_row_bytes(hsrc->type, n_embd_);
                 const uint8_t* raw = gg_->data(*hsrc);
                 std::vector<uint8_t> h_tmp((size_t) n_rows * rb);
                 for (int64_t r = 0; r < n_rows; ++r) {
-                    const int64_t gid = !dv_ids.empty() ? (int64_t) dv_ids[(size_t) r] : r;
+                    const int64_t gid = !draft_ids_.empty() ? (int64_t) draft_ids_[(size_t) r] : (r_lo + r);
                     std::memcpy(h_tmp.data() + (size_t) r * rb, raw + (size_t) gid * rb, rb);
                 }
                 void* d_tmp = nullptr;
@@ -5144,7 +5176,7 @@ bool Qwen4::draft_step_picks(int32_t token, int i, Likeliest* out) {
     }
     // Save raw 4-stream residual for next chained draft step (i + 1)
     copy2(r_, own, hc_dim_, nullptr, nullptr, 0, st_);
-    if (tp2() && tp_rank_ == 1) return true;
+    if (tp2() && tp_rank_ == 1 && !tp_draft_head_split_) return true;
     // Final MTP head collapses 4 streams via nextn.hc_head_* then projects via shared output.weight
     gr_read(d_hc_head_, r_, xn_, xq_, nullptr, 1);
     if (mtp_head_q4_) {
@@ -5153,11 +5185,16 @@ bool Qwen4::draft_step_picks(int32_t token, int i, Likeliest* out) {
             const bool pass_spec = gpu_sample_.ready && kernels::spec_reject_enabled() &&
                                    gpu_sample_.d_draft_spec && gpu_sample_.h_draft_spec &&
                                    gpu_sample_.d_draft_slots && gpu_sample_.h_draft_spec->temperature > 0.0f;
-            q4_draft_head_split22_pick(mtp_head_q4_, xn_, mtp_head_q4_act_, logits_, n_embd_, mtp_head_rows_,
-                                       output_.scale, dst, st_,
-                                       pass_spec ? gpu_sample_.d_draft_spec : nullptr,
-                                       pass_spec ? mtp_dvocab_ : nullptr,
-                                       pass_spec ? gpu_sample_.d_draft_slots : nullptr);
+            if (tp_draft_head_split_ && d_mtp_lse_ && !pass_spec) {
+                q4_draft_head_split22_pick_lse(mtp_head_q4_, xn_, mtp_head_q4_act_, logits_, n_embd_, mtp_head_rows_,
+                                               output_.scale, dst, st_, nullptr, nullptr, nullptr, d_mtp_lse_);
+            } else {
+                q4_draft_head_split22_pick(mtp_head_q4_, xn_, mtp_head_q4_act_, logits_, n_embd_, mtp_head_rows_,
+                                           output_.scale, dst, st_,
+                                           pass_spec ? gpu_sample_.d_draft_spec : nullptr,
+                                           pass_spec ? mtp_dvocab_ : nullptr,
+                                           pass_spec ? gpu_sample_.d_draft_slots : nullptr);
+            }
             return true;
         }
         q4_draft_head_gemv(mtp_head_q4_, xn_, mtp_head_q4_act_, logits_, n_embd_, mtp_head_rows_, 1, output_.scale, st_);
