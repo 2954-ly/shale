@@ -139,15 +139,22 @@ In `Qwen4-35B-A3B`'s 248,320-token vocabulary, IDs `[0..95k)` cover English/code
 
 ## Quick Build, 80K Bilingual Draft Vocab & Run (`sm_75` Turing)
 
-### 1. Build (`sm_75`)
+### 1. Build (`sm_75` Engine + CUDA GPU Vision Tower)
 ```bash
-cmake -S engine -B build-shale-sm75 \
+# Main TP=1 / TP=2 inference engine
+cmake -S engine -B build-shale-sm75 -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_ARCHITECTURES="75-real" \
   -DSTRATA_GEOMETRY=flash_next \
   -DSTRATA_ENABLE_CUDA=ON
-
 cmake --build build-shale-sm75 --target strata-poly -j $(nproc)
+
+# CUDA sm_75 GPU vision tower (co-resident with Dual-GPU 44GB TP=2 + 1M KV; ~819 MiB VRAM)
+cmake -S terminal/tools/vision -B build-vision -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_VISION_CUDA=ON \
+  -DCMAKE_CUDA_ARCHITECTURES="75-real"
+cmake --build build-vision --target strata-vision -j $(nproc)
 ```
 
 ### 2. Generate the `80,512` Wave-Aligned Bilingual Draft Vocabulary (`qwen4-draft-80512-bilingual.bin`)
@@ -161,16 +168,20 @@ python3 tools/build_draft_vocab.py \
 ```
 > Pass additional domain text directories via `--corpus /path/to/docs /path/to/code` if desired, or omit `--draft-vocab-file` and pass `--draft-vocab 151552` to use the built-in `[0..151,552)` EN+ZH prefix directly.
 
-### 3. Run (Single Modded RTX 2080 Ti 22GB `v0.6` Preset)
+### 3. Run (Dual-GPU 2× RTX 2080 Ti 22GB NVLink `v0.8` or Single-Card `v0.6`)
 ```bash
+# Dual-GPU NVLink TP=2 (Qwen4-35B-A3B Q4_K_M + True 1M Full-VRAM + DFlash2-Q4 + GPU Vision)
 export SHALE_BIN=./build-shale-sm75/strata-poly
-export MODEL_PATH=/path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf
+export MODEL_PATH=/path/to/Qwen4-35B-A3B-v4-Standard-Mixed-Q4_K_M.gguf
+export PLE_GGUF=/path/to/Qwen4-35B-A3B-PLE-00002-of-00002.gguf
+export DFLASH2_DIR=/path/to/dflash2
 export DRAFT_VOCAB=/path/to/qwen4-draft-80512-bilingual.bin
-export MTP_SIDECAR=/path/to/qwen4-mtp-1207.gguf   # optional
+./presets/rtx2080ti-22gb-tp2-nvlink.sh --prompt "Write a CUDA kernel for warp-level reduction." --max-new 256
 
-./presets/rtx2080ti-22gb-mod.sh --prompt "Write a CUDA kernel for warp-level reduction." --max-new 256
+# Server mode with GPU vision enabled (vision.gpu=true, 1M context, reasoning_budget_tokens=32768)
+PYTHONPATH=terminal python3 -m serve.server --engine strata --config presets/rtx2080ti-22gb-tp2-nvlink.json
 ```
-> For OpenAI/Anthropic server mode (`python -m serve.server --engine strata --config presets/rtx2080ti-22gb-mod.json`), `answer_room: false` and `min_max_tokens: 32768` are pre-configured to prevent silent 4K/8K frontend truncation on long reasoning and coding tasks.
+> Single modded 22GB card users can continue using `./presets/rtx2080ti-22gb-mod.sh` and `presets/rtx2080ti-22gb-mod.json` (`--tp 1`, zero regression).
 
 See [`presets/README.md`](./presets/README.md) for **Modded RTX 2080 Ti 22GB** (hardware-verified `v0.6` config with `--kv-resident 262144` and `--max-context 524288`), **Tesla T4 16GB**, and **Stock RTX 2080 Ti 11GB** presets, plus the complete `v0.1`–`v0.6` environment-variable toggle matrix (`=0` cleanly reverts any individual feature).
 

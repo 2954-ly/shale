@@ -139,15 +139,22 @@
 
 ## 快速编译、生成 80K 双语草稿词表与运行（`sm_75` Turing）
 
-### 1. 编译（`sm_75`）
+### 1. 编译（`sm_75` 推理主引擎 + CUDA GPU 视觉塔）
 ```bash
-cmake -S engine -B build-shale-sm75 \
+# 主引擎（同时支持单卡 --tp 1 与双卡 NVLink --tp 2）
+cmake -S engine -B build-shale-sm75 -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_ARCHITECTURES="75-real" \
   -DSTRATA_GEOMETRY=flash_next \
   -DSTRATA_ENABLE_CUDA=ON
-
 cmake --build build-shale-sm75 --target strata-poly -j $(nproc)
+
+# CUDA sm_75 GPU 视觉塔（双卡 44GB 1M 全显存同驻，仅占 ~819 MiB 显存）
+cmake -S terminal/tools/vision -B build-vision -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_VISION_CUDA=ON \
+  -DCMAKE_CUDA_ARCHITECTURES="75-real"
+cmake --build build-vision --target strata-vision -j $(nproc)
 ```
 
 ### 2. 生成 `80,512` 波次对齐双语草稿词表（`qwen4-draft-80512-bilingual.bin`）
@@ -161,16 +168,20 @@ python3 tools/build_draft_vocab.py \
 ```
 > 如需加入自定义语料，可附加 `--corpus /path/to/docs /path/to/code`；也可省略 `--draft-vocab-file`，直接使用 `--draft-vocab 151552` 零文件覆盖完整 `[0..151,552)` 中英前缀。
 
-### 3. 运行（单卡魔改 RTX 2080 Ti 22GB `v0.6` 预设）
+### 3. 运行（双卡 2× RTX 2080 Ti 22GB NVLink `v0.8` 预设 / 单卡 `v0.6` 预设）
 ```bash
+# 双卡 NVLink TP=2（Qwen4-35B-A3B Q4_K_M + 真 1M 全显存 + DFlash2-Q4 + GPU 视觉）
 export SHALE_BIN=./build-shale-sm75/strata-poly
-export MODEL_PATH=/path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf
+export MODEL_PATH=/path/to/Qwen4-35B-A3B-v4-Standard-Mixed-Q4_K_M.gguf
+export PLE_GGUF=/path/to/Qwen4-35B-A3B-PLE-00002-of-00002.gguf
+export DFLASH2_DIR=/path/to/dflash2
 export DRAFT_VOCAB=/path/to/qwen4-draft-80512-bilingual.bin
-export MTP_SIDECAR=/path/to/qwen4-mtp-1207.gguf   # 可选
+./presets/rtx2080ti-22gb-tp2-nvlink.sh --prompt "用 CUDA 写一个 warp 级归约内核。" --max-new 256
 
-./presets/rtx2080ti-22gb-mod.sh --prompt "用 CUDA 写一个 warp 级归约内核。" --max-new 256
+# 服务端模式（已预配 GPU 视觉 vision.gpu=true、1M 上下文与 reasoning_budget_tokens=32768）
+PYTHONPATH=terminal python3 -m serve.server --engine strata --config presets/rtx2080ti-22gb-tp2-nvlink.json
 ```
-> 若使用 OpenAI/Anthropic 服务端模式（`python -m serve.server --engine strata --config presets/rtx2080ti-22gb-mod.json`），预设已默认配置 `"answer_room": false` 与 `"min_max_tokens": 32768`，避免前端默认 4K/8K `max_tokens` 把长思考或完整代码静默截断。
+> 单卡 22GB 用户继续使用 `./presets/rtx2080ti-22gb-mod.sh` 与 `presets/rtx2080ti-22gb-mod.json`（`--tp 1` 零回退）。
 
 更多显存档位预设（**22GB 魔改 2080 Ti `v0.6` 实测配置**［`--kv-resident 262144 --max-context 524288`］、**16GB Tesla T4** 与 **11GB 2080 Ti** 显存预算参考预设）及全部 `v0.1`–`v0.6` 可独立开关的环境变量矩阵详见 [`presets/README.md`](./presets/README.md)。
 
