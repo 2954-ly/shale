@@ -1974,7 +1974,9 @@ void Qwen4::ple(Block& B, int n) {
 
 // ---- PLE Background Page Warmup & Mixed-Type Projection Helper ----
 
+// SHALE_V08_TP2_PHASE2D_PF10K_P1: skip duplicate 39 GiB mmap warmer thread on TP=2 Rank 1
 void Qwen4::start_ple_warmer() {
+    if (tp2() && tp_rank_ == 1) return;
     if (!has_ple_ || !ple_table_ || ple_table_rows_ == 0 || ple_row_bytes_ == 0 || ple_warmer_.joinable()) return;
     const size_t total = (size_t) ple_table_rows_ * ple_row_bytes_;
     size_t avail = 0;

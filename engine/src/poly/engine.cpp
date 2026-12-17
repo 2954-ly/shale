@@ -2755,7 +2755,9 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         // SHALE_V08_TP2_PHASE2A
         // SHALE_V08_TP2_PHASE2B_P2
         setenv("STRATA_GDN_MMA_TURING", "1", 0);
+        // SHALE_V08_TP2_PHASE2D_PF10K_P1
         setenv("STRATA_PF_F16ACC_SM75", "3", 0);
+        setenv("STRATA_PF_F16ACC_MIN_N", "256", 0);
         Options to = o;
         const char* mtp_env = std::getenv("STRATA_TP2_MTP");
         if (mtp_env && mtp_env[0] != '\0' && std::atoi(mtp_env) == 0) {

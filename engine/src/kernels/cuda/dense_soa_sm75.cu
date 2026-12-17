@@ -589,7 +589,8 @@ __global__ void dense_soa_dp4a_staged_kernel(
 
 // ============================================================================
 // 5. DECODE KERNEL FAMILY C: Deterministic 8-Warp Split-K CTA (small n_out / large K)
-//    1 CTA = 8 warps (256 threads) = 1 tile of 32 rows; warps split n_sb superblocks,
+//    1 CTA = 8 warps (256 threads) = 1 tile of 32 rows; warps cooperatively stage
+//    up to 8 superblocks (64 Q8_1 blocks) into shared union SMEM (<= 22 KiB at M=8 -> 2 CTAs/SM),
 //    zero atomicAdd, zero cudaMemset, 100% bitwise deterministic & CUDA Graph safe!
 // ============================================================================
 template<int TY, int NCOLS>
@@ -599,36 +600,45 @@ __global__ void dense_soa_dp4a_splitk8w_kernel(
     const Q81Block* __restrict__ x,
     float* __restrict__ y,
     int n_in, int n_out) {
-    constexpr int WARPS = 8;
-    const int warp_id = threadIdx.x >> 5;
-    const int lane    = threadIdx.x & 31;
-    const int rt      = blockIdx.x;
+    constexpr int WARPS  = 8;
+    constexpr int MAX_QB = WARPS * 8;  // 64 Q8_1 blocks (8 superblocks) per cooperative stage
+    const int warp_id = int(threadIdx.x) >> 5;
+    const int lane    = int(threadIdx.x) & 31;
+    const int rt      = int(blockIdx.x);
     const int row     = rt * 32 + lane;
     const int n_sb    = n_in >> 8;
     const int n_q8    = n_in >> 5;
 
-    __shared__ int4  sx_qs[WARPS][8][NCOLS][2];
-    __shared__ float sx_d8[WARPS][8][NCOLS];
-    __shared__ int   sx_s16[WARPS][16][NCOLS];
-    __shared__ float partial[WARPS - 1][NCOLS][32];
+    __shared__ union {
+        struct {
+            int4  sx_qs[MAX_QB][NCOLS][2];
+            float sx_d8[MAX_QB][NCOLS];
+            int   sx_s16[MAX_QB * 2][NCOLS];
+        } c;
+        float partial[WARPS - 1][NCOLS][32];
+    } sm;
 
     float acc[NCOLS];
 #pragma unroll
     for (int m = 0; m < NCOLS; ++m) acc[m] = 0.0f;
 
     const auto* tile_base = tiles + size_t(rt) * n_sb;
-    for (int sb = warp_id; sb < n_sb; sb += WARPS) {
-        load_q81_smem<TY, NCOLS, 8>(x, n_q8, sb * 8, 8, lane, 32, sx_qs[warp_id], sx_d8[warp_id], sx_s16[warp_id]);
-        __syncwarp();
-        if (row < n_out) {
-            eval_superblock_dp4a<TY, NCOLS, 8>(tile_base + sb, lane, 0, sx_qs[warp_id], sx_d8[warp_id], sx_s16[warp_id], acc);
+    for (int sb0 = 0; sb0 < n_sb; sb0 += WARPS) {
+        const int n_sb_chunk = (n_sb - sb0 < WARPS) ? (n_sb - sb0) : WARPS;
+        load_q81_smem<TY, NCOLS, MAX_QB>(x, n_q8, sb0 * 8, n_sb_chunk * 8, int(threadIdx.x), 256,
+                                         sm.c.sx_qs, sm.c.sx_d8, sm.c.sx_s16);
+        __syncthreads();
+        const int sb = sb0 + warp_id;
+        if (sb < n_sb && row < n_out) {
+            eval_superblock_dp4a<TY, NCOLS, MAX_QB, (NCOLS >= 6)>(
+                tile_base + sb, lane, warp_id * 8, sm.c.sx_qs, sm.c.sx_d8, sm.c.sx_s16, acc);
         }
-        __syncwarp();
+        __syncthreads();
     }
 
     if (warp_id > 0) {
 #pragma unroll
-        for (int m = 0; m < NCOLS; ++m) partial[warp_id - 1][m][lane] = acc[m];
+        for (int m = 0; m < NCOLS; ++m) sm.partial[warp_id - 1][m][lane] = acc[m];
     }
     __syncthreads();
     if (warp_id == 0 && row < n_out) {
@@ -636,9 +646,55 @@ __global__ void dense_soa_dp4a_splitk8w_kernel(
         for (int m = 0; m < NCOLS; ++m) {
             float v = acc[m];
 #pragma unroll
-            for (int w = 0; w < WARPS - 1; ++w) v += partial[w][m][lane];
+            for (int w = 0; w < WARPS - 1; ++w) v += sm.partial[w][m][lane];
             y[size_t(m) * n_out + row] = v;
         }
+    }
+}
+
+// ============================================================================
+// 5A. DECODE KERNEL FAMILY C1 (Wave 1 D3-A): 2-Warp Split-K CTA for n_sb == 2 (e.g. L.sh_down 512->2048)
+//     grid = n_tiles (64 CTAs on 68 SMs vs 16 CTAs in smem64 -> 4x SM utilization!),
+//     64 threads (2 warps = 1 SB/warp), <= 6.5 KiB SMEM, 0 global scratch, 0 __threadfence(), 0-ULP deterministic!
+// ============================================================================
+template<int TY, int NCOLS>
+__launch_bounds__(64, 4)
+__global__ void dense_soa_dp4a_splitk2w_sb2_kernel(
+    const typename SoaTileOf<TY>::Type* __restrict__ tiles,
+    const Q81Block* __restrict__ x,
+    float* __restrict__ y,
+    int n_in, int n_out) {
+    constexpr int MAX_QB = 16;  // exact K = 512 (n_sb == 2)
+    const int warp_id = int(threadIdx.x) >> 5;
+    const int lane    = int(threadIdx.x) & 31;
+    const int rt      = int(blockIdx.x);
+    const int row     = rt * 32 + lane;
+    const int n_q8    = n_in >> 5;
+
+    __shared__ int4  sx_qs[MAX_QB][NCOLS][2];
+    __shared__ float sx_d8[MAX_QB][NCOLS];
+    __shared__ int   sx_s16[MAX_QB * 2][NCOLS];
+    __shared__ float partial[NCOLS][32];
+
+    load_q81_smem<TY, NCOLS, MAX_QB>(x, n_q8, 0, n_q8, int(threadIdx.x), 64, sx_qs, sx_d8, sx_s16);
+    __syncthreads();
+
+    float acc[NCOLS];
+#pragma unroll
+    for (int m = 0; m < NCOLS; ++m) acc[m] = 0.0f;
+
+    if (row < n_out) {
+        eval_superblock_dp4a<TY, NCOLS, MAX_QB, (NCOLS >= 6)>(
+            tiles + size_t(rt) * 2u + size_t(warp_id), lane, warp_id * 8, sx_qs, sx_d8, sx_s16, acc);
+        if (warp_id == 1) {
+#pragma unroll
+            for (int m = 0; m < NCOLS; ++m) partial[m][lane] = acc[m];
+        }
+    }
+    __syncthreads();
+    if (warp_id == 0 && row < n_out) {
+#pragma unroll
+        for (int m = 0; m < NCOLS; ++m) y[size_t(m) * n_out + row] = acc[m] + partial[m][lane];
     }
 }
 
@@ -823,7 +879,7 @@ __global__ void dense_soa_dp4a_splitk16w_fullx_kernel(
     if (row < n_out) {
         const auto* tile_base = tiles + size_t(rt) * n_sb;
         for (int sb = warp_id; sb < n_sb; sb += WARPS) {
-            eval_superblock_dp4a<TY, NCOLS, MAX_QB, false>(tile_base + sb, lane, sb * 8, sm.c.sx_qs, sm.c.sx_d8, sm.c.sx_s16, acc);
+            eval_superblock_dp4a<TY, NCOLS, MAX_QB, (NCOLS >= 6)>(tile_base + sb, lane, sb * 8, sm.c.sx_qs, sm.c.sx_d8, sm.c.sx_s16, acc);
         }
     }
     __syncthreads();
@@ -1152,19 +1208,22 @@ void launch_dense_soa_typed_m(const void* w_soa, const Q81Block* x, float* y,
     const int n_tiles = n_out >> 5;
     const bool v05 = dense_v05_enabled();
 
-    // Small-n_out / large-K (e.g. ssm_out/attn_output 2048x4096): deterministic 8-warp Split-K CTA
+    // Small-n_out / large-K (e.g. ssm_out/attn_output 2048x4096): deterministic 16-warp Full-X or 8-warp Split-K CTA
     if (n_tiles < 128 && n_sb >= 8) {
-        if constexpr (TY == 12 && NCOLS <= 3) {
-            if (v05 && n_tiles >= 32 && n_sb <= 16) {
-                static bool init_sk16 = false;
-                if (!init_sk16) {
-                    (void) cudaFuncSetAttribute(dense_soa_dp4a_splitk16w_fullx_kernel<TY, NCOLS>,
-                                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                    init_sk16 = true;
-                }
-                dense_soa_dp4a_splitk16w_fullx_kernel<TY, NCOLS><<<unsigned(n_tiles), 512, 0, st>>>(tiles, x, y, n_in, n_out);
-                return;
+        static const bool sk16_on = [] {
+            const char* v = std::getenv("STRATA_DENSE_SK16");
+            if (v && v[0] != '\0') return std::atoi(v) != 0;
+            return true;
+        }();
+        if (v05 && sk16_on && n_tiles >= 32 && n_sb > 8 && n_sb <= 16) {
+            static bool init_sk16 = false;
+            if (!init_sk16) {
+                (void) cudaFuncSetAttribute(dense_soa_dp4a_splitk16w_fullx_kernel<TY, NCOLS>,
+                                            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                init_sk16 = true;
             }
+            dense_soa_dp4a_splitk16w_fullx_kernel<TY, NCOLS><<<unsigned(n_tiles), 512, 0, st>>>(tiles, x, y, n_in, n_out);
+            return;
         }
         static bool init_sk = false;
         if (!init_sk) {
@@ -1176,14 +1235,34 @@ void launch_dense_soa_typed_m(const void* w_soa, const Q81Block* x, float* y,
         return;
     }
 
-    // Large-n_out Q6_K M=3..8 (e.g. LM Head): Persistent IMMA.8816 hits ~491.5 GB/s across all M=3..8!
+    // Wave 1 D3-A: n_sb == 2 (e.g. L.sh_down 512->2048, n_tiles=64): 2-warp Split-K fills 64/68 SMs (4x vs smem64 grid=16)!
+    if (v05 && n_sb == 2 && n_tiles >= 32 && n_tiles <= 128) {
+        static bool init_sb2 = false;
+        if (!init_sb2) {
+            (void) cudaFuncSetAttribute(dense_soa_dp4a_splitk2w_sb2_kernel<TY, NCOLS>,
+                                        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            init_sb2 = true;
+        }
+        dense_soa_dp4a_splitk2w_sb2_kernel<TY, NCOLS><<<unsigned(n_tiles), 64, 0, st>>>(tiles, x, y, n_in, n_out);
+        return;
+    }
+
+    // Large-n_out Q6_K M=3..8 (e.g. LM Head, or STRATA_Q6K_PERSIST_NT=128 for 8192/12288 A/B): Persistent IMMA.8816!
     if constexpr (TY == 14 && NCOLS >= 3) {
         static const bool imma_allm = [] {
             const char* v = std::getenv("STRATA_Q6K_IMMA_ALLM");
             if (v && v[0] != '\0') return std::atoi(v) != 0;
             return true;
         }();
-        if (n_sb <= 8 && n_tiles >= 1024 && (NCOLS == 4 || imma_allm)) {
+        static const int persist_nt = [] {
+            const char* v = std::getenv("STRATA_Q6K_PERSIST_NT");
+            if (v && v[0] != '\0') {
+                const int x = std::atoi(v);
+                return x > 0 ? x : 128;
+            }
+            return 128;
+        }();
+        if (n_sb <= 8 && n_tiles >= persist_nt && (NCOLS == 4 || imma_allm)) {
             static int persist_ctas = 0;
             if (persist_ctas == 0) {
                 int sms = 68;
@@ -1200,10 +1279,11 @@ void launch_dense_soa_typed_m(const void* w_soa, const Q81Block* x, float* y,
         }
     }
 
-    // Shale v0.5 D1: 2-Warp Split-K CTA (grid = n_tiles/2 = 192 for 12288x2048) fills 68-SM waves
-    // cleanly at M=3..7 for all types (-2.5% to -14.1%), plus M=8 for IQ4_XS (-5.1%).
-    if constexpr ((NCOLS >= 3 && NCOLS <= 7) || (TY == 23 && NCOLS == 8)) {
-        if (v05 && n_sb >= 4 && n_sb <= 8 && (n_tiles & 1) == 0 && n_tiles > 256 && n_tiles <= 384) {
+    // Shale v0.5 D1 + Wave 1 D3-B: 2-Warp Split-K CTA (grid = n_tiles/2) fills 68-SM waves cleanly at M=3..8
+    // for all types (Q4_K/Q5_K/Q6_K/IQ4_XS), including M=8 on 8192/12288x2048 (eliminates smem64 wave-tail!).
+    if constexpr (NCOLS >= 3 && NCOLS <= 8) {
+        if (v05 && n_sb >= 4 && n_sb <= 8 && (n_tiles & 1) == 0 &&
+            ((n_tiles > 256 && n_tiles <= 384) || (NCOLS == 8 && n_tiles >= 128 && n_tiles <= 256))) {
             static bool init_sk2 = false;
             if (!init_sk2) {
                 (void) cudaFuncSetAttribute(dense_soa_dp4a_splitk2w_kernel<TY, NCOLS>,
@@ -1644,12 +1724,64 @@ __global__ void __launch_bounds__(256) dense_q8_soa_dequant_f16_kernel(
 template<int NCOLS, bool PAIR>
 void launch_q8_soa_m(const void* w1, const void* w2, const Q81Block* x,
                      float* y1, float* y2, int n_in, int n_out1, int n_out2, cudaStream_t st) {
+    const auto* p1 = static_cast<const uint8_t*>(w1);
+    const auto* p2 = static_cast<const uint8_t*>(w2);
+    // Wave 1 D3-D: Wire up zero-SMEM L1 direct IMMA.8816 for Dual-Plane Q8_0 SoA (STRATA_Q8_SOA_IMMA:
+    //   0 = default off (dp4a_l1 wins on sm_75 M=1..8), 1 = M=7..8, 2 = M=5..8 for A/B).
+    if constexpr (NCOLS >= 5) {
+        static const int imma_mode = [] {
+            const char* v = std::getenv("STRATA_Q8_SOA_IMMA");
+            if (v && v[0] != '\0') return std::atoi(v);
+            return 0;
+        }();
+        const bool imma_m_ok = (imma_mode >= 2) ? (NCOLS >= 5) : (imma_mode >= 1 && NCOLS >= 7);
+        const int total_out = n_out1 + (PAIR ? n_out2 : 0);
+        if (imma_m_ok && total_out >= 512) {
+            if (total_out >= 4096) {
+                static bool init_imma4 = false;
+                if (!init_imma4) {
+                    (void) cudaFuncSetAttribute(dense_q8_soa_imma_l1_kernel<NCOLS, PAIR, 4>,
+                                                cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+                    init_imma4 = true;
+                }
+                const int t1 = (n_out1 + 31) >> 5;
+                const int t2 = PAIR ? ((n_out2 + 31) >> 5) : 0;
+                dense_q8_soa_imma_l1_kernel<NCOLS, PAIR, 4><<<unsigned(t1 + t2), 128, 0, st>>>(
+                    p1, p2, x, y1, y2, n_in, n_out1, n_out2, t1);
+                return;
+            }
+            if (total_out >= 1024) {
+                static bool init_imma2 = false;
+                if (!init_imma2) {
+                    (void) cudaFuncSetAttribute(dense_q8_soa_imma_l1_kernel<NCOLS, PAIR, 2>,
+                                                cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+                    init_imma2 = true;
+                }
+                const int t1 = (n_out1 + 15) >> 4;
+                const int t2 = PAIR ? ((n_out2 + 15) >> 4) : 0;
+                dense_q8_soa_imma_l1_kernel<NCOLS, PAIR, 2><<<unsigned(t1 + t2), 64, 0, st>>>(
+                    p1, p2, x, y1, y2, n_in, n_out1, n_out2, t1);
+                return;
+            }
+            if (n_in >= 2048) {
+                static bool init_imma_sk = false;
+                if (!init_imma_sk) {
+                    (void) cudaFuncSetAttribute(dense_q8_soa_imma_sk_kernel<NCOLS, PAIR, 4>,
+                                                cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+                    init_imma_sk = true;
+                }
+                const int t1 = (n_out1 + 7) >> 3;
+                const int t2 = PAIR ? ((n_out2 + 7) >> 3) : 0;
+                dense_q8_soa_imma_sk_kernel<NCOLS, PAIR, 4><<<unsigned(t1 + t2), 128, 0, st>>>(
+                    p1, p2, x, y1, y2, n_in, n_out1, n_out2, t1);
+                return;
+            }
+        }
+    }
     const int tiles1 = (n_out1 + 7) >> 3;
     const int tiles2 = PAIR ? ((n_out2 + 7) >> 3) : 0;
     const unsigned grid = unsigned(tiles1 + tiles2);
-    const auto* p1 = static_cast<const uint8_t*>(w1);
-    const auto* p2 = static_cast<const uint8_t*>(w2);
-    // Zero-SMEM L1-broadcast kernel wins across all K (512..4096) and M=1..8: 0 barriers, 64 KiB L1, high occupancy!
+    // Zero-SMEM L1-broadcast kernel wins across all K (512..4096) and M=1..6: 0 barriers, 64 KiB L1, high occupancy!
     static bool init_l1 = false;
     if (!init_l1) {
         (void) cudaFuncSetAttribute(dense_q8_soa_dp4a_l1_kernel<NCOLS, PAIR>,

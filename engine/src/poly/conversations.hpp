@@ -187,6 +187,25 @@ public:
         due_.clear();
     }
 
+    /// Takes a checkpoint at the end of the current conversation (`len(cur())`), if checkpoints are enabled and
+    /// at least `min_gap` tokens (default: `o_.every`) have been read since the last checkpoint.
+    /// Call only when the engine's recurrent state is committed at `len(cur())`.
+    bool checkpoint_tail(int64_t min_gap = 0) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        if (o_.checkpoints < 1) return false;
+        const Slot& s = cur();
+        const int64_t pos = len(s);
+        if (pos < 1) return false;
+        const int64_t last_pos = s.marks.empty() ? 0 : s.marks.back().pos;
+        const int64_t gap = min_gap > 0 ? min_gap : o_.every;
+        if (gap < 1 || pos <= last_pos || pos - last_pos < gap) return false;
+        if (const BlobPtr b = mark(pos)) {
+            e_.save_state(b->data());
+            return true;
+        }
+        return false;
+    }
+
     /// A read was given up part way: what it left in the engine is not the conversation's, and the checkpoints
     /// inside it are not taken.  The conversation goes back to its last checkpoint, which the engine is left
     /// at, or is forgotten when it has none.  Returns where the conversation is then.
