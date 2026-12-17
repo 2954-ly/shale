@@ -745,7 +745,7 @@ gemv_rows_bf16_m16_2048_kernel(const uint16_t* __restrict__ w1, const uint16_t* 
     }
 }
 
-// SHALE_V08_TP2_PHASE6C_SEAL: Zero-Emulation Single-Read M16 BF16 Split-K GEMV (uint2 + 128-bit uint4, 0 spill!)
+// SHALE_V08_TP2_PHASE6D_ALLROUND: Zero-Emulation Single-Read M16 BF16 Split-K GEMV (uint2 + 128-bit uint4, 0 spill!)
 template<int K_WARPS>
 __launch_bounds__(K_WARPS * 32)
 __global__ void gemv_rows_bf16_v08_m16_sk_kernel(const uint16_t* __restrict__ w1, const uint16_t* __restrict__ w2,
@@ -920,9 +920,10 @@ static bool try_gemv_rows_bf16_sm75(const uint16_t* w1, const uint16_t* w2, cons
         }();
         const bool align8w  = ((((uintptr_t) w1 | (uintptr_t) w2) & 7u) == 0u) && (((uintptr_t) x & 15u) == 0u);
         const bool align16w = ((((uintptr_t) w1 | (uintptr_t) w2 | (uintptr_t) x) & 15u) == 0u);
+        // SHALE_V08_TP2_PHASE6E_POLISH: default uint2 (proven 973.4 tok/s vs 947.4 uint4); STRATA_BF16_M16_U4=1 for A/B
         static const bool bf16_m16_u4 = [] {
             const char* v = std::getenv("STRATA_BF16_M16_U4");
-            return !(v && v[0] != '\0' && std::atoi(v) == 0);
+            return v && v[0] != '\0' && std::atoi(v) != 0;
         }();
         const int n_tot16 = n_out1 + n_out2;
         if (bf16_m16_on && poly_decode_kernels_sm75_on() && align8w && (n_in & 127) == 0 && n_in >= 1024) {

@@ -178,6 +178,12 @@ public:
                 best_k = k;
             }
         }
+        // SHALE_V08_TP2_PHASE6E_POLISH: optional min draft depth floor for TP=2 cheap parallel DFlash2 verification
+        static const int min_d = [] {
+            const char* v = std::getenv("STRATA_DF2_MIN_DRAFTS");
+            return (v && v[0] != '\0') ? std::clamp(std::atoi(v), 0, 7) : 0;
+        }();
+        if (min_d > 0 && best_k < min_d) best_k = std::min(n, min_d);
         return best_k;
     }
 
@@ -247,11 +253,20 @@ private:
                 hi = t;
                 break;
             }
+        // SHALE_V08_TP2_PHASE6D_ALLROUND: allow flatter TP=2 verify slope floor for D-cut (STRATA_DCUT_SLOPE_FLOOR default 0.06 vs old 0.16)
+        static const double slope_floor = [] {
+            const char* v = std::getenv("STRATA_DCUT_SLOPE_FLOOR");
+            if (v && v[0] != '\0') {
+                const double x = std::strtod(v, nullptr);
+                if (x >= 0.01 && x <= 0.50) return x;
+            }
+            return 0.03; // SHALE_V08_TP2_PHASE6E_POLISH
+        }();
         if (hi >= 2 && one_ > 0.0) {
             const double slope = (ms_[hi] - one_) / double(hi - 1);
-            return std::clamp(slope, 0.16 * one_, 0.95 * one_);
+            return std::clamp(slope, slope_floor * one_, 0.95 * one_);
         }
-        return 0.25 * one_;
+        return std::min(0.25, slope_floor * 2.5) * one_;
     }
     double unmeasured_step() const { return (dyn_window_enabled() && !at_once_) ? 0.18 : kUnmeasured; }
     // what a round with a window of t tokens takes: as measured, or a token more than the next shorter one

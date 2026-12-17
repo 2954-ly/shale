@@ -2767,7 +2767,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         // SHALE_V08_TP2_PHASE2G_STEP2: align --serve checkpoint stride with --prompt-batch > 2048 so PB=4096 runs as true 4096-tok chunks
         setenv("STRATA_MOE_CTA_V06", "2", 0);
         setenv("STRATA_GR_DOWN_SPLITS", "16", 0);
-        // SHALE_V08_TP2_PHASE6C_SEAL: lock proven TP=2 optimal MoE CTA count (env-overridable)
+        // SHALE_V08_TP2_PHASE6D_ALLROUND: lock proven TP=2 optimal MoE CTA count (env-overridable)
         setenv("STRATA_TP2_MOE_CTAS", "102", 0);
         if (o.prompt_batch > 2048) {
             const std::string ev_s = std::to_string(o.prompt_batch);

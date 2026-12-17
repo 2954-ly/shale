@@ -1225,6 +1225,133 @@ __global__ void dense_soa_q6k_imma8816_stream_m16_kernel(
     }
 }
 
+// SHALE_V08_TP2_PHASE6D_ALLROUND: 4-Warp (128T) Low-Register (~46r, 6.5KB SMEM, 0-spill) Q6_K IMMA8816 for M=2..8!
+// Replaces 1-warp 87-reg stream_kernel on ALL daily tasks (CF128, ZH, IQ20, DFlash2 W=8): 4x concurrent __ldcs + 2-stage prefetch!
+template<int NCOLS>
+__launch_bounds__(128, 4)
+__global__ void dense_soa_q6k_imma8816_m8_4w_kernel(
+    const Q6KSoATile32* __restrict__ tiles,
+    const Q81Block* __restrict__ x,
+    float* __restrict__ y,
+    int n_in, int n_out) {
+    const int tid     = int(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+    const int n_sb    = n_in >> 8;
+    const int n_q8    = n_in >> 5;
+    const int rt      = int(blockIdx.x);
+
+    __shared__ int    sb_b0[16][32];     // 2,048 B: tokens 0..7
+    __shared__ float  sb_d8[8][8];       //   256 B
+    __shared__ int    sb_s16[16][8];     //   512 B
+    __shared__ uint4  s_ql[4][32];       // 2,048 B: 4 kc chunks at a time
+    __shared__ uint2  s_qh[4][32];       // 1,024 B
+    __shared__ int8_t sw_sc[32][16];     //   512 B
+    __shared__ float  sw_dw[32];         //   128 B (total = 6,528 B!)
+
+    const int r_in8 = lane >> 2;
+    const int k4    = lane & 3;
+    const int r_loc = warp_id * 8 + r_in8;
+    const int col0  = k4 * 2;
+    const int col1  = col0 + 1;
+
+    float acc0 = 0.f, acc1 = 0.f;
+    const Q6KSoATile32* tile_base = tiles + size_t(rt) * size_t(n_sb);
+
+    const int x_col = tid >> 3;
+    const int x_kc  = tid & 7;
+
+#pragma unroll 1
+    for (int sb = 0; sb < n_sb; ++sb) {
+        // First 64 threads load up to 64 Q8_1 blocks of x (NCOLS <= 8, 100% L1/L2 hit)
+        if (tid < 64) {
+            if (x_col < NCOLS) {
+                const Q81Block* xb = x + size_t(x_col) * size_t(n_q8) + size_t(sb * 8 + x_kc);
+                const int* qp = reinterpret_cast<const int*>(xb->qs);
+                const int q0 = __ldg(qp + 0), q1 = __ldg(qp + 1), q2 = __ldg(qp + 2), q3 = __ldg(qp + 3);
+                const int q4 = __ldg(qp + 4), q5 = __ldg(qp + 5), q6 = __ldg(qp + 6), q7 = __ldg(qp + 7);
+                sb_b0[x_kc * 2 + 0][x_col * 4 + 0] = q0; sb_b0[x_kc * 2 + 0][x_col * 4 + 1] = q1;
+                sb_b0[x_kc * 2 + 0][x_col * 4 + 2] = q2; sb_b0[x_kc * 2 + 0][x_col * 4 + 3] = q3;
+                sb_b0[x_kc * 2 + 1][x_col * 4 + 0] = q4; sb_b0[x_kc * 2 + 1][x_col * 4 + 1] = q5;
+                sb_b0[x_kc * 2 + 1][x_col * 4 + 2] = q6; sb_b0[x_kc * 2 + 1][x_col * 4 + 3] = q7;
+                sb_d8[x_kc][x_col] = __low2float(__ldg(&xb->ds));
+                int s0 = 0, s1 = 0;
+                s0 = STRATA_DP4A(0x01010101, q0, s0); s0 = STRATA_DP4A(0x01010101, q1, s0);
+                s0 = STRATA_DP4A(0x01010101, q2, s0); s0 = STRATA_DP4A(0x01010101, q3, s0);
+                s1 = STRATA_DP4A(0x01010101, q4, s1); s1 = STRATA_DP4A(0x01010101, q5, s1);
+                s1 = STRATA_DP4A(0x01010101, q6, s1); s1 = STRATA_DP4A(0x01010101, q7, s1);
+                sb_s16[x_kc * 2 + 0][x_col] = -32 * s0;
+                sb_s16[x_kc * 2 + 1][x_col] = -32 * s1;
+            } else {
+                sb_b0[x_kc * 2 + 0][x_col * 4 + 0] = 0; sb_b0[x_kc * 2 + 0][x_col * 4 + 1] = 0;
+                sb_b0[x_kc * 2 + 0][x_col * 4 + 2] = 0; sb_b0[x_kc * 2 + 0][x_col * 4 + 3] = 0;
+                sb_b0[x_kc * 2 + 1][x_col * 4 + 0] = 0; sb_b0[x_kc * 2 + 1][x_col * 4 + 1] = 0;
+                sb_b0[x_kc * 2 + 1][x_col * 4 + 2] = 0; sb_b0[x_kc * 2 + 1][x_col * 4 + 3] = 0;
+                sb_d8[x_kc][x_col] = 0.0f;
+                sb_s16[x_kc * 2 + 0][x_col] = 0;
+                sb_s16[x_kc * 2 + 1][x_col] = 0;
+            }
+        }
+
+        const Q6KSoATile32* T = tile_base + sb;
+        if (warp_id == 2) {
+            *reinterpret_cast<uint4*>(sw_sc[lane]) = __ldcs(&T->sc[lane]);
+            const uint16_t db = __ldcs(&T->d[lane]);
+            sw_dw[lane] = __half2float(*reinterpret_cast<const half*>(&db));
+        }
+        s_ql[warp_id][lane] = __ldcs(&T->ql[warp_id][lane]);
+        s_qh[warp_id][lane] = __ldcs(&T->qh[warp_id][lane]);
+        const uint4 ql_hi_pf = __ldcs(&T->ql[4 + warp_id][lane]);
+        const uint2 qh_hi_pf = __ldcs(&T->qh[4 + warp_id][lane]);
+        __syncthreads();
+
+        float sb0 = 0.f, sb1 = 0.f;
+        auto eval_kc4 = [&](int kc_base) {
+#pragma unroll
+            for (int ki = 0; ki < 4; ++ki) {
+                const int kc = kc_base + ki;
+                const uint4 ql = s_ql[ki][r_loc];
+                const uint2 qh = s_qh[ki][r_loc];
+                const uint32_t ul_lo = (k4 & 2) ? ql.y : ql.x;
+                const uint32_t ul_hi = (k4 & 2) ? ql.w : ql.z;
+                const uint32_t q4_lo = (k4 & 1) ? ((ul_lo >> 4) & 0x0f0f0f0fu) : (ul_lo & 0x0f0f0f0fu);
+                const uint32_t q4_hi = (k4 & 1) ? ((ul_hi >> 4) & 0x0f0f0f0fu) : (ul_hi & 0x0f0f0f0fu);
+                const uint32_t hb_lo = (k4 == 0) ? (qh.x << 4) : ((k4 == 1) ? (qh.x << 2) : ((k4 == 2) ? qh.x : (qh.x >> 2)));
+                const uint32_t hb_hi = (k4 == 0) ? (qh.y << 4) : ((k4 == 1) ? (qh.y << 2) : ((k4 == 2) ? qh.y : (qh.y >> 2)));
+                const int a_lo = int(q4_lo | (hb_lo & 0x30303030u));
+                const int a_hi = int(q4_hi | (hb_hi & 0x30303030u));
+
+                int dl0, dl1, dh0, dh1;
+                imma_m8n8k16_s8(dl0, dl1, a_lo, sb_b0[kc * 2 + 0][lane], sb_s16[kc * 2 + 0][col0], sb_s16[kc * 2 + 0][col1]);
+                imma_m8n8k16_s8(dh0, dh1, a_hi, sb_b0[kc * 2 + 1][lane], sb_s16[kc * 2 + 1][col0], sb_s16[kc * 2 + 1][col1]);
+
+                const int sc0 = int(sw_sc[r_loc][kc * 2 + 0]);
+                const int sc1 = int(sw_sc[r_loc][kc * 2 + 1]);
+                sb0 += sb_d8[kc][col0] * __int2float_rn(dl0 * sc0 + dh0 * sc1);
+                sb1 += sb_d8[kc][col1] * __int2float_rn(dl1 * sc0 + dh1 * sc1);
+            }
+        };
+
+        eval_kc4(0);
+        __syncthreads();
+        s_ql[warp_id][lane] = ql_hi_pf;
+        s_qh[warp_id][lane] = qh_hi_pf;
+        __syncthreads();
+        eval_kc4(4);
+
+        const float dw = sw_dw[r_loc];
+        acc0 += dw * sb0;
+        acc1 += dw * sb1;
+        __syncthreads();
+    }
+
+    const int r = rt * 32 + r_loc;
+    if (r < n_out) {
+        if (col0 < NCOLS) y[size_t(col0) * size_t(n_out) + r] = acc0;
+        if (col1 < NCOLS) y[size_t(col1) * size_t(n_out) + r] = acc1;
+    }
+}
+
 template<int NCOLS, int WARPS>
 __launch_bounds__(WARPS * 32, 2)
 __global__ void dense_soa_q6k_imma8816_stream_kernel(
@@ -1732,6 +1859,21 @@ void launch_dense_soa_typed_m(const void* w_soa, const Q81Block* x, float* y,
                 if (v && v[0] != '\0') return std::atoi(v);
                 return 1;
             }();
+            // SHALE_V08_TP2_PHASE6D_ALLROUND: 4-warp low-reg (~46r) Q6_K M=2..8 IMMA (STRATA_Q6K_M8_4W=1 default, =0 1w stream A/B)
+            static const bool q6k_m8_4w = [] {
+                const char* v = std::getenv("STRATA_Q6K_M8_4W");
+                return !(v && v[0] != '\0' && std::atoi(v) == 0);
+            }();
+            if (q6k_m8_4w && n_tiles <= 256) {
+                static bool init_q6m8_4w = false;
+                if (!init_q6m8_4w) {
+                    (void) cudaFuncSetAttribute(dense_soa_q6k_imma8816_m8_4w_kernel<NCOLS>,
+                                                cudaFuncAttributePreferredSharedMemoryCarveout, 50);
+                    init_q6m8_4w = true;
+                }
+                dense_soa_q6k_imma8816_m8_4w_kernel<NCOLS><<<unsigned(n_tiles), 128, 0, st>>>(tiles, x, y, n_in, n_out);
+                return;
+            }
             if (q6k_stream_w == 1 && n_tiles <= 256) {
                 static bool init_qs1 = false;
                 if (!init_qs1) {
@@ -2467,7 +2609,7 @@ __global__ void dense_q8_soa_imma_coal_kernel(
 // Reads Q8_0 weight ONCE for all 9..16 tokens! Compile-time constant acc0[0..7]/acc1[0..7] guarantees 0 B stack/spill.
 // SHALE_V08_TP2_PHASE4C_PEAK: Single-Read M16 Q8_0 SoA INT8 Tensor Core (128T, 7.2KB SMEM, ~56 regs, 0 spill)
 // 1 coalesced 64B uint4 __ldcs weight read feeds TWO imma_m8n8k16_s8 (tokens 0..7 + 8..15), 4x fewer ops than dp4a!
-// SHALE_V08_TP2_PHASE6C_SEAL: Zero-sw_a Register-Butterfly INT8 Tensor Core Q8_0 SoA (M=9..16 & M=5..8, 0 __syncwarp, 1 __syncthreads/sb, 2-stage prefetch, 0 spill!)
+// SHALE_V08_TP2_PHASE6D_ALLROUND: Zero-sw_a Register-Butterfly INT8 Tensor Core Q8_0 SoA (M=9..16 & M=5..8, 0 __syncwarp, 1 __syncthreads/sb, 2-stage prefetch, 0 spill!)
 __device__ __forceinline__ void q8_u4_bfly4(uint4 w, int k4, int& a0, int& a1, int& a2, int& a3) {
     const int x0 = int(w.x), x1 = int(w.y), x2 = int(w.z), x3 = int(w.w);
     const int p0 = (k4 & 1) ? x0 : x1;
@@ -2495,9 +2637,9 @@ __global__ void dense_q8_soa_imma_bfly_m16_kernel(
     const Q81Block* __restrict__ x,
     float* __restrict__ y1, float* __restrict__ y2,
     int n_in, int n_out1, int n_out2, int tiles1, int ncols) {
-    __shared__ int   s_x0[2][16][32];    // 4,096 B ping-pong: tokens 0..7
-    __shared__ int   s_x1[2][16][32];    // 4,096 B ping-pong: tokens 8..15
-    __shared__ float s_dx[2][8][16];     // 1,024 B ping-pong (total = 9,216 B, ZERO sw_a!)
+    __shared__ int   s_x0[2][16][32];
+    __shared__ int   s_x1[2][16][32];
+    __shared__ float s_dx[2][8][16];
 
     const int tid     = int(threadIdx.x);
     const int warp_id = tid >> 5;
@@ -2612,8 +2754,8 @@ __global__ void dense_q8_soa_imma_bfly_m8_kernel(
     const Q81Block* __restrict__ x,
     float* __restrict__ y1, float* __restrict__ y2,
     int n_in, int n_out1, int n_out2, int tiles1, int ncols) {
-    __shared__ int   s_x0[2][16][32];    // 4,096 B ping-pong: tokens 0..7
-    __shared__ float s_dx[2][8][8];      //   512 B ping-pong (total = 4,608 B -> 6 CTAs/SM!)
+    __shared__ int   s_x0[2][16][32];
+    __shared__ float s_dx[2][8][8];
 
     const int tid     = int(threadIdx.x);
     const int warp_id = tid >> 5;
@@ -2926,7 +3068,7 @@ void launch_q8_soa_m(const void* w1, const void* w2, const Q81Block* x,
     // Wave 1 D3-D: Wire up zero-SMEM L1 direct IMMA.8816 for Dual-Plane Q8_0 SoA (STRATA_Q8_SOA_IMMA:
     //   0 = default off (dp4a_l1 wins on sm_75 M=1..8), 1 = M=7..8, 2 = M=5..8 for A/B).
     if constexpr (NCOLS >= 5) {
-        // SHALE_V08_TP2_PHASE6C_SEAL: Register-Butterfly IMMA.8816 M=5..8 (default n_out>=4096: LM Head & DF2 Head!)
+        // SHALE_V08_TP2_PHASE6D_ALLROUND: Register-Butterfly IMMA.8816 M=5..8 (default n_out>=4096: LM Head & DF2 Head!)
         static const int q8_bfly_m8 = [] {
             const char* v = std::getenv("STRATA_Q8_IMMA_BFLY");
             return (v && v[0] != '\0') ? std::atoi(v) : 1;
@@ -3073,7 +3215,7 @@ void launch_q8_soa(const void* w1, const void* w2, const Q81Block* x,
     // SHALE_V08_TP2_PHASE4B_W16: single-read weight Q8_0 SoA for M=9..16
     // SHALE_V08_TP2_PHASE4C_PEAK: A/B-gated M16 Q8_0 SoA INT8 Tensor Core (STRATA_Q8_M16_IMMA=1 vs =0 dp4a_smem_m16)
     if (ncols >= 9 && ncols <= 16 && (n_in & 255) == 0) {
-        // SHALE_V08_TP2_PHASE6C_SEAL: Register-Butterfly IMMA.8816 M=9..16 (default ON for n_out>=2048 -> 973+ tok/s!)
+        // SHALE_V08_TP2_PHASE6D_ALLROUND: Register-Butterfly IMMA.8816 M=9..16 (default ON for n_out>=2048 -> 973+ tok/s!)
         static const int q8_bfly_mode = [] {
             const char* v = std::getenv("STRATA_Q8_IMMA_BFLY");
             return (v && v[0] != '\0') ? std::atoi(v) : 1;
