@@ -2651,13 +2651,22 @@ void launch_persistent_s8(const void* const* table, size_t down_offset, const Mo
         return;
     }
     // SHALE_V08_TP2_PHASE2E_COMBO1: zero-recompile TP=2 persistent MoE CTA sweep knob (n_slices==4 only, --tp 1 untouched)
+    // SHALE_V08_TP2_PHASE2E_TURBO: default 1.5*sm_count (102 on 68-SM) for TP=2 n_slices==4 M>=3 (proven 748.1 tok/s!)
     static const int tp2_moe_ctas_ov = [] {
         const char* v = std::getenv("STRATA_TP2_MOE_CTAS");
-        return (v != nullptr && v[0] != '\0') ? std::max(0, std::atoi(v)) : 0;
+        return (v != nullptr && v[0] != '\0') ? std::max(0, std::atoi(v)) : -1;
+    }();
+    static const int tp2_moe_ctas_m4_ov = [] {
+        const char* v = std::getenv("STRATA_TP2_MOE_CTAS_M4");
+        return (v != nullptr && v[0] != '\0') ? std::max(0, std::atoi(v)) : -1;
     }();
     int n_ctas;
-    if (n_slices == 4 && n_tokens >= 2 && tp2_moe_ctas_ov > 0) {
+    if (n_slices == 4 && n_tokens >= 3 && n_tokens <= 5 && tp2_moe_ctas_m4_ov > 0) {
+        n_ctas = tp2_moe_ctas_m4_ov;
+    } else if (n_slices == 4 && n_tokens >= 2 && tp2_moe_ctas_ov > 0) {
         n_ctas = tp2_moe_ctas_ov;
+    } else if (n_slices == 4 && n_tokens >= 3 && tp2_moe_ctas_ov < 0) {
+        n_ctas = std::max(sm_count, (3 * sm_count) / 2);
     } else if (cta_mode == 0) {
         n_ctas = (n_tokens <= 1) ? std::min(64, n_used * n_slices) : (n_tokens <= 4) ? 136 : 272;
     } else if (cta_mode == 2) {

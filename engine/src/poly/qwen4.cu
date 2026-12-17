@@ -8139,6 +8139,114 @@ q4_gr_up_q8_soa_tc_fused_sm75_kernel(const uint8_t* __restrict__ w_up_soa, const
 #endif
 }
 
+// SHALE_V08_TP2_PHASE2E_TURBO: 512-thread (16 warps/SM = 2x occupancy) GR Up Q8_0 SoA INT8 TC + Direct Warp Q8_1 Quantization.
+// Warps 0..7 (h=0) and Warps 8..15 (h=1) run both 16-row MMA passes in parallel, 1x LDG.128 + 1x STS.128 per thread, 0 spill.
+__global__ void __launch_bounds__(512, 1)
+q4_gr_up_q8_soa_tc_fused_512_sm75_kernel(const uint8_t* __restrict__ w_up_soa, const QB* __restrict__ lo_xq,
+                                         const float* __restrict__ xn, float* __restrict__ mixed,
+                                         QB* __restrict__ mixed_xq, int n_embd, int hc, int rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    const int tid    = (int) threadIdx.x;
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    const int g      = lane >> 2;
+    const int tig    = lane & 3;
+    const int d_base = (int) blockIdx.x << 5;
+    const int n_out  = hc * n_embd;
+
+    const uint4* w_qs4 = reinterpret_cast<const uint4*>(w_up_soa);
+    const uint4* w_d4  = reinterpret_cast<const uint4*>(w_up_soa + (size_t) n_out * 256u);
+
+    __shared__ uint32_t s_xq[8][8][9];
+    __shared__ float    s_dx[8][9];
+    __shared__ alignas(16) uint32_t s_w[32][68];
+    __shared__ alignas(16) uint16_t s_d[32][8];
+    __shared__ float    s_red[8][8][33];
+
+    if (tid < 256) {
+        const int idx64 = tid >> 2;
+        const int sub4  = tid & 3;
+        const int t     = idx64 >> 3;
+        const int b     = idx64 & 7;
+        if (t < rows) {
+            const QB& blk = lo_xq[(size_t) t * 8 + b];
+            if (sub4 == 0) s_dx[b][t] = __low2float(blk.ds);
+            const uint32_t* s32 = reinterpret_cast<const uint32_t*>(blk.qs);
+            s_xq[b][t][sub4 * 2 + 0] = s32[sub4 * 2 + 0];
+            s_xq[b][t][sub4 * 2 + 1] = s32[sub4 * 2 + 1];
+        } else {
+            if (sub4 == 0) s_dx[b][t] = 0.0f;
+            s_xq[b][t][sub4 * 2 + 0] = 0u;
+            s_xq[b][t][sub4 * 2 + 1] = 0u;
+        }
+    }
+
+    const int r32 = tid >> 4;
+    const int q16 = tid & 15;
+    uint4 wv = __ldcs(w_qs4 + (size_t) (d_base + r32) * 16u + q16);
+    uint4 dv_cur = (tid < 32) ? __ldcs(w_d4 + (size_t) (d_base + tid)) : make_uint4(0u, 0u, 0u, 0u);
+
+    __syncthreads();
+
+    const int h  = warp >> 3;
+    const int b  = warp & 7;
+    const int ro = h * 16;
+    const int t0 = 2 * tig;
+    const int t1 = t0 + 1;
+    const float dx0 = s_dx[b][t0];
+    const float dx1 = s_dx[b][t1];
+    const uint32_t b0 = s_xq[b][g][tig];
+    const uint32_t b1 = s_xq[b][g][4 + tig];
+
+    float mix_out = 0.0f;
+
+    for (int c = 0; c < hc; ++c) {
+        *reinterpret_cast<uint4*>(&s_w[r32][q16 * 4]) = wv;
+        if (tid < 32) {
+            *reinterpret_cast<uint4*>(s_d[tid]) = dv_cur;
+        }
+        if (c + 1 < hc) {
+            const int nxt_base = (c + 1) * n_embd + d_base;
+            wv = __ldcs(w_qs4 + (size_t) (nxt_base + r32) * 16u + q16);
+            if (tid < 32) dv_cur = __ldcs(w_d4 + (size_t) (nxt_base + tid));
+        }
+        __syncthreads();
+
+        const float dw0 = __half2float(*reinterpret_cast<const half*>(&s_d[ro + g][b]));
+        const float dw1 = __half2float(*reinterpret_cast<const half*>(&s_d[ro + 8 + g][b]));
+        const uint32_t a0 = s_w[ro + g][b * 8 + tig];
+        const uint32_t a2 = s_w[ro + g][b * 8 + 4 + tig];
+        const uint32_t a1 = s_w[ro + 8 + g][b * 8 + tig];
+        const uint32_t a3 = s_w[ro + 8 + g][b * 8 + 4 + tig];
+        int32_t d[4] = {0, 0, 0, 0};
+        q4_mma_m16n8k32_sm75(d, a0, a1, a2, a3, b0, b1);
+        s_red[b][t0][ro + g]     = dw0 * dx0 * (float) d[0];
+        s_red[b][t1][ro + g]     = dw0 * dx1 * (float) d[1];
+        s_red[b][t0][ro + 8 + g] = dw1 * dx0 * (float) d[2];
+        s_red[b][t1][ro + 8 + g] = dw1 * dx1 * (float) d[3];
+
+        __syncthreads();
+        if (warp < rows) {
+            float gv = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) gv += s_red[w][warp][lane];
+            const float xv = xn[((size_t) warp * hc + c) * n_embd + d_base + lane];
+            mix_out = fmaf(xv, q4_sigmoid(gv), mix_out);
+        }
+        if (c + 1 < hc) __syncthreads();
+    }
+    if (warp < rows) {
+        const float val = mix_out * (1.0f / (float) hc);
+        mixed[(size_t) warp * n_embd + d_base + lane] = val;
+        if (mixed_xq != nullptr) {
+            q8_put(mixed_xq + (size_t) warp * (n_embd >> 5), d_base + lane, val);
+        }
+    }
+#else
+    (void) w_up_soa; (void) lo_xq; (void) xn; (void) mixed; (void) mixed_xq; (void) n_embd; (void) hc; (void) rows;
+#endif
+}
+
 // Shale v0.5 D2-1: Single-kernel fused Split-K INT8 TC GR Down Q8_0 SoA + last-CTA epilogue (SiLU/hc + inject + Q8_1).
 // Eliminates standalone q4_gr_down_tc_epilogue_sm75_kernel launch (~60 calls/r) and covers M=2..8 cleanly!
 // SMEM union reuses main-loop tiles for s_red (7.0 KiB/CTA -> 8 CTAs/SM full occupancy on sm_75).
@@ -8661,7 +8769,14 @@ bool q4_gr_down_silu_quant(int w_type, const void* w, const void* xn_xq, const f
 #if !defined(__HIPCC__)
         if (w_soa) {
             if ((hc_dim % 256) != 0) return false;
-            constexpr int kSplits = 16;
+            static const int kSplits = [] {
+                const char* v = std::getenv("STRATA_GR_DOWN_SPLITS");
+                if (v != nullptr && v[0] != '\0') {
+                    const int x = std::atoi(v);
+                    if (x == 4 || x == 8 || x == 16) return x;
+                }
+                return 16;
+            }();
             const bool gr_v05_down = (q4_gr_v05_mask() & 1) != 0;
             const int min_rows_tc = gr_v05_down ? 2 : (q4_decode_v02_sm75_on() ? 3 : 5);
             if (rows >= min_rows_tc && rows <= 8 && hc == 4 && hc_lr == 256 && (hc_dim % (kSplits * 256)) == 0 &&
@@ -8767,6 +8882,22 @@ bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, c
             if ((hc_lr % 256) != 0 || (n_embd % 32) != 0) return false;
             const int min_rows_up_tc = (q4_gr_v05_mask() & 1) ? 2 : 3;
             if (rows >= min_rows_up_tc && rows <= 8 && hc == 4 && hc_lr == 256 && q4_decode_kernels_sm75_on()) {
+                static const bool gr_up_tc_512_on = [] {
+                    const char* v = std::getenv("STRATA_GR_UP_TC_512");
+                    return !(v != nullptr && v[0] != '\0' && std::atoi(v) == 0);
+                }();
+                if (gr_up_tc_512_on) {
+                    static bool init_gr_up_512_carve = false;
+                    if (!init_gr_up_512_carve) {
+                        (void) cudaFuncSetAttribute(q4_gr_up_q8_soa_tc_fused_512_sm75_kernel,
+                                                    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                        init_gr_up_512_carve = true;
+                    }
+                    q4_gr_up_q8_soa_tc_fused_512_sm75_kernel<<<(unsigned) (n_embd >> 5), 512, 0, cs(stream)>>>(
+                        (const uint8_t*) w_up, (const QB*) lo_xq, xn, mixed, (QB*) mixed_xq, n_embd, hc, rows);
+                    launched("q4_gr_up_q8_soa_tc_fused_512_sm75");
+                    return true;
+                }
                 q4_gr_up_q8_soa_tc_fused_sm75_kernel<<<(unsigned) (n_embd >> 5), 256, 0, cs(stream)>>>(
                     (const uint8_t*) w_up, (const QB*) lo_xq, xn, mixed, (QB*) mixed_xq, n_embd, hc, rows);
                 launched("q4_gr_up_q8_soa_tc_fused_sm75");

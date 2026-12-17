@@ -2758,9 +2758,10 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         // SHALE_V08_TP2_PHASE2D_PF10K_P1
         setenv("STRATA_PF_F16ACC_SM75", "3", 0);
         // SHALE_V08_TP2_PHASE2E_COMBO1: lock in proven Step 3C TP=2 defaults (CTA_V06=2 + DF2 CB_Q4=1, env-overridable)
+        // SHALE_V08_TP2_PHASE2E_TURBO: restore lossless DF2 selector codebook (CB_Q4=0) + default GR_DOWN_SPLITS=8 on TP=2
         setenv("STRATA_PF_F16ACC_MIN_N", "256", 0);
         setenv("STRATA_MOE_CTA_V06", "2", 0);
-        setenv("STRATA_POLY_DF2_CB_Q4", "1", 0);
+        setenv("STRATA_GR_DOWN_SPLITS", "8", 0);
         Options to = o;
         const char* mtp_env = std::getenv("STRATA_TP2_MTP");
         if (mtp_env && mtp_env[0] != '\0' && std::atoi(mtp_env) == 0) {
