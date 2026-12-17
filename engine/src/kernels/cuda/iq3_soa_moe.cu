@@ -2650,8 +2650,15 @@ void launch_persistent_s8(const void* const* table, size_t down_offset, const Mo
             DET_INT32 ? reinterpret_cast<int32_t*>(out_buf) : nullptr);
         return;
     }
+    // SHALE_V08_TP2_PHASE2E_COMBO1: zero-recompile TP=2 persistent MoE CTA sweep knob (n_slices==4 only, --tp 1 untouched)
+    static const int tp2_moe_ctas_ov = [] {
+        const char* v = std::getenv("STRATA_TP2_MOE_CTAS");
+        return (v != nullptr && v[0] != '\0') ? std::max(0, std::atoi(v)) : 0;
+    }();
     int n_ctas;
-    if (cta_mode == 0) {
+    if (n_slices == 4 && n_tokens >= 2 && tp2_moe_ctas_ov > 0) {
+        n_ctas = tp2_moe_ctas_ov;
+    } else if (cta_mode == 0) {
         n_ctas = (n_tokens <= 1) ? std::min(64, n_used * n_slices) : (n_tokens <= 4) ? 136 : 272;
     } else if (cta_mode == 2) {
         n_ctas = (n_tokens <= 1) ? std::min(sm_count, n_used * n_slices) : (2 * sm_count);

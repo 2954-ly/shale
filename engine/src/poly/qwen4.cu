@@ -8044,7 +8044,8 @@ q4_gr_up_q8_soa_tc_fused_sm75_kernel(const uint8_t* __restrict__ w_up_soa, const
 
     __shared__ uint32_t s_xq[8][8][9];
     __shared__ float    s_dx[8][9];
-    __shared__ uint32_t s_w[32][65];
+    // SHALE_V08_TP2_PHASE2E_COMBO1: 16B-aligned stride 68 enables STS.128 (4x fewer STS, 0 bank conflicts: 4g mod 32)
+    __shared__ alignas(16) uint32_t s_w[32][68];
     __shared__ alignas(16) uint16_t s_d[32][8];
     __shared__ float    s_red[8][8][33];
 
@@ -8086,14 +8087,8 @@ q4_gr_up_q8_soa_tc_fused_sm75_kernel(const uint8_t* __restrict__ w_up_soa, const
     float mix_out = 0.0f;
 
     for (int c = 0; c < hc; ++c) {
-        s_w[r16][q16 * 4 + 0] = wv0.x;
-        s_w[r16][q16 * 4 + 1] = wv0.y;
-        s_w[r16][q16 * 4 + 2] = wv0.z;
-        s_w[r16][q16 * 4 + 3] = wv0.w;
-        s_w[16 + r16][q16 * 4 + 0] = wv1.x;
-        s_w[16 + r16][q16 * 4 + 1] = wv1.y;
-        s_w[16 + r16][q16 * 4 + 2] = wv1.z;
-        s_w[16 + r16][q16 * 4 + 3] = wv1.w;
+        *reinterpret_cast<uint4*>(&s_w[r16][q16 * 4]) = wv0;
+        *reinterpret_cast<uint4*>(&s_w[16 + r16][q16 * 4]) = wv1;
         if (tid < 32) {
             *reinterpret_cast<uint4*>(s_d[tid]) = dv_cur;
         }
@@ -8178,7 +8173,7 @@ q4_gr_down_q8_soa_tc_fused_sm75_kernel(const uint8_t* __restrict__ w_soa, const 
         struct {
             uint32_t s_xq[8][8][9];
             float    s_dx[8][9];
-            uint32_t s_w[16][65];
+            alignas(16) uint32_t s_w[16][68];
             alignas(16) uint16_t s_d[16][8];
         } m;
         float s_red[4][8][17];
@@ -8215,10 +8210,7 @@ q4_gr_down_q8_soa_tc_fused_sm75_kernel(const uint8_t* __restrict__ w_soa, const 
             const int q16 = idx & 15;
             if (r_base + lr < n_out) {
                 const uint4 wv = __ldcs(w_qs4 + ((size_t) (r_base + lr) * (size_t) n_sb + sb) * 16u + q16);
-                sm.m.s_w[lr][q16 * 4 + 0] = wv.x;
-                sm.m.s_w[lr][q16 * 4 + 1] = wv.y;
-                sm.m.s_w[lr][q16 * 4 + 2] = wv.z;
-                sm.m.s_w[lr][q16 * 4 + 3] = wv.w;
+                *reinterpret_cast<uint4*>(&sm.m.s_w[lr][q16 * 4]) = wv;
             }
         }
         if (tid < 16 && r_base + tid < n_out) {
