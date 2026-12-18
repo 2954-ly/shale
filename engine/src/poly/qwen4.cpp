@@ -3090,7 +3090,10 @@ void Qwen4::attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, K
             throw std::runtime_error("qwen4: fdec_rk4v4_int8tc_sm75 failed in attn_piece");
         return;
     }
-    const bool q8 = codes_read();
+    // Same family as the router guard (#6/#8): a KV format of q8_0/q4_0 does not mean this call's piece has q8
+    // codes; a streamed piece may carry f16 rows only. Read `codes_read()` alone and a null kq8/vq8.codes goes
+    // into the q8 kernels (illegal access / garbage attention -> NaN logits -> out-of-range expert id).
+    const bool q8 = codes_read() && kq8.codes != nullptr && vq8.codes != nullptr;
     if (n >= kStageRows) {
         if (q8 && fattn_q8_dense_sm75(q, kq8, vq8, pos, n, out, head_dim_, n_head_, n_kv_, attn_scale_,
                                       st_, whole, ml_out, 0))
@@ -4509,7 +4512,13 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
         const char* v = std::getenv("STRATA_TP2_AG_SKIP_F32");
         return !(v != nullptr && v[0] != '\0' && std::atoi(v) == 0);
     }();
-    const bool hc_half = tp2() && tp2_hc_split_env && il >= 1 && !opt_.dump && !rows_of_ && !recording_ &&
+    // Shale v0.8 TP=2 HC half-row split: keep it off for a chunk that carries picture rows (their embeddings are
+    // injected per row, not through the token table, and the split path mis-handles them: image prompts of 1024+
+    // rows came out as garbage on --tp 2, see issue #10).
+    bool hc_chunk_has_image = false;
+    for (const Image& im : images_)
+        if (im.at < pos_ + n && im.at + im.n > pos_) { hc_chunk_has_image = true; break; }
+    const bool hc_half = tp2() && tp2_hc_split_env && !hc_chunk_has_image && il >= 1 && !opt_.dump && !rows_of_ && !recording_ &&
                          n >= 512 && (((n & 1) == 0) || (n + 1 <= rows_)) && (!tp_rt_ || !tp_rt_->wire_f32_exact);
     // SHALE_V08_TP2_PHASE2G_STEP1: asymmetric HC_SPLIT load balancing (STRATA_TP2_HC_R0_PCT, default 50; 38-44 absorbs GPU0 lag)
     static const int tp2_hc_r0_pct = [] {
