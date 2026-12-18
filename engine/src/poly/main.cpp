@@ -866,6 +866,24 @@ struct Session {
             return true;
         };
         if (max_new > 0) {
+            // Deterministic window sizing for greedy (T=0) and explicit STRATA_GUESS_FIXED=1 / STRATA_SPEC_FIXED=1:
+            // isolate policy + guesses per request and freeze wall-clock cost updates so identical prompts always
+            // traverse the exact same verification window sequence (avoiding GPU batch-width 1-2 ULP argmax flips).
+            // Set STRATA_T0_FIXED=0 or STRATA_GUESS_FIXED=0 to revert T=0 to live wall-clock adaptation.
+            static const bool t0_fixed_on = [] {
+                const char* v = std::getenv("STRATA_T0_FIXED");
+                return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
+            }();
+            const int guess_ov = Guesses::fixed_env_override();
+            const bool fixed_det = (guess_ov == 1) || (guess_ov != 0 && s.temperature <= 0.f && t0_fixed_on);
+            strata::spec::DraftPolicy det_policy(most);
+            Guesses det_guesses;
+            if (fixed_det) {
+                if (!det_policy.fixed()) det_policy.set_fixed_costs(nullptr, 0);
+                det_guesses.set_fixed(true);
+            }
+            strata::spec::DraftPolicy& req_policy = fixed_det ? det_policy : policy;
+            Guesses& req_guesses = fixed_det ? det_guesses : guesses;
             int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
             float dp[strata::spec::DraftPolicy::kMaxT];
             const int block_window = (engine.guesses_at_once() || Guesses::dyn_window_enabled()) ? most : kBlockWindow;
@@ -907,16 +925,16 @@ struct Session {
                 // is taken as it is: the block would mostly say the same, and asking it takes time.  Otherwise the
                 // block guesses, each guess from the one before, while a guess more pays (Guesses).
                 const bool blocks =
-                    use_df2 && engine.drafts() && room && !(k == widest - 1 && policy.lookup_rate(match) >= 0.9);
-                const bool ask = guesses.begin(blocks, policy, engine.guesses_at_once());
+                    use_df2 && engine.drafts() && room && !(k == widest - 1 && req_policy.lookup_rate(match) >= 0.9);
+                const bool ask = req_guesses.begin(blocks, req_policy, engine.guesses_at_once());
                 // the round's time, as the policy counts it: a window of `in` tokens wrote n of them
                 const auto count = [&](int in, int n, bool fused = false) {
-                    return guesses.end(in, n, ms_since(round), engine.took_record(), fused);
+                    return req_guesses.end(in, n, ms_since(round), engine.took_record(), fused);
                 };
                 const bool have_prefetched =
                     prefetched_draft && prefetched_anchor == t && prefetched_pos == engine.pos() && engine.fused_draft_ready();
                 prefetched_draft = false;
-                strata::spec::DraftPolicy::Pick use = policy.choose(1, k, match);
+                strata::spec::DraftPolicy::Pick use = req_policy.choose(1, k, match);
                 int dcut_sent = 0;
                 int n_d = 0;
                 if (ask) {
@@ -924,7 +942,7 @@ struct Session {
                     if (use_dcut && max_d > 0) {
                         double ask_ms = 0.0;
                         int avail = 0;
-                        if (have_prefetched && guesses.has_ask_ms()) {
+                        if (have_prefetched && req_guesses.has_ask_ms()) {
                             avail = std::min(max_d, engine.block_drafts());
                             for (int i = 0; i < avail; ++i) {
                                 d[i] = engine.block_token(i);
@@ -940,13 +958,13 @@ struct Session {
                                 dp[i] = engine.block_prob(i);
                             }
                         }
-                        n_d = guesses.choose_block(dp, avail, ask_ms);
+                        n_d = req_guesses.choose_block(dp, avail, ask_ms);
                         dcut_sent = n_d;
-                    } else if (have_prefetched && guesses.has_ask_ms()) {
+                    } else if (have_prefetched && req_guesses.has_ask_ms()) {
                         const int avail = std::min(max_d, engine.block_drafts());
-                        for (int i = 0; i < avail && guesses.wants(n_d); ++i) {
+                        for (int i = 0; i < avail && req_guesses.wants(n_d); ++i) {
                             d[n_d] = engine.block_token(i);
-                            if (!guesses.takes(n_d, engine.block_prob(i), 0.0)) break;
+                            if (!req_guesses.takes(n_d, engine.block_prob(i), 0.0)) break;
                             ++n_d;
                         }
                     } else {
@@ -958,7 +976,7 @@ struct Session {
                             }
                             return 1.00f;
                         }();
-                        for (int32_t from = t; n_d < max_d && guesses.wants(n_d); from = d[n_d++]) {
+                        for (int32_t from = t; n_d < max_d && req_guesses.wants(n_d); from = d[n_d++]) {
                             if (use_spec_reject) {
                                 strata::kernels::DraftSpecParams dsp{};
                                 dsp.temperature = s.temperature * spec_alpha;
@@ -975,11 +993,11 @@ struct Session {
                             const Clock::time_point asked_at = Clock::now();
                             d[n_d] = engine.draft(from, n_d, &p);
                             dp[n_d] = p;
-                            if (!guesses.takes(n_d, p, ms_since(asked_at))) break;
+                            if (!req_guesses.takes(n_d, p, ms_since(asked_at))) break;
                         }
-                        if (Guesses::dyn_window_enabled() && n_d > 0) guesses.record_seq(dp, n_d);
+                        if (Guesses::dyn_window_enabled() && n_d > 0) req_guesses.record_seq(dp, n_d);
                     }
-                    use = policy.choose(1 + n_d, k, match);
+                    use = req_policy.choose(1 + n_d, k, match);
                 }
                 if (use.t == 1) {
                     engine.clear_fused_draft();
@@ -990,7 +1008,7 @@ struct Session {
                     t = card_picks ? engine.picked(0)
                                    : (engine.has_sampled(0) ? engine.sampled(0)
                                                             : pick(engine.logits(), engine.sampled_penalized()));
-                    policy.observe(false, 1, 0, 0, count(1, 1));
+                    req_policy.observe(false, 1, 0, 0, count(1, 1));
                     continue;
                 }
                 w[0] = t;
@@ -1039,9 +1057,9 @@ struct Session {
                     }
                 }
                 if (!use.lookup && ((use_dcut && dcut_sent > 0) || (Guesses::dyn_window_enabled() && use.t > 1)))
-                    guesses.observe_block(use.t - 1, right);
-                policy.observe(use.lookup, use.t, right, match,
-                               count(use.t, right + 1, engine.fused_draft_ready()));
+                    req_guesses.observe_block(use.t - 1, right);
+                req_policy.observe(use.lookup, use.t, right, match,
+                                   count(use.t, right + 1, engine.fused_draft_ready()));
                 if (!more) break;
                 if (engine.fused_draft_ready()) {
                     prefetched_draft = true;
