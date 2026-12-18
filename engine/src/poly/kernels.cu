@@ -20,8 +20,8 @@
 #endif
 
 #include <algorithm>
-#include <climits>
 #include <cfloat>
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -2632,6 +2632,17 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
         for (int k = 0; k < PER; ++k) {
             const int e = lane + k * WARP;
             pick[k] = e < n_expert ? p[k] + (bias ? bias[e] : 0.0f) : -INFINITY;
+        }
+    }
+    // Guard against non-finite or -inf router scores: keep every valid expert strictly above -INFINITY so the
+    // selection loop below always picks distinct valid expert IDs in [0, n_expert) instead of leaving `at == n_expert`.
+    // Finite scores (> -INFINITY) are untouched, keeping the normal path bit-identical.
+#pragma unroll
+    for (int k = 0; k < PER; ++k) {
+        const int e = lane + k * WARP;
+        if (e < n_expert && !(pick[k] > -INFINITY)) {
+            pick[k] = -FLT_MAX;
+            p[k] = 0.0f;
         }
     }
     // Guard against non-finite or -inf router scores: keep every valid expert strictly above -INFINITY so the
