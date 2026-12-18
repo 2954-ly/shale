@@ -59,6 +59,45 @@
    - `16K → 1M (1,048,192 tok)` 预热零污染实测（0 前缀复用真冷 PF）：`16K 8,985 / 336` · `64K 8,975 / 309` · `128K 8,643 / 286` · `256K 8,074 / 340` · `512K 7,304 / 229` · **`1M 6,156.3 PF (170.3s) / 268.8 DEC`**（`20.0G / 19.4G` 显存，`58–61°C`，0 换页）。
    - **DeepSeek Harness 62K → 5K 自动压缩**：强触前缀复用与 GDN 状态回滚，热/冷对照 **100% `PASS_CLEAN`**（`rep8=0.021`，0 工具死循环）。
 
+### 双卡 `v0.8.1-tp2` 最佳生产配置一览（必看，避免踩坑掉速/降智/截断）
+
+> **完整一步步可复制给 AI 执行的部署指南**：[`presets/TP2_DEPLOY_GUIDE_ZH.md`](./presets/TP2_DEPLOY_GUIDE_ZH.md) ｜ **现成预设**：[`presets/rtx2080ti-22gb-tp2-nvlink.sh`](./presets/rtx2080ti-22gb-tp2-nvlink.sh) & [`.json`](./presets/rtx2080ti-22gb-tp2-nvlink.json)
+
+#### 1. 服务端 JSON 黄金参数（最大思考 + 防截断 + 最稳采样）
+> **切勿把旧版单卡 `v0.6` 的 `answer_room: false` + `min_max_tokens: 32768` 套用到双卡上**，否则 32K 思考直接吃光回复空间导致代码/3D 任务写不出来！
+
+| 配置项 | 推荐值 | 作用与必改原因 |
+| :--- | :--- | :--- |
+| `reasoning_budget_tokens` | **`32768`** | **最大思考预算（32K）**，复杂算法/3D/工程任务不提前腰斩推理（设 `0` 则不限制，但复杂任务易失控；生产推荐 `32768`） |
+| `answer_room` | **`true`** | **必须开启！** 强制在思考预算之外为最终正文/代码预留独立输出空间 |
+| `min_max_tokens` | **`98304`** | **必须 ≥ `98304`**（自动把前端默认发来的 4K/8K/16K `max_tokens` 抬升到 96K，彻底消除长代码截断） |
+| `reasoning_loop_recovery` | **`"recover"`** | 自动检测并跳出思考复读死循环 |
+| `sampling` | `temperature: 0.7`, `top_p: 0.9`, `top_k: 20`, **`presence_penalty: 0.4`** | 双卡 `Q4_K_M` 实测长代码与 3D 几何最稳组合 |
+| `--vram-reserve-mib` | **`1536`**（开 GPU 视觉）/ `256`（纯文本） | 给 `strata-vision --gpu`（819 MiB）预留安全余量，防止挤出专家 |
+| **前端客户端同步配置** | `contextWindow: 1048576`, `maxTokens: 131072` | WorkBuddy / DeepSeek Harness / OpenWebUI 必须同步调大，否则前端会在 32K–40K 提前自动压缩把需求压没 |
+
+#### 2. 必开环境变量开关（极其重要！）
+> **`python3 -m serve.server` 不会读取 `.json` 里的 `STRATA_*` 变量！** 必须在启动脚本（如 `start-shale.sh`）里全部 `export`，漏导任何核心开关都会掉回 `~133–235 tok/s`。
+
+- **v0.8.1-tp2 最关键的 3 个 `T > 0` 提速开关（必开）**：
+  - `export STRATA_GPU_SAMPLE=1`（启用 GPU `T > 0` 采样）
+  - `export STRATA_TP2_GPU_SAMPLE=1`（启用双卡分片 GPU 采样 + 滑窗惩罚，消除每轮 `7.95 MB` D2H 拷贝与 CPU 瓶颈）
+  - `export STRATA_SPEC_REJECT=1`（启用 DFlash2 数学无损 Leviathan 拒绝采样，长代码 `T=0.7` 接受率提升 `+6.5pp`）
+- **双卡 TP=2 & DFlash2 核心开关（必按值设置）**：
+  - `export CUDA_DEVICE_ORDER=PCI_BUS_ID`
+  - `export STRATA_TP2_HC_SPLIT=1`、`STRATA_TP2_MOE64=1`、`STRATA_GR_UP_512=1`、`STRATA_TP2_AG_SKIP_F32=1`、`STRATA_TP2_MOE_CTAS=102`
+  - `export STRATA_POLY_DF2_QUANT=q4_0`、`STRATA_DCUT=1`、`STRATA_DF2_BREAKER=0`（防高熵思考误熔断）、`STRATA_DCUT_SLOPE_FLOOR=0.03`、`STRATA_SUFFIX_CURSOR=0`
+  - 以及 `v0.1 → v0.6` 基础 Turing 开关（完整 44 行清单见 [`presets/rtx2080ti-22gb-tp2-nvlink.sh`](./presets/rtx2080ti-22gb-tp2-nvlink.sh) 和 [`presets/README.md`](./presets/README.md)）。
+
+#### 3. 权重组合与真实日常速度预期（诚实口径，不混淆 `T=0.0` 与 `T=0.7`）
+- **推荐黄金组合**：`Qwen4-35B-A3B-v4-Standard-Mixed-Q4_K_M.gguf` + **原生 39G BF16 PLE**（放 NVMe 固态即可，46G 内存由 `qwen4.cpp:2192` 自动走只读 `mmap` 零 OOM；小内存退选 `PLE-Q8_0` 21.8G，**禁用 `PLE-Q4`**）+ **`RadixArk/Qwen4-35B-A3B-Dflash2`**（754 MB，`--window 8`）+ `qwen4-draft-80512-bilingual.bin`。
+- **满血双卡（`~84 轮/秒`，NVLink `NV2`）不同任务真实速度区间**：
+  - 中文自由聊天 / 高熵长问答（`T=0.7`，接受率 `50%–55%`）：**`250 – 300 tok/s`**
+  - 真实中长代码生成（`T=0.7`，接受率 `65%–75%`）：**`350 – 450 tok/s`**（社区实测 `369.5 tok/s`）
+  - 基准综合（`T=0.0` 贪心，DFlash2）：**`435 – 468 tok/s`**
+  - 高结构化代码 / `MTP W=16` 峰值（接受率 `85%+`）：**`600 – 973 tok/s`**
+  - `16K` 冷预填充：**`8,200 – 9,800 tok/s`** ｜ 真 `1M` 全显存预填充 / 解码：**`6,156 / 268.8 tok/s`**
+
 ### 双卡已知边界（诚实标注）
 - 当前 `--tp 2` 专注单流极限性能，连续批处理 `--tp 2 --batch N` 尚未接通 Rank-1 同步；需要多并发服务请使用单卡 `v0.6.0`（`--tp 1 --batch 8`）。
 

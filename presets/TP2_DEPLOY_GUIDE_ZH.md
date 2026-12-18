@@ -37,9 +37,10 @@ python3 -c "import jinja2; print(jinja2.__version__)"
 ## 2. 模型与外置权重硬性要求（防降智关键）
 
 1. **主干模型**：`Qwen4-35B-A3B-v4-Standard-Mixed-Q4_K_M.gguf`
-2. **外置 PLE（极其关键，防降智）**：
+2. **外置 PLE（极其关键，防降智；放 NVMe 固态即可，不会 OOM）**：
    - **`--ple-gguf` 必须优先使用原生 39 GB BF16 PLE（`*-00002-of-00002.gguf`）**；
-   - **禁止使用 4-bit 压缩的 `PLE-Q4.gguf`**！PLE 是 Qwen4 20.5B 参数的 N-gram 知识查表（超过全模型一半知识量），且**只放主机内存 `mmap`、不占 1 字节显存**；压成 Q4 会严重损伤代码/3D API 记忆并拖慢 CPU 反量化（仅主机内存 < 48 GB 无法加载 39G 文件时才不得已降级）。
+   - **禁止使用 4-bit 压缩的 `PLE-Q4.gguf`**！PLE 是 Qwen4 20.5B 参数的 N-gram 知识查表（超过全模型一半知识量），且**只放主机内存 `mmap`、不占 1 字节显存**；压成 Q4 会严重损伤代码/3D API 记忆并拖慢 CPU 反量化。
+   - **46–48 GB 内存机器能直接挂 39 GB BF16 PLE 吗？可以！** 引擎 `qwen4.cpp:2192` 内置内存保护（当可用内存 `<= 文件大小 + 4 GiB` 时自动跳过 `MADV_WILLNEED` 全量预热，只走只读 `mmap` + Linux Page Cache，实测 0 OOM、0 Swap 死机）；如果内存更小（如 32 GB），次优退路是 **`Qwen4-35B-A3B-PLE-Q8_0.gguf`（21.8 GB）**，也远好于 `PLE-Q4`。
 3. **草稿头（必须开启，否则裸奔只有 ~133 tok/s）**：
    - **推荐（日常全能 + 1M 长文 + GPU 视觉 + `T > 0` 无损拒绝采样）**：`--dflash2 /path/to/dflash2 --draft-vocab-file /path/to/qwen4-draft-80512-bilingual.bin --lookup 3 --window 8`
      - 官方权重仓库：**`RadixArk/Qwen4-35B-A3B-Dflash2`**（仅 `config.json` 2.1 KB + `model.safetensors` 754 MB，可通过 `hf-mirror.com` 或 `huggingface.co` 直下）。
@@ -194,7 +195,11 @@ exec env PYTHONPATH=. python3 -m serve.server \
    - 出现 `Shale v0.8 TP=2 active (GPU 0 + GPU 1, NVLink P2P, wire=FP16): GPU0 10240/10240 experts (7.8 GiB), GPU1 10240/10240 experts (7.8 GiB)`（确认全专家 0 换页）；
    - 若开启视觉，出现 `strata-vision: own tower ... loaded in ... s, on the GPU` 且 `/health` 返回 `"images": true`。
 3. **显存核验**：`nvidia-smi` 双卡显存稳态约 **`19–21 GiB / 22 GiB`**（无 OOM、无 CPU 换页）。
-4. **速度核验**：发送一个 500–1000 token 的代码生成请求（如写一段完整的 Python/Three.js 代码），检查 `serve.log` 里的 `strata serve:` 行：
-   - 必须有较高的 `drafts accepted`（代码类通常 `65%–92%`）；
-   - 真实代码生成解码速度应达到 **`250–450+ tok/s`**（`T=0.7` 下思考段 ~200–250 tok/s、写码段 ~300–470 tok/s；**若依然停在 ~130 tok/s，说明 DFlash2 未生效或环境变量未导出**）。
-5. **无截断核验**：确认长代码响应以 `finish_reason: "stop"` 正常结束，不触发 `length` 截断。
+4. **速度核验（按真实场景对号入座，不再混淆 `T=0.0` 与 `T=0.7`）**：发送一个 500–1000+ token 的代码生成请求，检查 `serve.log` 里的 `strata serve:` 行：
+   - 必须看到较高的 `drafts accepted`（中文问答约 `50%–55%`，长代码通常 `65%–85%`）；
+   - **`v0.8.1-tp2` 满血双卡 (`~84 轮/秒`) 的合理日常速度区间 (`T=0.7, pp=0.4`)**：
+     - 自由中文问答 / 高熵思考段：**`250–300 tok/s`**（社区实测 `263–268 tok/s`）；
+     - 真实中长代码生成（~4,300 tokens）：**`350–450 tok/s`**（社区实测 `369.5 tok/s`，追平 `T=0.0` 的 `99%`）；
+     - 高结构化代码 / `MTP W=16` 峰值：**`600–970 tok/s`**；`16K` 预填充 **`8,200–9,800 tok/s`**。
+   - **若 `T=0.7` 依然停在 `~130 tok/s` 或 `~200–235 tok/s`**：99% 是漏导了 `STRATA_*` 环境变量（尤其是 `STRATA_GPU_SAMPLE=1` + `STRATA_TP2_GPU_SAMPLE=1` + `STRATA_SPEC_REJECT=1`）、没挂上 `DFlash2` 或未走 NVLink `NV2`。
+5. **无截断核验**：确认长代码响应以 `finish_reason: "stop"` 正常结束，不触发 `length` 截断，且不要在测试请求里硬传过小的 `reasoning_budget_tokens`（如 `256`）以免强切思考导致空正文。

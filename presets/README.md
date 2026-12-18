@@ -1,4 +1,4 @@
-# Shale v0.8 Hardware Presets (`sm_75` Turing)
+# Shale v0.8.1-tp2 Hardware Presets (`sm_75` Turing)
 
 > **Dual-GPU TP=2 Full Deployment & Verification Guide (ZH / AI-ready)**: [`TP2_DEPLOY_GUIDE_ZH.md`](./TP2_DEPLOY_GUIDE_ZH.md)
 
@@ -6,18 +6,22 @@
 
 | Preset File | Target GPU (`sm_75`) | VRAM / Bandwidth | Status | Recommended Quant & Strategy |
 | :--- | :--- | :---: | :---: | :--- |
-| [`rtx2080ti-22gb-tp2-nvlink.sh`](./rtx2080ti-22gb-tp2-nvlink.sh) / [`.json`](./rtx2080ti-22gb-tp2-nvlink.json) | **2× Modded RTX 2080 Ti 22GB (NVLink TP=2)** | 44 GiB / 2× 616 GB/s *(stock clocks & stock 250W PL)* | **Hardware-Verified (`v0.8`)** | `Qwen4-35B-A3B` (`v4-Standard-Mixed-Q4_K_M` + 39G PLE) + `DFlash2-Q4 (W=8)` or `MTP-1207 (W=16)` + `80,512` bilingual draft vocab, **10,240/10,240 experts 100% VRAM-resident**, **True `1M` full-VRAM `q8_0` KV (`19.4–20.4 GiB/card`)**, co-resident CUDA `strata-vision --gpu` (`819 MiB`). |
+| [`rtx2080ti-22gb-tp2-nvlink.sh`](./rtx2080ti-22gb-tp2-nvlink.sh) / [`.json`](./rtx2080ti-22gb-tp2-nvlink.json) | **2× Modded RTX 2080 Ti 22GB (NVLink TP=2)** | 44 GiB / 2× 616 GB/s *(stock clocks & stock 250W PL)* | **Hardware-Verified (`v0.8.1-tp2`)** | `Qwen4-35B-A3B` (`v4-Standard-Mixed-Q4_K_M` + 39G BF16 PLE) + `RadixArk/Qwen4-35B-A3B-Dflash2` (`W=8`) or `MTP-1207 (W=16)` + `80,512` bilingual draft vocab, **10,240/10,240 experts 100% VRAM-resident**, **True `1M` full-VRAM `q8_0` KV (`19.4–20.4 GiB/card`)**, co-resident CUDA `strata-vision --gpu` (`819 MiB`), **`STRATA_GPU_SAMPLE=1` + `STRATA_TP2_GPU_SAMPLE=1` + `STRATA_SPEC_REJECT=1`**, `reasoning_budget_tokens: 32768`, `answer_room: true`, `min_max_tokens: 98304`, `presence_penalty: 0.4`. |
 | [`rtx2080ti-22gb-mod.sh`](./rtx2080ti-22gb-mod.sh) / [`.json`](./rtx2080ti-22gb-mod.json) | **Modded RTX 2080 Ti 22GB** | 22 GiB / 616 GB/s *(sweet spot: 7400 MHz MEM / +90 MHz GR)* | **Hardware-Verified (`v0.6`)** | `Qwen4-35B-A3B` (`SC117` abliterated `GSQ-RCO IQ3_XXS`) + `qwen4-draft-80512-bilingual.bin` + `1207 MTP`, **10,496/10,496 experts 100% VRAM-resident**, **`256K` pure VRAM hot ring (`--kv-resident 262144`) + `512K` UVA hybrid ring (`--max-context 524288`)**, steady peak **`~21.0–21.3 GiB`**, `T=0.7, top_p=0.9`, `answer_room: false`, `min_max_tokens: 32768`. |
 | [`tesla-t4-16gb.sh`](./tesla-t4-16gb.sh) | **NVIDIA Tesla T4 16GB** | 16 GiB / 320 GB/s | **VRAM-Budget Reference** *(untested locally)* | `Qwen4-35B-A3B` (`IQ3_XXS` / `IQ2_S`) with `--vram-pool` dynamic expert streaming (`--kv-resident 8192`, `STRATA_LMHEAD_PRUNE_SM75=0` to save 225 MiB for resident experts). |
 | [`rtx2080ti-11gb.sh`](./rtx2080ti-11gb.sh) | **Stock RTX 2080 Ti 11GB** | 11 GiB / 616 GB/s | **VRAM-Budget Reference** *(untested locally)* | `Qwen4-35B-A3B` (`IQ3_XXS` / `IQ2_XXS`) with partial VRAM expert pool + CPU/PCIe expert offload (`--kv-resident 4096`, `STRATA_LMHEAD_PRUNE_SM75=0`), or 7B–14B dense / smaller MoE models 100% in VRAM. |
 
 > **Generating `qwen4-draft-80512-bilingual.bin`**: Use [`tools/build_draft_vocab.py`](../tools/build_draft_vocab.py) with `--k 80512 --mode bilingual-balanced --wave-align 2176` to build the compact `80,512`-row wave-aligned EN+ZH+Code draft vocabulary (saving `84 MiB` VRAM and cutting Draft Head time by `-34.6%` vs 131K), or omit `--draft-vocab-file` and pass `--draft-vocab 151552`.
 
-> **Quantized Model & Anti-Reasoning-Loop Notice**: For best stability, match the verified **`GSQ-RCO IQ3_XXS` (`3.25 bpw` mixed-precision)** quant (or use a higher-bit quant like `Q4_K_M` / `UD-Q4_K_XL` if VRAM permits) — other aggressive `IQ3_XXS` builds (e.g., `UD-IQ3_XXS`) are far more prone to repetitive thinking and CoT collapse. Always keep non-greedy sampling (`T=0.7, top_p=0.9`) and `"reasoning_loop_recovery": "recover"` enabled in server mode; avoid high default `presence_penalty` unless troubleshooting an alternative quant.
+> **Quantized Model & Anti-Reasoning-Loop Notice**:
+> - **Dual-GPU `v0.8.1-tp2` (`Q4_K_M`)**: Use `temperature: 0.7`, `top_p: 0.9`, `top_k: 20`, **`presence_penalty: 0.4`**, and `"reasoning_loop_recovery": "recover"` (verified cleanest on long 3D/code generation and DeepSeek Harness tasks).
+> - **Single-GPU `v0.6.0` (`GSQ-RCO IQ3_XXS`)**: Match `GSQ-RCO IQ3_XXS` (`3.25 bpw` mixed-precision) with `T=0.7, top_p=0.9` and `"reasoning_loop_recovery": "recover"` (avoid high `presence_penalty` on aggressive 3-bit quants unless troubleshooting loops).
 
 > **GPU Vision Tower (`"vision": { "gpu": true }`)**: Fully supported and hardware-verified on **Dual-GPU 44GB (`--tp 2`, `v0.8`)** — build `terminal/tools/vision` with `-DSTRATA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75-real`, set `--vram-reserve-mib 1536`, and enable `"vision": { "gpu": true }` (`819 MiB` VRAM, `0.4 s` GPU load alongside `1M` full-VRAM `Q4_K_M` + `DFlash2-Q4`, pre-configured in [`rtx2080ti-22gb-tp2-nvlink.json`](./rtx2080ti-22gb-tp2-nvlink.json)). On **Single-Card 22GB**, keep `"vision": { "gpu": false }` (CPU vision) when running a `256K` hot ring + 100% resident experts to avoid OOM.
 
-> **Preventing Client 4K/8K Truncation (`min_max_tokens`)**: Many OpenAI-compatible frontends send small default `max_tokens` (e.g. `4096` or `8192`), which silently truncates long `<think>` + code responses. Setting `"min_max_tokens": 32768` and `"answer_room": false` in the server JSON automatically raises client requests with `256 <= max_tokens < 32768` up to `min(32768, remaining_context)` while leaving short probes (`< 256`) untouched.
+> **Preventing Thinking & Client Truncation (`reasoning_budget_tokens` + `answer_room` + `min_max_tokens`)**:
+> - **Dual-GPU `v0.8.1-tp2` (Recommended Production Default — DO NOT copy old single-GPU `v0.6` settings!)**: Set `"reasoning_budget_tokens": 32768`, **`"answer_room": true`**, **`"min_max_tokens": 98304`**, and `"reasoning_loop_recovery": "recover"` in `rtx2080ti-22gb-tp2-nvlink.json` (and set your frontend/agent client to `contextWindow: 1048576`, `maxTokens: 131072`). Why? Setting `min_max_tokens: 32768` alongside `reasoning_budget_tokens: 32768` + `answer_room: false` lets 32K thinking consume the entire output budget and leaves zero room for complex code/HTML output!
+> - **Single-GPU `v0.6.0` (`--tp 1`)**: Uses `"min_max_tokens": 32768` and `"answer_room": false` for `256K/512K` hybrid ring memory budgets.
 
 > **Clock Sweet Spot (Modded 2080 Ti 22GB)**: In P2 compute state, `MEM=+1200` (~7,400 MHz effective) + `GR=+90 MHz` delivers the best sustained throughput without thermal throttling. Higher core offsets (`GR=+120 MHz`) hit 75–77°C under sustained load and throttle below `+90 MHz`.
 
@@ -88,3 +92,28 @@ Every Shale optimization can be individually disabled with `=0` for strict A/B t
 | `STRATA_DECODE_BUBBLE_V06` | `15` | `v0.6 A-2a` | Eliminate CUDA Graph recaptures (`room >= 2048`), RAM poll stalls & embed→L0 gap via `O(1)` flat caches |
 | `STRATA_DEC_512K_V06` | `3` | `v0.6` | `0 B`-extra-VRAM per-layer GPU cross-step cold-block cache & 15-bit QSA Top-K for `256K–512K` decode (`188.0 tok/s` at `510K`) |
 | `STRATA_BF16_GEMV_V06` | `3` | `v0.6 A-3a` | Low-register Split-K (`bit0`: `M2..8`) & `uint4` 4-row BF16 GEMV (`bit1`: `M1`) for `sm_75` |
+
+### Dual-GPU NVLink TP=2 & GPU `T > 0` Sampling (`v0.8` → `v0.8.1-tp2`)
+
+> **CRITICAL**: `python3 -m serve.server` does **NOT** read `STRATA_*` variables from the `.json` config file! Always export all `STRATA_*` variables in your launch script (see [`rtx2080ti-22gb-tp2-nvlink.sh`](./rtx2080ti-22gb-tp2-nvlink.sh) and [`TP2_DEPLOY_GUIDE_ZH.md`](./TP2_DEPLOY_GUIDE_ZH.md)).
+
+| Env Var | Recommended | Release | Effect |
+| :--- | :---: | :---: | :--- |
+| `CUDA_DEVICE_ORDER` | `PCI_BUS_ID` | `v0.8` | Deterministic GPU 0 / GPU 1 ordering matching `nvidia-smi topo -m` |
+| `STRATA_Q8_OUTPUT_SOA` | `1` | `v0.8` | `Q8_0` output SoA layout for `sm_75` |
+| `STRATA_KQ_SOA` | `1` | `v0.8` | `K/Q` SoA layout |
+| `STRATA_MOE_DET` | `1` | `v0.8` | Deterministic MoE routing order across ranks |
+| `STRATA_SUFFIX_CURSOR` | `0` | `v0.8` | **Must be `0` on TP=2** (disables legacy suffix cursor overhead) |
+| `STRATA_PF_F16ACC_SM75` | `3` | `v0.8` | `sm_75` FP16-accum prefill Tensor Core path |
+| `STRATA_TP2_HC_SPLIT` | `1` | `v0.8` | TP=2 HyperConnection shard split |
+| `STRATA_TP2_MOE64` | `1` | `v0.8` | TP=2 64-expert-per-rank MoE dispatch |
+| `STRATA_GR_UP_512` | `1` | `v0.8` | `512`-wide GR up-projection kernel |
+| `STRATA_TP2_AG_SKIP_F32` | `1` | `v0.8` | Skip redundant FP32 cast on TP=2 AllGather (`wire=FP16`) |
+| `STRATA_POLY_DF2_QUANT` | `q4_0` | `v0.8` | Quantize DFlash2 drafter weights to `Q4_0` on load (`570 MiB` VRAM, fastest) |
+| `STRATA_DCUT` | `1` | `v0.8` | Dynamic DFlash2 block-window cutoff (`choose_block`) |
+| `STRATA_DF2_BREAKER` | `0` | `v0.8` | **Must be `0`** (prevents false circuit-breaker pause during high-entropy CoT) |
+| `STRATA_DCUT_SLOPE_FLOOR` | `0.03` | `v0.8` | TP=2 tuned D-cut slope floor (wider speculative acceptance window) |
+| `STRATA_TP2_MOE_CTAS` | `102` | `v0.8` | TP=2 persistent MoE CTA count tuned for 68-SM RTX 2080 Ti |
+| `STRATA_GPU_SAMPLE` | `1` | `v0.8.1-tp2` | **Must be `1`** — enables GPU `T > 0` sampler |
+| `STRATA_TP2_GPU_SAMPLE` | `1` | `v0.8.1-tp2` | **Must be `1`** — enables TP=2 sharded-vocab GPU sampling + sliding penalties (`0-spill`, eliminates `7.95 MB/round` D2H logits copy & CPU sampling) |
+| `STRATA_SPEC_REJECT` | `1` | `v0.8.1-tp2` | **Must be `1`** — enables 100% lossless Leviathan speculative rejection sampling on DFlash2 (`+6.5pp` acceptance on long code at `T=0.7`) |
