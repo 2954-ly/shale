@@ -2117,6 +2117,9 @@ void Engine::hold(int s) {
 }
 
 void Engine::bind(int s) {
+    // Shale v0.8 TP=2: the peer rank must bind the same sequence, or its eval/step writes another sequence's rows
+    // (the check-batch / server batch paths bind per sequence).
+    if (tp2_master() && !tp_in_dispatch_) tp_peer_->bind(s);
     if (s < 0 || s >= (int) seqs_.size()) throw std::logic_error("bind: no such sequence");
     if (win_ > 0) throw std::logic_error("bind: a window's tokens are not kept yet");
     hold(s);
@@ -2126,6 +2129,8 @@ void Engine::bind(int s) {
 // The buffers of the two sequences were asked for in the same order with the same sizes.  Of a growing one the rows
 // before the position are copied, of another one all of it.
 void Engine::copy_seq(int from, int to) {
+    // Shale v0.8 TP=2: mirror the sequence copy on the peer rank (same buffers, its own device).
+    if (tp2_master() && !tp_in_dispatch_) tp_peer_->copy_seq(from, to);
     if (from < 0 || from >= sequences() || to < 0 || to >= sequences()) throw std::logic_error("copy_seq: no such sequence");
     if (win_ > 0) throw std::logic_error("copy_seq: a window's tokens are not kept yet");
     on_state_barrier();
@@ -2803,15 +2808,11 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         e1->load(to1);
         rt->init(dev0, dev1, std::max(16, e0->opt_.window), std::max(4096, e0->opt_.prompt_batch),
                  e0->n_embd_, 16, 2, 16, 32, e0->full_n_ff_exp_, e0->full_n_ff_shexp_, e0->full_n_vocab_, true);
-        // Reclaim host down_exps staging buffers once 100% of experts are VRAM-resident
-        for (Engine* ex : {e0.get(), e1.get()}) {
-            if (ex->all_cached()) {
-                for (Layer& L : ex->layers_) {
-                    std::vector<uint8_t>().swap(L.tp2_down_buf);
-                    L.exp_down = nullptr;
-                }
-            }
-        }
+        // Keep the host down_exps staging buffers: the old code reclaimed them here when all experts were
+        // VRAM-resident (tp2_down_buf.swap + exp_down = nullptr), but the VRAM pressure guard's shrink_cache()
+        // evicts experts later and grow_cache() then refills them from L.exp_down -> h2d(src = e * d_bytes)
+        // with a null base -> host SIGSEGV inside libcuda memcpy (reproduced under VRAM pressure, ~4 GB/rank).
+        (void) 0;
         e0->tp_peer_ = std::move(e1);
         ck(cudaSetDevice(dev0), "tp2 restore dev0");
         std::fprintf(stderr,
@@ -11583,6 +11584,43 @@ bool Engine::steps_guesses() const {
 int Engine::step_rows_alone() const { return std::min(rows_, kStageRows - 1); }
 
 void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* guesses) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    // Shale v0.8 TP=2 did not drive Rank 1 for batch slots: only this rank ran, so the first NVLink collective
+    // (GDN AG / allreduce) waited for a peer that never ran.  Drive both ranks like eval() / window() do, and
+    // merge the per-row vocab halves (or the per-row picks) back into the master's buffers.
+    if (tp2_master() && !tp_in_dispatch_) {
+        const bool want_picks = step_picks_ && d_picks_ != nullptr;
+        step_picks_ = want_picks;
+        tp_peer_->step_picks_ = want_picks;
+        if (n <= 16) tp_rt_->next_decode_step_tag();
+        tp_in_dispatch_ = true;
+        try {
+            tp_coord_->run([&](int r) {
+                Engine* eng = (r == 0 ? this : tp_peer_.get());
+                eng->step(seqs, tokens, n, guesses);
+            });
+        } catch (...) { tp_in_dispatch_ = false; throw; }
+        tp_in_dispatch_ = false;
+        int R = n;
+        if (guesses)
+            for (int i = 0; i < n; ++i)
+                if (guesses[i] >= 0) ++R;
+        if (want_picks && picks_ && tp_peer_->picks_) {
+            for (int i = 0; i < R; ++i) {
+                const Likeliest a = h_picks_[i];
+                const Likeliest b = tp_peer_->h_picks_[i];
+                if (b.prob > a.prob || (b.prob == a.prob && b.token < a.token)) h_picks_[i] = b;
+            }
+        } else {
+            const size_t lv1 = (size_t) tp_peer_->tp_vocab_n_;
+            const size_t lo1 = (size_t) tp_peer_->tp_vocab_lo_;
+            for (int i = 0; i < R; ++i)
+                std::memcpy(h_wlogits_ + (size_t) i * n_vocab_ + lo1,
+                            tp_peer_->h_wlogits_ + (size_t) i * n_vocab_, lv1 * sizeof(float));
+        }
+        return;
+    }
+#endif
     on_state_barrier();
     // step_picks() asks this step only: taken first, so a step that throws (KvFull below) leaves no ask for the next
     const bool picks = std::exchange(step_picks_, false) && d_picks_;
@@ -11650,6 +11688,11 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     moe_left_ = false;
     moe_left_scale_ = nullptr;
     reset_call();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    // TP=2 decode allreduce tags: the step tag must advance every step (as run() does) or the mailbox would
+    // match the previous step's tag.
+    if (tp2() && tp_rt_ && R <= 16) tp_rt_->upload_decode_step_tag(tp_rank_, cs(st_));
+#endif
     if (n_swap_ > 0) follow(R);
     tok_ = rtok.data();
     windowed_ = false;
@@ -11731,11 +11774,23 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         } else {
             lin(output_, xn_, lg, m);
             finish_logits(lg, m);
+            const int lv = tp2() ? tp_vocab_n_ : n_vocab_;
             if (picks) {
-                likeliest_rows(lg, n_vocab_, m, d_picks_ + r0, st_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+                if (tp2() && tp_rt_) tp_rt_->vocab_argmax_likeliest(tp_rank_, lg, m, d_picks_ + r0, cs(st_));
+                else
+#endif
+                likeliest_rows(lg, lv, m, d_picks_ + r0, st_);
                 ck(cudaMemcpyAsync(h_picks_ + r0, d_picks_ + r0, (size_t) m * sizeof(Likeliest), cudaMemcpyDeviceToHost,
                                    cs(st_)),
                    "logits");
+            } else if (tp2()) {
+                // TP=2: each rank owns tp_vocab_n_ rows of the head (rows compact at stride lv from lg); copy
+                // each row into its full-vocab slot; the master adds the peer's half after step() returns.
+                for (int j = 0; j < m; ++j)
+                    ck(cudaMemcpyAsync(h_wlogits_ + (size_t) (r0 + j) * n_vocab_, lg + (size_t) j * lv,
+                                       (size_t) lv * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+                       "logits");
             } else {
                 ck(cudaMemcpyAsync(h_wlogits_ + (size_t) r0 * n_vocab_, lg, (size_t) m * n_vocab_ * sizeof(float),
                                    cudaMemcpyDeviceToHost, cs(st_)),
