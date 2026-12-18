@@ -103,6 +103,7 @@ protected:
     void begin_step(const int32_t* tokens, int n) override;
     bool defer_begin_step_after_first(int n) const override;
     void on_after_first_part(const int32_t* tokens, int n) override;
+    void on_loaded() override;
     void on_after_whole_pass() override;
     void on_copy_seq(int from, int to) override;
     void layer_head(Layer& L, int il, int n) override;
