@@ -170,7 +170,11 @@ void Qwen4::load_geometry() {
     }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     if (qwen4_sm75() && std::getenv("STRATA_Q8_V70") == nullptr) {
+#if defined(_WIN32)
+        _putenv_s("STRATA_Q8_V70", "1");
+#else
         setenv("STRATA_Q8_V70", "1", 0);
+#endif
         std::fprintf(stderr, "strata-poly: Qwen4 sm_75: Q8_0 V70 unrolled GEMV on by default "
                              "(STRATA_Q8_V70=0 disables it)\n");
     }
