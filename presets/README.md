@@ -1,5 +1,7 @@
 # Shale v0.8 Hardware Presets (`sm_75` Turing)
 
+> **Dual-GPU TP=2 Full Deployment & Verification Guide (ZH / AI-ready)**: [`TP2_DEPLOY_GUIDE_ZH.md`](./TP2_DEPLOY_GUIDE_ZH.md)
+
 > **Honesty & Verification Policy**: We strictly label which presets have been **locally benchmarked on physical hardware** vs. which are **VRAM-budgeted reference configurations** calculated from model/KV/expert memory footprints. We never fabricate throughput numbers for untested cards. All paths use `/path/to/...` placeholders.
 
 | Preset File | Target GPU (`sm_75`) | VRAM / Bandwidth | Status | Recommended Quant & Strategy |

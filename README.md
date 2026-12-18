@@ -3,6 +3,7 @@
 > **Version & Track Notice (Please pick the edition matching your GPU setup)**:
 > - **Single-GPU Users (1× RTX 2080 Ti 22GB) → Stay on `v0.6.0` (`Single-GPU Edition`)**: `v0.8.0-tp2` is specifically a **Dual-GPU NVLink TP=2** release. **The Single-GPU track remains on `v0.6.0`** (`v0.8.0-tp2` preserves `--tp 1` zero-regression compatibility, but adds no single-GPU-only features; use `v0.6.0` if you need `--batch 8` concurrency).
 > - **Dual-GPU Users (2× RTX 2080 Ti 22GB + NVLink) → Use `v0.8.0-tp2` (`Dual-GPU NVLink TP=2 Edition`)**: True NVLink P2P tensor parallelism, 44 GB full-VRAM `Q4_K_M`, and true 1M context with zero host offload.
+> - **Dual-GPU Deployment & Verification Guide (AI-ready)**: [`presets/TP2_DEPLOY_GUIDE_ZH.md`](./presets/TP2_DEPLOY_GUIDE_ZH.md) (full `STRATA_*` env vars, native 39G BF16 PLE requirement, `answer_room: true` + `min_max_tokens: 98304`, CUDA GPU `strata-vision` build, and 5-point acceptance checklist).
 
 ---
 
