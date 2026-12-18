@@ -14,7 +14,7 @@
 
 > **Do NOT Enable GPU Vision Tower Yet**: Shale has not yet developed a dedicated GPU vision tower co-residency path for 22GB single-card setups. Enabling `vision.gpu: true` consumes `~1.1 GiB` extra VRAM (causing OOM with `256K` hot-ring KV or severe throughput drops). Keep `"vision": { "gpu": false }` (CPU vision) or disable vision for text-only deployments.
 
-> **Preventing Client 4K/8K Truncation (`min_max_tokens`)**: Many OpenAI-compatible frontends send small default `max_tokens` (e.g. `4096` or `8192`), which silently truncates long `<think>` + code responses. Setting `"min_max_tokens": 32768` and `"answer_room": false` in the server JSON automatically raises client requests with `256 <= max_tokens < 32768` up to `min(32768, remaining_context)` while leaving short probes (`< 256`) untouched.
+> **Preventing Client 4K/8K Truncation (`min_max_tokens`)**: Many OpenAI-compatible frontends send small default `max_tokens` (e.g. `4096` or `8192`), which silently truncates long `<think>` + code responses. Setting `"min_max_tokens": 32768` and `"answer_room": false` in the server JSON automatically raises client requests with `2048 < max_tokens < 32768` up to `min(32768, remaining_context)` while leaving short probes and compaction summaries (`<= 2048`) untouched.
 
 > **Clock Sweet Spot (Modded 2080 Ti 22GB)**: In P2 compute state, `MEM=+1200` (~7,400 MHz effective) + `GR=+90 MHz` delivers the best sustained throughput without thermal throttling. Higher core offsets (`GR=+120 MHz`) hit 75–77°C under sustained load and throttle below `+90 MHz`.
 
