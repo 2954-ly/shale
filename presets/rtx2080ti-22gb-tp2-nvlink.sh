@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shale v0.8 Preset: Dual Modded NVIDIA RTX 2080 Ti 22GB NVLink TP=2 (sm_75, 44 GiB VRAM, stock 250W PL)
+# Shale v0.8.1-tp2 Preset: Dual Modded NVIDIA RTX 2080 Ti 22GB NVLink TP=2 (sm_75, 44 GiB VRAM, stock 250W PL)
 # Status: HARDWARE-VERIFIED on physical 2x RTX 2080 Ti 22GB (NVLink NV2, stock clocks / stock 250W PL)
 # Verified footprint (Qwen4-35B-A3B v4-Standard-Mixed-Q4_K_M + external 39G BF16 PLE + DFlash2-Q4 / MTP-1207):
 #   10,240 / 10,240 routed experts 100% VRAM-resident across 2 GPUs (7.8 GiB/card),
@@ -66,6 +66,10 @@ export STRATA_DCUT=1
 export STRATA_DF2_BREAKER=0
 export STRATA_DCUT_SLOPE_FLOOR=0.03
 export STRATA_TP2_MOE_CTAS=102
+
+# Shale v0.8.1-tp2 Dual-GPU T>0 sharded-vocab GPU sampler + lossless Leviathan spec-reject (8/8 kernels 0-spill)
+export STRATA_GPU_SAMPLE=1
+export STRATA_TP2_GPU_SAMPLE=1
 
 DRAFT_ARGS=()
 if [[ -n "${MTP_SIDECAR}" ]]; then

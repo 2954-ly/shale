@@ -834,7 +834,8 @@ struct Session {
         std::vector<int32_t> pen_ids_buf, pen_cnt_buf;
         std::unordered_map<int32_t, int> pen_seen;
         auto arm_gpu_sample = [&](int n_rows, int n_draft_slots = 0, const int32_t* win_toks = nullptr) -> bool {
-            if (!card_sample || n_rows < 1 || n_rows > 8) return false;
+            /* SHALE_V081_TP2_GPU_SAMPLE: unlock W=1..16 (DFlash2 W=8 & MTP W=16) */
+            if (!card_sample || n_rows < 1 || n_rows > strata::kernels::kGpuSampleMaxRows) return false;
             if (has_penalty && n_rows > 1 && (!gpu_pen_v05 || !win_toks)) return false;   // exact per-row sliding history fallback
             strata::kernels::GpuSampleParams gp{};
             gp.temperature = s.temperature;
@@ -846,9 +847,10 @@ struct Session {
             gp.penalty_present = s.penalty_present;
             for (int i = 0; i < n_rows; ++i) gp.u[i] = next_u();
             if (use_spec_reject && n_draft_slots > 0) {
-                for (int i = 0; i < n_draft_slots; ++i) gp.u_acc[i] = next_u();
+                const int ns = std::min(n_draft_slots, strata::kernels::kSpecMaxSlots);
+                for (int i = 0; i < ns; ++i) gp.u_acc[i] = next_u();
                 gp.draft_slots = engine.draft_slots();
-                gp.n_draft_slots = n_draft_slots;
+                gp.n_draft_slots = ns;
             }
             if (has_penalty) {
                 const size_t H = history.size();

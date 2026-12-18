@@ -61,8 +61,9 @@ protected:
                (!draft_head_q4_ && draft_ && opt_.window > 1 && !draft_head_.p && draft_rows() < n_vocab_);
     }
     bool supports_spec_reject() const override {
+        /* SHALE_V081_TP2_GPU_SAMPLE: DFlash2 has full 80K head on Rank 0; MTP splits 40K+40K on TP=2 so guard MTP with !tp2() */
         return gpu_sample_.ready && kernels::spec_reject_enabled() &&
-               ((df2_ != nullptr && df2_active_) || (mtp_head_q4_ != nullptr && mtp_head_split22_));
+               ((df2_ != nullptr && df2_active_) || (!tp2() && mtp_head_q4_ != nullptr && mtp_head_split22_));
     }
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;

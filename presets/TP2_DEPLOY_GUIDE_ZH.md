@@ -1,7 +1,7 @@
-# Shale v0.8.0-tp2（双卡 2× RTX 2080 Ti 22GB NVLink）AI 自动部署与验收指南
+# Shale v0.8.1-tp2（双卡 2× RTX 2080 Ti 22GB NVLink）AI 自动部署与验收指南
 
 > **直接把本文件全文发给你的本地 AI，让它严格按以下 6 步自动配置、重启并跑完验收。**
-> **严禁把旧版单卡 `v0.6` 的 `answer_room: false` + `min_max_tokens: 32768` 或量化版 `PLE-Q4.gguf` 套用到双卡 `v0.8.0-tp2` 上。**
+> **严禁把旧版单卡 `v0.6` 的 `answer_room: false` + `min_max_tokens: 32768` 或量化版 `PLE-Q4.gguf` 套用到双卡 `v0.8.1-tp2` 上。**
 
 ---
 
@@ -11,7 +11,7 @@
 # 仓库与分支（双卡专属轨）
 git clone https://github.com/2954-ly/shale.git
 cd shale
-git checkout v0.8.0-tp2   # 或 exp-v08-tp2-nvlink
+git checkout v0.8.1-tp2   # 或 main / exp-v08-tp2-nvlink
 
 # 编译主引擎（sm_75 图灵架构）
 cmake -S engine -B build-shale-sm75 -G Ninja \
@@ -41,7 +41,8 @@ python3 -c "import jinja2; print(jinja2.__version__)"
    - **`--ple-gguf` 必须优先使用原生 39 GB BF16 PLE（`*-00002-of-00002.gguf`）**；
    - **禁止使用 4-bit 压缩的 `PLE-Q4.gguf`**！PLE 是 Qwen4 20.5B 参数的 N-gram 知识查表（超过全模型一半知识量），且**只放主机内存 `mmap`、不占 1 字节显存**；压成 Q4 会严重损伤代码/3D API 记忆并拖慢 CPU 反量化（仅主机内存 < 48 GB 无法加载 39G 文件时才不得已降级）。
 3. **草稿头（必须开启，否则裸奔只有 ~133 tok/s）**：
-   - **推荐（日常全能 + 1M 长文 + GPU 视觉）**：`--dflash2 /path/to/dflash2 --draft-vocab-file /path/to/qwen4-draft-80512-bilingual.bin --lookup 3 --window 8`
+   - **推荐（日常全能 + 1M 长文 + GPU 视觉 + `T > 0` 无损拒绝采样）**：`--dflash2 /path/to/dflash2 --draft-vocab-file /path/to/qwen4-draft-80512-bilingual.bin --lookup 3 --window 8`
+     - 官方权重仓库：**`RadixArk/Qwen4-35B-A3B-Dflash2`**（仅 `config.json` 2.1 KB + `model.safetensors` 754 MB，可通过 `hf-mirror.com` 或 `huggingface.co` 直下）。
    - **备选（代码峰值 973 tok/s / 最高确定性 QA）**：`--draft-model /path/to/qwen4-mtp-1207-iq3xxs.gguf --draft-vocab-file /path/to/qwen4-draft-80512-bilingual.bin --lookup 3 --window 16`
 4. **Tokenizer**：必须使用官方 `Qwen4-35B-A3B` 的 `tokenizer` 目录（包含 `vocab.json`、`merges.txt`、`tokenizer.json`、`chat_template.jinja`，核对特殊 ID：`eos=248046 <|im_end|>`、`pad=248044`、`<think>=248068`、`</think>=248069`）。
 5. **GPU 视觉权重（可选）**：`mmproj-Qwen4-35B-A3B-Q8_0.gguf`。
@@ -89,7 +90,7 @@ export STRATA_DECODE_BUBBLE_V06=15
 export STRATA_DEC_512K_V06=3
 export STRATA_BF16_GEMV_V06=3
 
-# Shale v0.8 双卡 NVLink TP=2 + DFlash2-Q4 专属开关（全部 0-spill 实测验证）
+# Shale v0.8 / v0.8.1 双卡 NVLink TP=2 + DFlash2-Q4 + GPU T>0 采样专属开关（全部 0-spill 实测验证）
 export STRATA_Q8_OUTPUT_SOA=1
 export STRATA_KQ_SOA=1
 export STRATA_MOE_DET=1
@@ -104,6 +105,8 @@ export STRATA_DCUT=1
 export STRATA_DF2_BREAKER=0
 export STRATA_DCUT_SLOPE_FLOOR=0.03
 export STRATA_TP2_MOE_CTAS=102
+export STRATA_GPU_SAMPLE=1
+export STRATA_TP2_GPU_SAMPLE=1
 
 cd /path/to/shale/terminal
 exec env PYTHONPATH=. python3 -m serve.server \
@@ -187,6 +190,7 @@ exec env PYTHONPATH=. python3 -m serve.server \
 2. **启动日志四连核验**（检查 `serve.log`）：
    - 出现 `mounted external PLE GGUF zero-copy`（且确认指向的是 **39G 原生 BF16 PLE** 而非 `PLE-Q4`）；
    - 出现 `DFlash2 drafter loaded (Q4_0, 5 layers, block=8, ...)`（确认草稿头生效）；
+   - 出现 `Arch 5B STRATA_GPU_SAMPLE=1 GPU T>0 TP=2 sharded-vocab sampler ready`（确认 `v0.8.1-tp2` 双卡 GPU `T > 0` 采样器生效）；
    - 出现 `Shale v0.8 TP=2 active (GPU 0 + GPU 1, NVLink P2P, wire=FP16): GPU0 10240/10240 experts (7.8 GiB), GPU1 10240/10240 experts (7.8 GiB)`（确认全专家 0 换页）；
    - 若开启视觉，出现 `strata-vision: own tower ... loaded in ... s, on the GPU` 且 `/health` 返回 `"images": true`。
 3. **显存核验**：`nvidia-smi` 双卡显存稳态约 **`19–21 GiB / 22 GiB`**（无 OOM、无 CPU 换页）。
