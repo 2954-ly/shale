@@ -935,8 +935,10 @@ protected:
     /// Whether layer il is this engine's: one of [lo_, hi_), or the draft block on the card that ends the model.
     bool runs(int il) const { return il >= lo_ && (il < hi_ || hi_ == n_layer_); }
     size_t card_state_bytes() const { return state_n_ * sizeof(float) + extra_bytes(); }
+public:
     /// Every expert of this engine's layers is in its cache.
     bool all_cached() const { return cached_ == n_moe_ * n_expert_; }
+protected:
     /// Whether card-side MoE routing/execution buffers (d_slots_, no --expert-gpu) are allocated.
     bool card_slots_ready() const {
 #if !defined(STRATA_GPU_METAL)
