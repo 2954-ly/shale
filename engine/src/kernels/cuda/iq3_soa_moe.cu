@@ -2783,7 +2783,7 @@ __device__ __forceinline__ DnRawSub<T> load_dn_raw_sub(
         (void) d_ptr; (void) d_off;
         r.tile = Tile; r.lr64 = lr64; r.sub = sub;
         return r;
-    }
+    } else {
     const auto dv = __ldcs(d_ptr + d_off);
     if constexpr (T == 14) {
         r.tile = Tile; r.lr64 = lr64; r.sub = sub; r.dv = dv;
@@ -2829,6 +2829,7 @@ __device__ __forceinline__ DnRawSub<T> load_dn_raw_sub(
         const uint32_t qh = (uint32_t) ((__ldcs(Tile->qh + lr64) >> (8 * sub)) & 0xFFu);
         const uint32_t sc = (uint32_t) ((__ldcs(Tile->scales + lr64) >> (8 * sub)) & 0xFFu);
         r.aux = qh | (sc << 8);
+    }
     }
     return r;
 }
