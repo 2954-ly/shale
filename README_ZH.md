@@ -89,8 +89,22 @@
   - `export STRATA_POLY_DF2_QUANT=q4_0`、`STRATA_DCUT=1`、`STRATA_DF2_BREAKER=0`（防高熵思考误熔断）、`STRATA_DCUT_SLOPE_FLOOR=0.03`、`STRATA_SUFFIX_CURSOR=0`
   - 以及 `v0.1 → v0.6` 基础 Turing 开关（完整 44 行清单见 [`presets/rtx2080ti-22gb-tp2-nvlink.sh`](./presets/rtx2080ti-22gb-tp2-nvlink.sh) 和 [`presets/README.md`](./presets/README.md)）。
 
-#### 3. 权重组合与真实日常速度预期（诚实口径，不混淆 `T=0.0` 与 `T=0.7`）
-- **推荐黄金组合**：`Qwen4-35B-A3B-v4-Standard-Mixed-Q4_K_M.gguf` + **原生 39G BF16 PLE**（放 NVMe 固态即可，46G 内存由 `qwen4.cpp:2192` 自动走只读 `mmap` 零 OOM；小内存退选 `PLE-Q8_0` 21.8G，**禁用 `PLE-Q4`**）+ **`RadixArk/Qwen4-35B-A3B-Dflash2`**（754 MB，`--window 8`）+ `qwen4-draft-80512-bilingual.bin`。
+#### 3. 全套模型权重精确下载地址（含国内镜像直链，不用满网乱搜）
+
+| 组件 | 推荐文件（大小） | 国内镜像直链（`hf-mirror.com`） | HF 原站 |
+| :--- | :--- | :--- | :--- |
+| **双卡主干模型（首选）** | `Qwen4-35B-A3B-v4-Standard-Mixed-Q4_K_M.gguf` (`19.56 GB`) | https://hf-mirror.com/Yanyun233/Qwen4-35B-A3B-Pi-Agent-v4-Mixed-GGUF/resolve/main/Qwen4-35B-A3B-v4-Standard-Mixed-Q4_K_M.gguf | [HF](https://huggingface.co/Yanyun233/Qwen4-35B-A3B-Pi-Agent-v4-Mixed-GGUF/resolve/main/Qwen4-35B-A3B-v4-Standard-Mixed-Q4_K_M.gguf) |
+| **外置 PLE（首选无损 BF16）** | `Qwen4-35B-A3B-ngram-BF16.gguf` (`39.06 GB`，46G+内存放NVMe零OOM) | https://hf-mirror.com/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/ngram/Qwen4-35B-A3B-ngram-BF16.gguf | [HF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/ngram/Qwen4-35B-A3B-ngram-BF16.gguf) |
+| **外置 PLE（备选小内存 Q8_0）** | `Qwen4-35B-A3B-PLE-Q8_0.gguf` (`21.8 GB`，**禁用 `PLE-Q4`**) | https://hf-mirror.com/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-PLE-Q8_0.gguf | [HF](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-PLE-Q8_0.gguf) |
+| **DFlash2 草稿头（必装）** | `config.json` + `model.safetensors` (`754 MB`) | https://hf-mirror.com/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main/config.json <br> https://hf-mirror.com/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main/model.safetensors | [HF Repo](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) |
+| **备选 MTP W=16 草稿头** | `mtp-Qwen4-35B-A3B-Q4_K.gguf` | https://hf-mirror.com/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf | [HF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf) |
+| **GPU 视觉权重（可选）** | `mmproj-Qwen4-35B-A3B-Q8_0.gguf` (`586 MB`) | https://hf-mirror.com/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-Q8_0.gguf | [HF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-Q8_0.gguf) |
+| **官方 Tokenizer** | `tokenizer.json` / `tokenizer_config.json` / `vocab.json` / `merges.txt` / `chat_template.jinja` | https://hf-mirror.com/Qwen/Qwen4-35B-A3B/tree/main | [HF](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/main) |
+| **80,512 双语草稿词表** | `qwen4-draft-80512-bilingual.bin` | 本地仓库一键生成：`python3 tools/build_draft_vocab.py --tokenizer /path/to/tokenizer --k 80512 --mode bilingual-balanced --wave-align 2176 --out qwen4-draft-80512-bilingual.bin` | — |
+
+*(完整一键 `curl` 下载脚本见 [`presets/TP2_DEPLOY_GUIDE_ZH.md`](./presets/TP2_DEPLOY_GUIDE_ZH.md#2-全套模型与外置权重精确下载地址直接复制即可下载拒绝满网乱搜)。)*
+
+#### 4. 真实日常速度预期（诚实口径，不混淆 `T=0.0` 与 `T=0.7`）
 - **满血双卡（`~84 轮/秒`，NVLink `NV2`）不同任务真实速度区间**：
   - 中文自由聊天 / 高熵长问答（`T=0.7`，接受率 `50%–55%`）：**`250 – 300 tok/s`**
   - 真实中长代码生成（`T=0.7`，接受率 `65%–75%`）：**`350 – 450 tok/s`**（社区实测 `369.5 tok/s`）

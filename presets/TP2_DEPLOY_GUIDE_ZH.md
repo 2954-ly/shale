@@ -34,25 +34,46 @@ python3 -c "import jinja2; print(jinja2.__version__)"
 
 ---
 
-## 2. 模型与外置权重硬性要求（防降智关键）
+## 2. 全套模型与外置权重精确下载地址（直接复制即可下载，拒绝满网乱搜）
 
-1. **主干模型**：`Qwen4-35B-A3B-v4-Standard-Mixed-Q4_K_M.gguf`
-2. **外置 PLE（极其关键，防降智；放 NVMe 固态即可，不会 OOM）**：
-   - **`--ple-gguf` 必须优先使用原生 39 GB BF16 PLE（`*-00002-of-00002.gguf`）**；
-   - **禁止使用 4-bit 压缩的 `PLE-Q4.gguf`**！PLE 是 Qwen4 20.5B 参数的 N-gram 知识查表（超过全模型一半知识量），且**只放主机内存 `mmap`、不占 1 字节显存**；压成 Q4 会严重损伤代码/3D API 记忆并拖慢 CPU 反量化。
-   - **46–48 GB 内存机器能直接挂 39 GB BF16 PLE 吗？可以！** 引擎 `qwen4.cpp:2192` 内置内存保护（当可用内存 `<= 文件大小 + 4 GiB` 时自动跳过 `MADV_WILLNEED` 全量预热，只走只读 `mmap` + Linux Page Cache，实测 0 OOM、0 Swap 死机）；如果内存更小（如 32 GB），次优退路是 **`Qwen4-35B-A3B-PLE-Q8_0.gguf`（21.8 GB）**，也远好于 `PLE-Q4`。
-3. **草稿头（必须开启，否则裸奔只有 ~133 tok/s）**：
-   - **推荐（日常全能 + 1M 长文 + GPU 视觉 + `T > 0` 无损拒绝采样）**：`--dflash2 /path/to/dflash2 --draft-vocab-file /path/to/qwen4-draft-80512-bilingual.bin --lookup 3 --window 8`
-     - 官方权重仓库：**`RadixArk/Qwen4-35B-A3B-Dflash2`**（仅 `config.json` 2.1 KB + `model.safetensors` 754 MB，可通过 `hf-mirror.com` 或 `huggingface.co` 直下）。
-   - **备选（代码峰值 973 tok/s / 最高确定性 QA）**：`--draft-model /path/to/qwen4-mtp-1207-iq3xxs.gguf --draft-vocab-file /path/to/qwen4-draft-80512-bilingual.bin --lookup 3 --window 16`
-4. **Tokenizer**：必须使用官方 `Qwen4-35B-A3B` 的 `tokenizer` 目录（包含 `vocab.json`、`merges.txt`、`tokenizer.json`、`chat_template.jinja`，核对特殊 ID：`eos=248046 <|im_end|>`、`pad=248044`、`<think>=248068`、`</think>=248069`）。
-5. **GPU 视觉权重（可选）**：`mmproj-Qwen4-35B-A3B-Q8_0.gguf`。
+| 组件 | 文件名 / 大小 | 国内镜像直链（`hf-mirror.com`，推荐） | HuggingFace 原站直链 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| **主干模型（主力首选）** | `Qwen4-35B-A3B-v4-Standard-Mixed-Q4_K_M.gguf` (`19.56 GB`) | https://hf-mirror.com/Yanyun233/Qwen4-35B-A3B-Pi-Agent-v4-Mixed-GGUF/resolve/main/Qwen4-35B-A3B-v4-Standard-Mixed-Q4_K_M.gguf | https://huggingface.co/Yanyun233/Qwen4-35B-A3B-Pi-Agent-v4-Mixed-GGUF/resolve/main/Qwen4-35B-A3B-v4-Standard-Mixed-Q4_K_M.gguf | 双卡最强平衡（同仓库另有 `v4.2-Uncensored-Mixed-Q4_K_M.gguf`） |
+| **主干备选（单卡 / 小显存 3-bit）** | `Qwen4-35B-A3B-v4-Standard-Mixed-IQ3_S.gguf` (`15.43 GB`) | https://hf-mirror.com/Yanyun233/Qwen4-35B-A3B-Pi-Agent-v4-Mixed-GGUF/resolve/main/Qwen4-35B-A3B-v4-Standard-Mixed-IQ3_S.gguf | https://huggingface.co/Yanyun233/Qwen4-35B-A3B-Pi-Agent-v4-Mixed-GGUF/resolve/main/Qwen4-35B-A3B-v4-Standard-Mixed-IQ3_S.gguf | 适合单卡 22GB；双卡强烈推荐用上面 `Q4_K_M` |
+| **外置 PLE（首选：原生无损 BF16）** | `Qwen4-35B-A3B-ngram-BF16.gguf` (`39.06 GB`) | https://hf-mirror.com/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/ngram/Qwen4-35B-A3B-ngram-BF16.gguf | https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/ngram/Qwen4-35B-A3B-ngram-BF16.gguf | **防降智核心！** 仅走主机内存 `mmap` 占 0 字节显存；46G+ 内存放 NVMe 由 `qwen4.cpp:2192` 自动保护零 OOM |
+| **外置 PLE（备选：小内存 Q8_0）** | `Qwen4-35B-A3B-PLE-Q8_0.gguf` (`21.8 GB`) | https://hf-mirror.com/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-PLE-Q8_0.gguf | https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-PLE-Q8_0.gguf | 适合 32–48 GB 内存想全锁进 RAM 的机器；**严禁用 11.5G 的 `PLE-Q4.gguf`** |
+| **DFlash2 草稿头（双卡必装）** | `config.json` (`2.1 KB`) + `model.safetensors` (`754 MB`) | https://hf-mirror.com/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main/config.json <br> https://hf-mirror.com/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main/model.safetensors | https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main/config.json <br> https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main/model.safetensors | 放进同一个 `dflash2/` 目录，配 `--dflash2 /path/to/dflash2 --window 8` |
+| **备选草稿头（MTP W=16 代码峰值）** | `mtp-Qwen4-35B-A3B-Q4_K.gguf` | https://hf-mirror.com/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf | https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf | 可替代 DFlash2 跑 `--draft-model ... --window 16` |
+| **GPU 视觉投影权重（可选）** | `mmproj-Qwen4-35B-A3B-Q8_0.gguf` (`586 MB`) | https://hf-mirror.com/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-Q8_0.gguf | https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-Q8_0.gguf | 开启 `"vision": { "gpu": true }` 必配 |
+| **官方 Tokenizer 目录** | `tokenizer.json` / `tokenizer_config.json` / `vocab.json` / `merges.txt` / `chat_template.jinja` | https://hf-mirror.com/Qwen/Qwen4-35B-A3B/tree/main | https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/main | 核对特殊 ID：`eos=248046`、`pad=248044`、`<think>=248068`、`</think>=248069` |
+| **80,512 双语草稿词表** | `qwen4-draft-80512-bilingual.bin` (`~315 KB`) | 本地仓库一键生成（无需外网下载） | 本地仓库一键生成 | `python3 tools/build_draft_vocab.py --tokenizer /path/to/tokenizer --k 80512 --mode bilingual-balanced --wave-align 2176 --out qwen4-draft-80512-bilingual.bin` |
+
+> **一键下载脚本参考（国内镜像 `hf-mirror.com`，支持断点续传）**：
+> ```bash
+> MODELS_DIR="${MODELS_DIR:-$HOME/qwen4/models}"
+> mkdir -p "$MODELS_DIR/dflash2" "$MODELS_DIR/tokenizer"
+> # 主干 Q4_K_M (19.56 GB)
+> curl -fL -C - -o "$MODELS_DIR/Qwen4-35B-A3B-v4-Standard-Mixed-Q4_K_M.gguf" \
+>   "https://hf-mirror.com/Yanyun233/Qwen4-35B-A3B-Pi-Agent-v4-Mixed-GGUF/resolve/main/Qwen4-35B-A3B-v4-Standard-Mixed-Q4_K_M.gguf"
+> # 原生 BF16 PLE (39.06 GB；32G小内存可改下 PLE-Q8_0.gguf 21.8 GB)
+> curl -fL -C - -o "$MODELS_DIR/Qwen4-35B-A3B-ngram-BF16.gguf" \
+>   "https://hf-mirror.com/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/ngram/Qwen4-35B-A3B-ngram-BF16.gguf"
+> # DFlash2 草稿头 (754 MB)
+> curl -fL -C - -o "$MODELS_DIR/dflash2/config.json" "https://hf-mirror.com/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main/config.json"
+> curl -fL -C - -o "$MODELS_DIR/dflash2/model.safetensors" "https://hf-mirror.com/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main/model.safetensors"
+> # GPU 视觉权重 (586 MB，可选)
+> curl -fL -C - -o "$MODELS_DIR/mmproj-Qwen4-35B-A3B-Q8_0.gguf" "https://hf-mirror.com/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-Q8_0.gguf"
+> # 官方 Tokenizer 5 个文件
+> for f in tokenizer.json tokenizer_config.json vocab.json merges.txt chat_template.jinja; do
+>   curl -fL -C - -o "$MODELS_DIR/tokenizer/$f" "https://hf-mirror.com/Qwen/Qwen4-35B-A3B/resolve/main/$f"
+> done
+> ```
 
 ---
 
-## 3. 启动脚本 `start-shale.sh`（必须显式导出全部 `STRATA_*` 环境变量）
+## 3. 启动脚本 `start-shale.sh` 与 JSON `"env"` 环境变量说明
 
-> **重要**：`serve.server` **不会**从 `.json` 读取 `STRATA_*` 环境变量！如果 systemd 直接启动 `python -m serve.server` 而不导出以下变量，图灵 `sm_75` 融合核与 TP=2 DFlash2 加速将无法完全生效，导致速度掉回 ~133 tok/s。
+> **重要**：最新版 [`presets/rtx2080ti-22gb-tp2-nvlink.json`](./rtx2080ti-22gb-tp2-nvlink.json) 已直接在 JSON 内置完整的 `"env": { "STRATA_*": ... }` 块（`serve.server` 启动 `strata-poly` 子进程时会自动注入）。如果你自定义了不含 `"env"` 块的 JSON，则必须在下方启动脚本里显式导出全部 `STRATA_*` 变量，否则图灵 `sm_75` 融合核与 TP=2 DFlash2 加速无法生效，速度会掉回 ~133 tok/s。
 
 ```bash
 #!/usr/bin/env bash

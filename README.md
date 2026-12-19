@@ -51,8 +51,16 @@
 2. **Required Environment Switches** *(`presets/rtx2080ti-22gb-tp2-nvlink.json` now embeds the full `"env"` block directly for `serve.server`; if using a custom JSON without `"env"`, export all `STRATA_*` variables in your launch script!)*:
    - **Critical `v0.8.1-tp2` `T > 0` switches**: `STRATA_GPU_SAMPLE=1`, `STRATA_TP2_GPU_SAMPLE=1`, `STRATA_SPEC_REJECT=1`
    - **Core TP=2 & DFlash2 switches**: `CUDA_DEVICE_ORDER=PCI_BUS_ID`, `STRATA_TP2_HC_SPLIT=1`, `STRATA_TP2_MOE64=1`, `STRATA_GR_UP_512=1`, `STRATA_TP2_AG_SKIP_F32=1`, `STRATA_TP2_MOE_CTAS=102`, `STRATA_POLY_DF2_QUANT=q4_0`, `STRATA_DCUT=1`, `STRATA_DF2_BREAKER=0`, `STRATA_DCUT_SLOPE_FLOOR=0.03`, `STRATA_SUFFIX_CURSOR=0` (plus the `v0.1–v0.6` baseline switches in [`presets/rtx2080ti-22gb-tp2-nvlink.sh`](./presets/rtx2080ti-22gb-tp2-nvlink.sh)).
-3. **Recommended Weights & Real-World Speed Expectations** (`NVLink NV2`, ~84 rounds/s):
-   - **Weights**: `Qwen4-35B-A3B-v4-Standard-Mixed-Q4_K_M.gguf` + native 39 GB BF16 PLE (safe on 46 GB+ RAM via read-only `mmap`, or `PLE-Q8_0` 21.8 GB; avoid `PLE-Q4`) + `RadixArk/Qwen4-35B-A3B-Dflash2` (754 MB, `--window 8`) + `qwen4-draft-80512-bilingual.bin`.
+3. **Exact Verified Model & Asset Download URLs** *(no searching required — mirror: replace `huggingface.co` with `hf-mirror.com`)*:
+   - **Main Model (`Q4_K_M`, 19.56 GB, recommended)**: https://huggingface.co/Yanyun233/Qwen4-35B-A3B-Pi-Agent-v4-Mixed-GGUF/resolve/main/Qwen4-35B-A3B-v4-Standard-Mixed-Q4_K_M.gguf
+   - **Native BF16 PLE (39.06 GB, 0 VRAM, safe on 46 GB+ RAM via `mmap`)**: https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/ngram/Qwen4-35B-A3B-ngram-BF16.gguf
+   - **Fallback `PLE-Q8_0` (21.8 GB, for 32–48 GB RAM; avoid `PLE-Q4`)**: https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-PLE-Q8_0.gguf
+   - **DFlash2 Drafter (754 MB, required for daily TP=2)**: https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2 (`config.json` + `model.safetensors`)
+   - **Optional MTP `W=16` Drafter**: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf
+   - **Optional GPU Vision `mmproj` (586 MB)**: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-Q8_0.gguf
+   - **Official Tokenizer**: https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/main (`tokenizer.json`, `tokenizer_config.json`, `vocab.json`, `merges.txt`, `chat_template.jinja`)
+   - **80,512 Bilingual Draft Vocab**: generated locally via `python3 tools/build_draft_vocab.py --tokenizer /path/to/tokenizer --k 80512 --mode bilingual-balanced --wave-align 2176 --out qwen4-draft-80512-bilingual.bin`
+4. **Real-World Speed Expectations** (`NVLink NV2`, ~84 rounds/s):
    - **Real `T=0.7` Speed Ranges**: High-entropy ZH/chat Q&A (`50–55%` acc): **`250–300 tok/s`** · Long real coding (`65–75%` acc): **`350–450 tok/s`** (community verified `369.5 tok/s`) · `T=0.0` DFlash2 benchmark: **`435–468 tok/s`** · High-accept / `MTP W=16` peak: **`600–973 tok/s`** · `16K` prefill: **`8,200–9,800 tok/s`**.
 
 - **Known Scope**: `--tp 2 --batch N` is not yet implemented for Rank-1 sync; use `v0.6.0` (`--tp 1 --batch 8`) for multi-slot batching.
