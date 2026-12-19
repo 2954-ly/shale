@@ -61,9 +61,11 @@ protected:
                (!draft_head_q4_ && draft_ && opt_.window > 1 && !draft_head_.p && draft_rows() < n_vocab_);
     }
     bool supports_spec_reject() const override {
-        /* SHALE_V081_TP2_GPU_SAMPLE: DFlash2 has full 80K head on Rank 0; MTP splits 40K+40K on TP=2 so guard MTP with !tp2() */
+        /* SHALE_V082_TP2_MAX_SPEED: DFlash2 has full 80K head on Rank 0; TP=2 MTP uses Rank-0 full 80K head (mtp_head_q4_full_) */
         return gpu_sample_.ready && kernels::spec_reject_enabled() &&
-               ((df2_ != nullptr && df2_active_) || (!tp2() && mtp_head_q4_ != nullptr && mtp_head_split22_));
+               ((df2_ != nullptr && df2_active_) ||
+                (mtp_head_q4_ != nullptr && mtp_head_split22_ &&
+                 (!tp2() || !tp_draft_head_split_ || mtp_head_q4_full_ != nullptr)));
     }
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;
@@ -317,6 +319,9 @@ private:
     void* mtp_head_q4_act_ = nullptr;
     int32_t* mtp_dvocab_ = nullptr;
     int mtp_head_rows_ = 0;
+    void* mtp_head_q4_full_ = nullptr;     // TP=2 Rank-0 full 80K Q4 Split-2/2 head for T>0 lossless spec_reject
+    int32_t* mtp_dvocab_full_ = nullptr;   // TP=2 Rank-0 full 80K vocab map
+    int mtp_full_rows_ = 0;
     bool draft_head_q4_ = false;
     bool mtp_head_split22_ = false;
     float theta_scale_ = 0.f, attn_scale_ = 0.f;

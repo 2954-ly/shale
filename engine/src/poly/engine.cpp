@@ -13490,18 +13490,21 @@ void Engine::window(const int32_t* tokens, int t) {
     int tail_mode = 0;
     if (tail_can_graph) {
         /* SHALE_V08_TP2_PHASE4B_W16: lmhead_prune kMaxTok==8, t>8 uses tail_mode=3 (Q8/Q6K m16 + likeliest) inside Tail Graph! */
+        const bool tp2_fast32 = tp2() && do_sample && kernels::tp2_topk32_1pass_enabled() &&
+                                eval_sample_params_.top_k >= 1 && eval_sample_params_.top_k <= 32 &&
+                                tp_vocab_n_ <= 131072;
         if (picks && t <= 8 && lmhead_prune_.ready && output_.scale == 1.0f) tail_mode = 2;
         else if (picks) tail_mode = 3;
-        else if (do_sample && eval_sample_params_.n_pen == 0) tail_mode = 1;
+        else if (do_sample && eval_sample_params_.n_pen == 0) tail_mode = tp2_fast32 ? 5 : 1;
         else if (do_sample && eval_sample_params_.n_pen > 0 &&
                  eval_sample_params_.n_pen <= kernels::kGpuSampleMaxPen &&
-                 kernels::gpu_penalty_v05_enabled()) tail_mode = 4;
+                 kernels::gpu_penalty_v05_enabled()) tail_mode = tp2_fast32 ? 6 : 4;
     }
     if (tail_mode != 0) {
-        if (tail_mode == 1 || tail_mode == 4) {
+        if (tail_mode == 1 || tail_mode == 4 || tail_mode == 5 || tail_mode == 6) {
             kernels::gpu_sample_sm75_set_exec_params(&gpu_sample_, eval_sample_params_);
             sampled_ok_ = true;
-            sampled_penalized_ = (tail_mode == 4);
+            sampled_penalized_ = (tail_mode == 4 || tail_mode == 6);
             sampled_n_ = t;
         }
         const int raw_h_i = raw_h ? 1 : 0;
@@ -13543,6 +13546,12 @@ void Engine::window(const int32_t* tokens, int t) {
                             ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost,
                                                cs(st_)),
                                "logits");
+                        } else if (tp2() && (tail_mode == 5 || tail_mode == 6)) {
+                            /* SHALE_V082_TP2_MAX_SPEED: 2-kernel 1-pass exact Top-32 inside Verify-Tail CUDA Graph */
+                            kernels::gpu_sample_sm75_launch_tp2_topk32_graphed(
+                                &gpu_sample_, wlogits_, tp_vocab_n_, t, st_,
+                                /*with_penalty=*/tail_mode == 6, tp_vocab_lo_,
+                                /*copy_draft_slots=*/tp_rank_ == 0);
                         } else if (tp2()) {
                             kernels::gpu_sample_sm75_launch_tp2_graphed(
                                 &gpu_sample_, wlogits_, tp_vocab_n_, t, st_,
@@ -14073,12 +14082,15 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
     ck(cudaStreamSynchronize(cs(st_)), "draft");
     st_synced_ = true;
     dr_buf_synced_ = true;
-    if (tp2() && tp_rank_ == 1 && !tp_draft_head_split_) {
+    if (tp2() && tp_rank_ == 1 && (!tp_draft_head_split_ || spec_active)) {
         if (i == 0) { ahead_pos_ = pos_; ahead_tok_ = token; }
         if (prob) *prob = 0.f;
         return 0;
     }
-    h_guess_->token = draft_real_id(h_guess_->token);   // compact index -> real token id
+    /* SHALE_V082_TP2_MAX_SPEED: Rank-0 T>0 spec_active uses full 80K head -> map via draft_real_id_full() */
+    h_guess_->token = (tp2() && tp_draft_head_split_ && spec_active)
+                          ? draft_real_id_full(h_guess_->token)
+                          : draft_real_id(h_guess_->token);
     if (i == 0) {
         ahead_pos_ = pos_;
         ahead_tok_ = token;

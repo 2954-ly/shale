@@ -316,6 +316,10 @@ public:
     int32_t draft_real_id(int32_t i) const {
         return draft_ids_.empty() || i < 0 || i >= (int32_t) draft_ids_.size() ? i : draft_ids_[(size_t) i];
     }
+    /* SHALE_V082_TP2_MAX_SPEED: full 80K draft-head index -> real vocab id for TP=2 Rank-0 T>0 spec_reject */
+    int32_t draft_real_id_full(int32_t i) const {
+        return draft_ids_full_.empty() || i < 0 || i >= (int32_t) draft_ids_full_.size() ? i : draft_ids_full_[(size_t) i];
+    }
     int n_embd() const { return n_embd_; }
     int max_context() const { return opt_.max_context; }
     int threads() const { return workers_ ? workers_->threads() : 0; }
@@ -454,6 +458,9 @@ public:
         } else if (gpu_sample_.ready && gpu_sample_.h_draft_spec) {
             *gpu_sample_.h_draft_spec = p;
         }
+        if (tp2_master() && tp_peer_->gpu_sample_.ready && tp_peer_->gpu_sample_.h_draft_spec) {
+            *tp_peer_->gpu_sample_.h_draft_spec = p;
+        }
     }
     void set_block_draft_spec(const BlockDraftSpec& p) {
         if (next_) {
@@ -470,6 +477,12 @@ public:
                 *gpu_sample_.h_draft_spec = kernels::DraftSpecParams{};
             }
             block_draft_spec_ = BlockDraftSpec{};
+        }
+        if (tp2_master()) {
+            if (tp_peer_->gpu_sample_.ready && tp_peer_->gpu_sample_.h_draft_spec) {
+                *tp_peer_->gpu_sample_.h_draft_spec = kernels::DraftSpecParams{};
+            }
+            tp_peer_->block_draft_spec_ = BlockDraftSpec{};
         }
     }
     void eval_sample(const kernels::GpuSampleParams& params) {
@@ -1522,7 +1535,8 @@ protected:
     int dense_soa_repacked_ = 0;
     int q8_dense_soa_repacked_ = 0;
     Dev draft_head_;                 ///< --draft-vocab-file: output_'s selected rows, gathered once (empty: use output_)
-    std::vector<int32_t> draft_ids_;  ///< compact draft-head row -> real token id
+    std::vector<int32_t> draft_ids_;       ///< compact draft-head row -> real token id
+    std::vector<int32_t> draft_ids_full_;  ///< TP=2 Rank-0 full 80K draft-head row -> real token id (T>0 spec)
     int32_t* draft_ids_dev_ = nullptr;///< the same ids on the card, only for gather_rows() at load
     void build_draft_vocab_head();    ///< load: read --draft-vocab-file and gather the rows
     bool draft_ = false;

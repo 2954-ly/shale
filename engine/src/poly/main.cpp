@@ -1020,7 +1020,7 @@ struct Session {
                         for (int32_t from = t; n_d < max_d && req_guesses.wants(n_d); from = d[n_d++]) {
                             if (engine.guesses_at_once()) {
                                 if (n_d == 0) arm_block_spec();
-                            } else if (use_spec_reject && n_d < 8) { // SHALE_V08_TP2_PHASE4B_W16
+                            } else if (use_spec_reject && n_d < strata::kernels::kSpecMaxSlots) { // SHALE_V082_TP2_MAX_SPEED (W=16 all 15 slots!)
                                 strata::kernels::DraftSpecParams dsp{};
                                 dsp.temperature = s.temperature * spec_alpha;
                                 dsp.top_p = s.top_p;

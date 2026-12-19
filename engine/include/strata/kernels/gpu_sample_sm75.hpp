@@ -13,7 +13,7 @@ namespace strata::kernels {
 /// plus the sampled draft token `draft_id` and its probability `draft_prob = q(draft_id)`.
 // SHALE_V081_TP2_GPU_SAMPLE: W=1..16 GPU sampling + TP=2 sharded Top-128 export & host exact merge
 constexpr int kSpecMaxCand      = 64;
-constexpr int kSpecMaxSlots     = 8;
+constexpr int kSpecMaxSlots     = 15;  // SHALE_V082_TP2_MAX_SPEED: W=16 MTP full 15-slot lossless Leviathan spec_reject
 constexpr int kGpuSampleMaxPen  = 4096;
 constexpr int kGpuSampleMaxRows = 16;
 constexpr int kTp2ExportCand    = 128;
@@ -130,6 +130,9 @@ bool gpu_penalty_v05_enabled();
 /// STRATA_TP2_GPU_SAMPLE=1 (default ON on CUDA; set =0 to revert TP=2 T > 0 sampling to legacy CPU path).
 bool tp2_gpu_sample_enabled();
 
+/// STRATA_TP2_TOPK32_1PASS=1 (default ON on CUDA; set =0 to revert TP=2 top_k<=32 fast path to Top-128).
+bool tp2_topk32_1pass_enabled();
+
 /// Allocate tiny (~150-300 KiB) reusable workspace for GPU T > 0 sampling (max_rows <= kGpuSampleMaxRows).
 bool gpu_sample_sm75_init(GpuSampleState* st, int max_rows, bool tp2_mode = false);
 
@@ -156,6 +159,11 @@ bool gpu_sample_sm75_launch_graphed(GpuSampleState* st, float* d_logits, int n_v
 bool gpu_sample_sm75_launch_tp2_graphed(GpuSampleState* st, float* d_logits, int n_vocab_local, int n_rows,
                                         void* stream, bool with_penalty = false, int vocab_lo = 0,
                                         bool copy_draft_slots = false);
+
+/// TP=2 1-pass exact Top-32 graph-capturable fast path (1 <= top_k <= 32, n_vocab_local <= 131072).
+bool gpu_sample_sm75_launch_tp2_topk32_graphed(GpuSampleState* st, float* d_logits, int n_vocab_local, int n_rows,
+                                               void* stream, bool with_penalty = false, int vocab_lo = 0,
+                                               bool copy_draft_slots = false);
 
 /// TP=2 non-graphed shard pass (used for eval(n=1) or when tail graph is disabled).
 bool gpu_sample_sm75_launch_tp2(GpuSampleState* st, float* d_logits, int n_vocab_local, int n_rows,

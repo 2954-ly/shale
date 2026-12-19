@@ -147,6 +147,8 @@ Qwen4::~Qwen4() {
     if (mtp_head_q4_) cudaFree(mtp_head_q4_);
     if (mtp_head_q4_act_) cudaFree(mtp_head_q4_act_);
     if (mtp_dvocab_) cudaFree(mtp_dvocab_);
+    if (mtp_head_q4_full_) cudaFree(mtp_head_q4_full_);
+    if (mtp_dvocab_full_) cudaFree(mtp_dvocab_full_);
 }
 
 void Qwen4::check_draft_block() {
@@ -768,6 +770,44 @@ void Qwen4::load_drafter() {
                          "target output.weight untouched)\n",
                          mtp_head_split22_ ? "Split-2/2" : "Q4_0", mtp_head_rows_, n_vocab_, (unsigned) output_.type,
                          (double) q4_bytes / 1048576.0);
+            /* SHALE_V082_TP2_MAX_SPEED: pack Rank-0 full 80K Q4 Split-2/2 head for TP=2 T>0 lossless W=16 Leviathan spec_reject */
+            static const bool tp2_mtp_spec_env = [] {
+                const char* v = std::getenv("STRATA_TP2_MTP_SPEC");
+                return !(v != nullptr && v[0] != '\0' && std::atoi(v) == 0);
+            }();
+            if (tp2() && tp_rank_ == 0 && tp_draft_head_split_ && mtp_head_split22_ &&
+                tp2_mtp_spec_env && full_rows > n_rows) {
+                const TensorInfo* hsrc = gg_->find("output.weight");
+                if (!hsrc) hsrc = gg_->find("token_embd.weight");
+                if (hsrc) {
+                    const size_t full_q4_bytes = q4_draft_head_split22_bytes(n_embd_, full_rows);
+                    mtp_head_q4_full_ = dmalloc(full_q4_bytes, "TP2 Q4 full draft head (T>0 spec)");
+                    if (!dv_ids.empty()) {
+                        draft_ids_full_ = dv_ids;
+                        mtp_dvocab_full_ = (int32_t*) dmalloc(dv_ids.size() * sizeof(int32_t), "TP2 full draft vocab map");
+                        h2d(mtp_dvocab_full_, dv_ids.data(), dv_ids.size() * sizeof(int32_t));
+                    }
+                    const size_t rb = shale::tp2::quant_row_bytes(hsrc->type, n_embd_);
+                    const uint8_t* raw = gg_->data(*hsrc);
+                    std::vector<uint8_t> h_full((size_t) full_rows * rb);
+                    for (int64_t r = 0; r < full_rows; ++r) {
+                        const int64_t gid = !draft_ids_full_.empty() ? (int64_t) draft_ids_full_[(size_t) r] : r;
+                        std::memcpy(h_full.data() + (size_t) r * rb, raw + (size_t) gid * rb, rb);
+                    }
+                    void* d_tmp = nullptr;
+                    ck(cudaMalloc(&d_tmp, h_full.size()), "TP2 full draft head temp");
+                    h2d(d_tmp, h_full.data(), h_full.size());
+                    q4_draft_head_split22_pack(d_tmp, hsrc->type, n_embd_, (int) full_rows, nullptr, full_rows,
+                                               mtp_head_q4_full_, st_);
+                    ck(cudaStreamSynchronize(cs(st_)), "TP2 full Q4 draft head pack");
+                    cudaFree(d_tmp);
+                    mtp_full_rows_ = (int) full_rows;
+                    std::fprintf(stderr,
+                                 "strata-poly: [tp2] Rank-0 full Split-2/2 MTP spec head ready (%d rows, %.1f MiB; "
+                                 "T=0 keeps 40K+40K split, T>0 unlocks 15-slot lossless Leviathan)\n",
+                                 mtp_full_rows_, (double) full_q4_bytes / 1048576.0);
+                }
+            }
         } else if (mtp_active && output_.p) {
             std::fprintf(stderr, "strata-poly: qwen4: draft head native (STRATA_DRAFT_HEAD_Q4=0)\n");
         }
@@ -5606,23 +5646,28 @@ bool Qwen4::draft_step_picks(int32_t token, int i, Likeliest* out) {
     }
     // Save raw 4-stream residual for next chained draft step (i + 1)
     copy2(r_, own, hc_dim_, nullptr, nullptr, 0, st_);
-    if (tp2() && tp_rank_ == 1 && !tp_draft_head_split_) return true;
+    const bool pass_spec = gpu_sample_.ready && kernels::spec_reject_enabled() &&
+                           gpu_sample_.d_draft_spec && gpu_sample_.h_draft_spec &&
+                           gpu_sample_.d_draft_slots && gpu_sample_.h_draft_spec->temperature > 0.0f;
+    if (tp2() && tp_rank_ == 1 && (!tp_draft_head_split_ || pass_spec)) return true;
     // Final MTP head collapses 4 streams via nextn.hc_head_* then projects via shared output.weight
     gr_read(d_hc_head_, r_, xn_, xq_, nullptr, 1);
     if (mtp_head_q4_) {
         if (mtp_head_split22_) {
             Likeliest* dst = out ? out : h_guess_;
-            const bool pass_spec = gpu_sample_.ready && kernels::spec_reject_enabled() &&
-                                   gpu_sample_.d_draft_spec && gpu_sample_.h_draft_spec &&
-                                   gpu_sample_.d_draft_slots && gpu_sample_.h_draft_spec->temperature > 0.0f;
             if (tp_draft_head_split_ && d_mtp_lse_ && !pass_spec) {
                 q4_draft_head_split22_pick_lse(mtp_head_q4_, xn_, mtp_head_q4_act_, logits_, n_embd_, mtp_head_rows_,
                                                output_.scale, dst, st_, nullptr, nullptr, nullptr, d_mtp_lse_);
             } else {
-                q4_draft_head_split22_pick(mtp_head_q4_, xn_, mtp_head_q4_act_, logits_, n_embd_, mtp_head_rows_,
+                /* SHALE_V082_TP2_MAX_SPEED: Rank-0 full 80K head for T>0 lossless Leviathan */
+                const bool use_full = tp2() && tp_draft_head_split_ && pass_spec && mtp_head_q4_full_ != nullptr;
+                void*    use_head   = use_full ? mtp_head_q4_full_ : mtp_head_q4_;
+                int      use_rows   = use_full ? mtp_full_rows_    : mtp_head_rows_;
+                int32_t* use_dvocab = use_full ? mtp_dvocab_full_  : mtp_dvocab_;
+                q4_draft_head_split22_pick(use_head, xn_, mtp_head_q4_act_, logits_, n_embd_, use_rows,
                                            output_.scale, dst, st_,
                                            pass_spec ? gpu_sample_.d_draft_spec : nullptr,
-                                           pass_spec ? mtp_dvocab_ : nullptr,
+                                           pass_spec ? use_dvocab : nullptr,
                                            pass_spec ? gpu_sample_.d_draft_slots : nullptr);
             }
             return true;

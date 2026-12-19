@@ -662,6 +662,201 @@ gpu_sample_tp2_extract_kernel(const float* __restrict__ cand_val,
     }
 }
 
+// SHALE_V082_TP2_MAX_SPEED: 2-Kernel 1-Pass Exact Top-32 Fast Path (0 B stack / 0 B spill on sm_75).
+// Reads wlogits_ ONCE per verify step into 8 KiB SMEM per CTA (64 CTAs/row, chunk <= 2048 floats,
+// covering n_vocab_local <= 131,072), extracts exact per-CTA Top-K (1 <= K <= 32) via warp-shuffle
+// argmax, then reduces 64*K <= 2048 candidates in 1 CTA directly into Tp2RowExport.
+constexpr int kTopk32Parts    = 64;
+constexpr int kTopk32ChunkCap = 2048;
+
+__global__ void __launch_bounds__(256, 4)
+gpu_sample_tp2_topk32_part_kernel(const float* __restrict__ logits, int n_vocab_local,
+                                  float* __restrict__ cand_val, int32_t* __restrict__ cand_id,
+                                  const GpuSampleExecParams* __restrict__ h_ep,
+                                  int vocab_lo) {
+    const int row  = int(blockIdx.y);
+    const int blk  = int(blockIdx.x);
+    const int tid  = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    __shared__ int s_k;
+    if (tid == 0) {
+        int k = h_ep->top_k;
+        if (k < 1) k = 1;
+        if (k > 32) k = 32;
+        s_k = k;
+    }
+    __syncthreads();
+    const int k_out = s_k;
+
+    const int chunk_sz = (n_vocab_local + kTopk32Parts - 1) / kTopk32Parts;
+    const int lo  = blk * chunk_sz;
+    const int hi  = (lo + chunk_sz < n_vocab_local) ? (lo + chunk_sz) : n_vocab_local;
+    const int len = (hi > lo) ? (hi - lo) : 0;
+
+    __shared__ float   s_buf[kTopk32ChunkCap];
+    __shared__ float   s_wval[8];
+    __shared__ int32_t s_wid[8];
+
+    const float* src = logits + size_t(row) * size_t(n_vocab_local) + size_t(lo);
+    for (int i = tid; i < len; i += 256) {
+        float v = __ldg(src + i);
+        if (!(v > -3.0e38f)) v = -3.0e38f;   // NaN/-Inf safe; keeps every valid slot strictly > -FLT_MAX
+        s_buf[i] = v;
+    }
+    __syncthreads();
+
+    float*   cval_row = cand_val + size_t(row) * kMaxCand;
+    int32_t* cid_row  = cand_id  + size_t(row) * kMaxCand;
+
+    for (int r = 0; r < k_out; ++r) {
+        float   bv = -FLT_MAX;
+        int32_t bi = INT32_MAX;
+        for (int i = tid; i < len; i += 256) {
+            const float v = s_buf[i];
+            if (v > bv || (v == bv && i < bi)) {
+                bv = v;
+                bi = i;
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float   ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) {
+            s_wval[warp] = bv;
+            s_wid[warp]  = bi;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float   wv = (lane < 8) ? s_wval[lane] : -FLT_MAX;
+            int32_t wi = (lane < 8) ? s_wid[lane]  : INT32_MAX;
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                const float   ov = __shfl_xor_sync(0xffffffffu, wv, off);
+                const int32_t oi = __shfl_xor_sync(0xffffffffu, wi, off);
+                if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+            }
+            if (lane == 0) {
+                const int out_pos = blk * k_out + r;
+                if (wi < len && wv > -FLT_MAX) {
+                    cval_row[out_pos] = wv;
+                    cid_row[out_pos]  = vocab_lo + lo + wi;
+                    s_buf[wi] = -FLT_MAX;
+                } else {
+                    cval_row[out_pos] = -FLT_MAX;
+                    cid_row[out_pos]  = INT32_MAX;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void __launch_bounds__(256, 2)
+gpu_sample_tp2_topk32_reduce_kernel(const float* __restrict__ cand_val,
+                                    const int32_t* __restrict__ cand_id,
+                                    int n_vocab_local,
+                                    const GpuSampleExecParams* __restrict__ h_ep,
+                                    Tp2RowExport* __restrict__ out_export) {
+    const int row  = int(blockIdx.y);
+    const int tid  = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    __shared__ int s_k;
+    if (tid == 0) {
+        int k = h_ep->top_k;
+        if (k < 1) k = 1;
+        if (k > 32) k = 32;
+        s_k = k;
+    }
+    __syncthreads();
+    const int k_out = s_k;
+    const int n_in  = kTopk32Parts * k_out;
+    const int out_k = (k_out < n_vocab_local) ? k_out : n_vocab_local;
+
+    __shared__ float   s_val[kMaxCand];
+    __shared__ int32_t s_id[kMaxCand];
+    __shared__ float   s_wval[8];
+    __shared__ int32_t s_wid[8];
+    __shared__ int32_t s_wpos[8];
+
+    const float*   cval_row = cand_val + size_t(row) * kMaxCand;
+    const int32_t* cid_row  = cand_id  + size_t(row) * kMaxCand;
+    for (int i = tid; i < n_in; i += 256) {
+        s_val[i] = cval_row[i];
+        s_id[i]  = cid_row[i];
+    }
+    __syncthreads();
+
+    Tp2RowExport* dst = out_export + row;
+    for (int r = 0; r < out_k; ++r) {
+        float   bv   = -FLT_MAX;
+        int32_t bid  = INT32_MAX;
+        int32_t bpos = -1;
+        for (int i = tid; i < n_in; i += 256) {
+            const float   v  = s_val[i];
+            const int32_t id = s_id[i];
+            if (v > -FLT_MAX && cand_better(v, id, bv, bid)) {
+                bv   = v;
+                bid  = id;
+                bpos = i;
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float   ov   = __shfl_xor_sync(0xffffffffu, bv, off);
+            const int32_t oid  = __shfl_xor_sync(0xffffffffu, bid, off);
+            const int32_t opos = __shfl_xor_sync(0xffffffffu, bpos, off);
+            if (ov > -FLT_MAX && cand_better(ov, oid, bv, bid)) {
+                bv   = ov;
+                bid  = oid;
+                bpos = opos;
+            }
+        }
+        if (lane == 0) {
+            s_wval[warp] = bv;
+            s_wid[warp]  = bid;
+            s_wpos[warp] = bpos;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float   wv   = (lane < 8) ? s_wval[lane] : -FLT_MAX;
+            int32_t wid  = (lane < 8) ? s_wid[lane]  : INT32_MAX;
+            int32_t wpos = (lane < 8) ? s_wpos[lane] : -1;
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                const float   ov   = __shfl_xor_sync(0xffffffffu, wv, off);
+                const int32_t oid  = __shfl_xor_sync(0xffffffffu, wid, off);
+                const int32_t opos = __shfl_xor_sync(0xffffffffu, wpos, off);
+                if (ov > -FLT_MAX && cand_better(ov, oid, wv, wid)) {
+                    wv   = ov;
+                    wid  = oid;
+                    wpos = opos;
+                }
+            }
+            if (lane == 0) {
+                dst->val[r] = wv;
+                dst->id[r]  = wid;
+                if (wpos >= 0 && wpos < n_in) s_val[wpos] = -FLT_MAX;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        dst->count    = out_k;
+        dst->cand_cnt = out_k;
+        dst->max_val  = (out_k > 0) ? dst->val[0] : -FLT_MAX;
+        dst->cutoff   = (out_k > 0) ? dst->val[out_k - 1] : FLT_MAX;
+        dst->sum_exp  = 0.0f;
+    }
+}
+
 }  // namespace
 
 bool gpu_sample_enabled() {
@@ -694,6 +889,15 @@ bool gpu_penalty_v05_enabled() {
 bool tp2_gpu_sample_enabled() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_TP2_GPU_SAMPLE");
+        if (v && v[0] != '\0') return std::atoi(v) != 0;
+        return true;
+    }();
+    return on;
+}
+
+bool tp2_topk32_1pass_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_TP2_TOPK32_1PASS");
         if (v && v[0] != '\0') return std::atoi(v) != 0;
         return true;
     }();
@@ -909,9 +1113,40 @@ bool gpu_sample_sm75_launch_tp2_graphed(GpuSampleState* st, float* d_logits, int
 
     if (cudaMemcpyAsync(st->h_tp2_export, st->d_tp2_export, size_t(n_rows) * sizeof(Tp2RowExport),
                         cudaMemcpyDeviceToHost, cs) != cudaSuccess) return false;
-    if (copy_draft_slots && st->d_draft_slots && st->h_draft_slots) {
+    if (copy_draft_slots && n_rows > 1 && st->d_draft_slots && st->h_draft_slots) {
+        const int n_slots = (n_rows - 1 < kSpecMaxSlots) ? (n_rows - 1) : kSpecMaxSlots;
         if (cudaMemcpyAsync(st->h_draft_slots, st->d_draft_slots,
-                            size_t(kSpecMaxSlots) * sizeof(DraftDistSlot),
+                            size_t(n_slots) * sizeof(DraftDistSlot),
+                            cudaMemcpyDeviceToHost, cs) != cudaSuccess) return false;
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool gpu_sample_sm75_launch_tp2_topk32_graphed(GpuSampleState* st, float* d_logits, int n_vocab_local, int n_rows,
+                                               void* stream, bool with_penalty, int vocab_lo, bool copy_draft_slots) {
+    if (!st || !st->ready || !d_logits || !st->h_exec_params ||
+        !st->d_tp2_export || !st->h_tp2_export ||
+        n_vocab_local <= 0 || n_vocab_local > (kTopk32Parts * kTopk32ChunkCap) ||
+        n_rows <= 0 || n_rows > st->max_rows)
+        return false;
+    const cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    if (with_penalty) {
+        if (!st->h_pen_ids || !st->h_pen_cnt) return false;
+        gpu_sample_penalty_sliding_kernel<<<unsigned(kPenBlocks), 256, 0, cs>>>(
+            d_logits, n_vocab_local, n_rows, st->h_pen_ids, st->h_pen_cnt, st->h_exec_params, vocab_lo);
+    }
+    const dim3 grid_part{static_cast<unsigned>(kTopk32Parts), static_cast<unsigned>(n_rows), 1u};
+    gpu_sample_tp2_topk32_part_kernel<<<grid_part, 256, 0, cs>>>(
+        d_logits, n_vocab_local, st->d_cand_val, st->d_cand_id, st->h_exec_params, vocab_lo);
+    const dim3 grid_row{1u, static_cast<unsigned>(n_rows), 1u};
+    gpu_sample_tp2_topk32_reduce_kernel<<<grid_row, 256, 0, cs>>>(
+        st->d_cand_val, st->d_cand_id, n_vocab_local, st->h_exec_params, st->d_tp2_export);
+    if (cudaMemcpyAsync(st->h_tp2_export, st->d_tp2_export, size_t(n_rows) * sizeof(Tp2RowExport),
+                        cudaMemcpyDeviceToHost, cs) != cudaSuccess) return false;
+    if (copy_draft_slots && n_rows > 1 && st->d_draft_slots && st->h_draft_slots) {
+        const int n_slots = (n_rows - 1 < kSpecMaxSlots) ? (n_rows - 1) : kSpecMaxSlots;
+        if (cudaMemcpyAsync(st->h_draft_slots, st->d_draft_slots,
+                            size_t(n_slots) * sizeof(DraftDistSlot),
                             cudaMemcpyDeviceToHost, cs) != cudaSuccess) return false;
     }
     return cudaGetLastError() == cudaSuccess;
@@ -927,11 +1162,17 @@ bool gpu_sample_sm75_launch_tp2(GpuSampleState* st, float* d_logits, int n_vocab
     const int max_pen = pen_v05 ? kGpuSampleMaxPen : kMaxPen;
     if (params.n_pen > max_pen) return false;
     const cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    const bool fast32 = tp2_topk32_1pass_enabled() &&
+                        params.top_k >= 1 && params.top_k <= 32 &&
+                        n_vocab_local <= (kTopk32Parts * kTopk32ChunkCap);
 
     if (pen_v05 && params.n_pen > 0 && params.pen_ids && params.pen_cnt) {
         gpu_sample_sm75_set_exec_params(st, params);
-        return gpu_sample_sm75_launch_tp2_graphed(st, d_logits, n_vocab_local, n_rows, stream,
-                                                  /*with_penalty=*/true, vocab_lo, copy_draft_slots);
+        return fast32
+            ? gpu_sample_sm75_launch_tp2_topk32_graphed(st, d_logits, n_vocab_local, n_rows, stream,
+                                                        /*with_penalty=*/true, vocab_lo, copy_draft_slots)
+            : gpu_sample_sm75_launch_tp2_graphed(st, d_logits, n_vocab_local, n_rows, stream,
+                                                 /*with_penalty=*/true, vocab_lo, copy_draft_slots);
     }
 
     if (params.n_pen > 0 && params.pen_ids && params.pen_cnt) {
@@ -946,8 +1187,11 @@ bool gpu_sample_sm75_launch_tp2(GpuSampleState* st, float* d_logits, int n_vocab
     }
 
     gpu_sample_sm75_set_exec_params(st, params);
-    return gpu_sample_sm75_launch_tp2_graphed(st, d_logits, n_vocab_local, n_rows, stream,
-                                              /*with_penalty=*/false, vocab_lo, copy_draft_slots);
+    return fast32
+        ? gpu_sample_sm75_launch_tp2_topk32_graphed(st, d_logits, n_vocab_local, n_rows, stream,
+                                                    /*with_penalty=*/false, vocab_lo, copy_draft_slots)
+        : gpu_sample_sm75_launch_tp2_graphed(st, d_logits, n_vocab_local, n_rows, stream,
+                                             /*with_penalty=*/false, vocab_lo, copy_draft_slots);
 }
 
 int gpu_sample_tp2_merge_host(const Tp2RowExport* exp0, const Tp2RowExport* exp1,
