@@ -1,21 +1,36 @@
 #!/usr/bin/env bash
-# Shale v0.8.2 Preset: Dual Modded NVIDIA RTX 2080 Ti 22GB NVLink TP=2 (sm_75, 44 GiB VRAM, stock 250W PL)
-# Target Model: Qwen4-35B-A3B v4-Standard-Mixed-Q6_K (26.15 GiB) + external 39G BF16 PLE + DFlash2-Q4 / MTP-1207
-# Status: HARDWARE-VERIFIED Plan 1 (Lossless Q8_0 KV + 256K VRAM Hot Ring + 1M UVA Cold Zone + GPU Cold-Block Cache)
-# Verified Metrics (HEAD=4f038ad, 0-spill 40/40 persistent MoE, 10240/10240 experts 0-eviction):
-#   - 1M VRAM footprint: GPU0 20,306 MiB / GPU1 19,702 MiB (~2.2 GiB headroom for GPU vision)
-#   - 16K..1M NIAH 3-Needle Recall (Cold 15% / Mid 50% / Hot 85%): 14/14 PASS (3/3 across T=0.0 EVEN & T=0.7 ODD)
-#   - 16K Cold PF / Decode: 8,560.5 tok/s / 271.4-396.9 tok/s (DFlash2-Q4, COMP13 396.9 tok/s; MTP W=16 CODE16K 894.8 tok/s)
-#   - 768K Cold PF / Decode: 6,115.8-6,275.2 tok/s / 215.5-305.3 tok/s
-#   - 1M (1,047,680 tok) Cold PF / Decode: 5,430.6-5,483.9 tok/s (191-193s) / 179.1-260.9 tok/s
+# Shale v0.8.2-tp2 Preset: 2x Modded NVIDIA RTX 2080 Ti 22GB NVLink TP=2 (sm_75, 44 GiB VRAM, stock 250W PL)
+# Model: Qwen4-35B-A3B v4-Standard-Mixed-Q6_K (26.15 GiB, 40/40 persistent 0-spill SoA) + 39G BF16 PLE
+# Strategy: Plan-1 (Lossless q8_0 KV + 256K VRAM Hot Ring + 1M UVA Cold Zone + GPU Cold-Block Cache)
+# Verified Metrics (20.3/19.6 GiB VRAM, ~2.2 GiB headroom for GPU Vision, 10240/10240 experts 0 eviction):
+#   - MTP W=16 CODE16K Peak: 913.6 tok/s (T=0.7, PF 9,138) / 870.2 tok/s (T=0.0)
+#   - DFlash2 W=8 Daily / CODE16K: 396-397 tok/s / 620.5 tok/s
+#   - True 1M Cold PF / Decode: 5,559 / 194 tok/s (14/14 NIAH 3/3, dsh auto-compaction 12/12 PASS)
+# Usage:
+#   DRAFT_MODE=df2 bash presets/dual-gpu-tp2/rtx2080ti-22gb-tp2-v4-q6k-1m.sh  # Daily DFlash2 W=8 (default)
+#   DRAFT_MODE=mtp MTP_SIDECAR=/path/to/mtp-Qwen4-35B-A3B-Q4_K.gguf bash ... # Code peak W=16 (913.6 tok/s)
 set -euo pipefail
 
-SHALE_BIN="${SHALE_BIN:-./build-tp2/strata-poly}"
+SHALE_BIN="${SHALE_BIN:-./build-shale-sm75/strata-poly}"
 MODEL_PATH="${MODEL_PATH:-/path/to/Qwen4-35B-A3B-v4-Standard-Mixed-Q6_K.gguf}"
-PLE_GGUF="${PLE_GGUF:-/path/to/Qwen4-35B-A3B-BF16-PLE-00002-of-00002.gguf}"
+PLE_GGUF="${PLE_GGUF:-/path/to/Qwen4-35B-A3B-ngram-BF16.gguf}"
 DRAFT_VOCAB="${DRAFT_VOCAB:-/path/to/qwen4-draft-80512-bilingual.bin}"
+DRAFT_MODE="${DRAFT_MODE:-df2}"                        # df2 (daily default) | mtp (code peak W=16)
 DFLASH2_DIR="${DFLASH2_DIR:-/path/to/dflash2}"
 MTP_SIDECAR="${MTP_SIDECAR:-}"
+
+if [[ ! -x "${SHALE_BIN}" ]]; then
+  echo "[ERROR] Missing strata-poly binary: ${SHALE_BIN}" >&2
+  exit 1
+fi
+if [[ ! -s "${MODEL_PATH}" ]]; then
+  echo "[ERROR] Missing model GGUF: ${MODEL_PATH} (see MODELS.md for verified HF / hf-mirror URLs)" >&2
+  exit 1
+fi
+if [[ -n "${PLE_GGUF}" && ! -s "${PLE_GGUF}" ]]; then
+  echo "[ERROR] Missing PLE GGUF: ${PLE_GGUF} (see MODELS.md)" >&2
+  exit 1
+fi
 
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export STRATA_PF_I8MMA_TURING=1
@@ -88,12 +103,28 @@ export STRATA_TP2_TOPK32_1PASS=1
 export STRATA_TP2_MTP_SPEC=1
 
 DRAFT_ARGS=()
-if [[ -n "${MTP_SIDECAR}" ]]; then
+if [[ "${DRAFT_MODE}" == "mtp" ]]; then
+  if [[ -z "${MTP_SIDECAR}" || ! -s "${MTP_SIDECAR}" ]]; then
+    echo "[ERROR] Missing external MTP file: ${MTP_SIDECAR:-<unset>} (see MODELS.md for mtp-Qwen4-35B-A3B-Q4_K.gguf)" >&2
+    exit 1
+  fi
   DRAFT_ARGS+=(--draft-model "${MTP_SIDECAR}" --window 16)
-elif [[ -n "${DFLASH2_DIR}" ]]; then
+elif [[ "${DRAFT_MODE}" == "df2" ]]; then
+  if [[ ! -s "${DFLASH2_DIR}/model.safetensors" ]]; then
+    echo "[ERROR] Missing DFlash2 weights in ${DFLASH2_DIR} (see MODELS.md)" >&2
+    exit 1
+  fi
   DRAFT_ARGS+=(--dflash2 "${DFLASH2_DIR}" --window 8)
 else
-  DRAFT_ARGS+=(--window 1)
+  echo "[ERROR] Unsupported DRAFT_MODE=${DRAFT_MODE} (use df2 or mtp)" >&2
+  exit 1
+fi
+
+VOCAB_ARGS=()
+if [[ -s "${DRAFT_VOCAB}" ]]; then
+  VOCAB_ARGS+=(--draft-vocab-file "${DRAFT_VOCAB}")
+else
+  VOCAB_ARGS+=(--draft-vocab 151552)
 fi
 
 PLE_ARGS=()
@@ -114,7 +145,7 @@ exec "${SHALE_BIN}" \
   --lookup 3 \
   --expert-swaps 0 \
   --cpu-share 0 \
-  --draft-vocab-file "${DRAFT_VOCAB}" \
+  "${VOCAB_ARGS[@]}" \
   --temperature 0.7 \
   --top-p 0.9 \
   "${DRAFT_ARGS[@]}" \

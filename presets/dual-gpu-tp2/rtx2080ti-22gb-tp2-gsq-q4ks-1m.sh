@@ -1,19 +1,29 @@
 #!/usr/bin/env bash
-# Shale v0.8.2 Preset: Dual Modded NVIDIA RTX 2080 Ti 22GB NVLink TP=2 (sm_75, 44 GiB VRAM, stock 250W PL)
-# Target Model: ISTA-DASLab Qwen4-35B-A3B-GSQ-RCO-Q4_K_S (20.92 GiB, IQ4_XS 39/40 persistent 0-spill SoA MoE)
-# Status: HARDWARE-VERIFIED Pure-VRAM 1M Context (19.3 / 19.5 GiB VRAM, ~3 GiB headroom for GPU vision)
-# Verified Metrics (160/160 0-spill, bit-exact SOA=1 vs SOA=0):
-#   - 16K Cold PF Peak: 9,906.9 tok/s (DFlash2-Q4) / 9,835.5 tok/s (Built-in blk.40 MTP W=16)
-#   - Peak Code Decode (Built-in blk.40 MTP W=16, no sidecar needed): 962.4 tok/s
-#   - All-Round COMP13 / COMP6 (DFlash2-Q4 ALPHA=1.00): 443.8 / 452.7 tok/s
-#   - True 1M (1,047,808 tok) Full-VRAM q8_0 PF: 6,122.4 tok/s (0 eviction)
+# Shale v0.8.2-tp2 Preset: 2x Modded NVIDIA RTX 2080 Ti 22GB NVLink TP=2 (sm_75, 44 GiB VRAM, stock 250W PL)
+# Model: ISTA-DASLab Qwen4-35B-A3B-GSQ-RCO-Q4_K_S (20.92 GiB, 39/40 IQ4_XS 0-spill SoA MoE, BUILT-IN blk.40 MTP!)
+# Verified Metrics (Pure-VRAM 1M 19.3/19.5 GiB, 0 eviction):
+#   - Built-in blk.40 MTP W=16 CODE16K Peak (NO external MTP needed!): 958.8 tok/s (T=0.7, PF 9,847) / 941.9 (T=0.0)
+#   - DFlash2 W=8 Daily / CODE16K: 432-444 tok/s / 697.9 tok/s
+#   - True 1M Full-VRAM Cold PF / Decode: 6,107 / 272 tok/s
+# Usage:
+#   DRAFT_MODE=df2 bash presets/dual-gpu-tp2/rtx2080ti-22gb-tp2-gsq-q4ks-1m.sh  # Daily DFlash2 W=8 (default)
+#   DRAFT_MODE=mtp bash presets/dual-gpu-tp2/rtx2080ti-22gb-tp2-gsq-q4ks-1m.sh  # Built-in blk.40 MTP W=16 peak
 set -euo pipefail
 
-SHALE_BIN="${SHALE_BIN:-./build-tp2/strata-poly}"
+SHALE_BIN="${SHALE_BIN:-./build-shale-sm75/strata-poly}"
 MODEL_PATH="${MODEL_PATH:-/path/to/Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf}"
 DRAFT_VOCAB="${DRAFT_VOCAB:-/path/to/qwen4-draft-80512-bilingual.bin}"
-DFLASH2_DIR="${DFLASH2_DIR:-/path/to/dflash2}"     # Set empty to use built-in blk.40 MTP W=16 (962 tok/s peak code)
-USE_BUILTIN_MTP="${USE_BUILTIN_MTP:-0}"
+DRAFT_MODE="${DRAFT_MODE:-df2}"                        # df2 (DFlash2 W=8) | mtp (built-in blk.40 W=16)
+DFLASH2_DIR="${DFLASH2_DIR:-/path/to/dflash2}"
+
+if [[ ! -x "${SHALE_BIN}" ]]; then
+  echo "[ERROR] Missing strata-poly binary: ${SHALE_BIN}" >&2
+  exit 1
+fi
+if [[ ! -s "${MODEL_PATH}" ]]; then
+  echo "[ERROR] Missing model GGUF: ${MODEL_PATH} (see MODELS.md; also ensure shard 00002 symlink -> ngram-BF16.gguf exists in same dir)" >&2
+  exit 1
+fi
 
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export STRATA_PF_I8MMA_TURING=1
@@ -86,10 +96,25 @@ export STRATA_TP2_TOPK32_1PASS=1
 export STRATA_TP2_MTP_SPEC=1
 
 DRAFT_ARGS=()
-if [[ "${USE_BUILTIN_MTP}" == "1" || -z "${DFLASH2_DIR}" ]]; then
+if [[ "${DRAFT_MODE}" == "mtp" ]]; then
+  # Uses built-in blk.40 MTP inside GSQ-RCO-Q4_K_S (NO --draft-model needed!)
   DRAFT_ARGS+=(--window 16)
-else
+elif [[ "${DRAFT_MODE}" == "df2" ]]; then
+  if [[ ! -s "${DFLASH2_DIR}/model.safetensors" ]]; then
+    echo "[ERROR] Missing DFlash2 weights in ${DFLASH2_DIR} (see MODELS.md, or set DRAFT_MODE=mtp to use built-in MTP)" >&2
+    exit 1
+  fi
   DRAFT_ARGS+=(--dflash2 "${DFLASH2_DIR}" --window 8)
+else
+  echo "[ERROR] Unsupported DRAFT_MODE=${DRAFT_MODE} (use df2 or mtp)" >&2
+  exit 1
+fi
+
+VOCAB_ARGS=()
+if [[ -s "${DRAFT_VOCAB}" ]]; then
+  VOCAB_ARGS+=(--draft-vocab-file "${DRAFT_VOCAB}")
+else
+  VOCAB_ARGS+=(--draft-vocab 151552)
 fi
 
 exec "${SHALE_BIN}" \
@@ -103,7 +128,7 @@ exec "${SHALE_BIN}" \
   --lookup 3 \
   --expert-swaps 0 \
   --cpu-share 0 \
-  --draft-vocab-file "${DRAFT_VOCAB}" \
+  "${VOCAB_ARGS[@]}" \
   --temperature 0.7 \
   --top-p 0.9 \
   "${DRAFT_ARGS[@]}" \

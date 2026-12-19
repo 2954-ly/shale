@@ -1,40 +1,54 @@
 # Shale — High-Performance Local LLM Engine for NVIDIA Turing (`sm_75`) RTX 2080 Ti 22GB
 
-> **Version & Track Notice (Please pick the edition matching your GPU setup)**:
-> - **Single-GPU Users (1× RTX 2080 Ti 22GB) → Stay on `v0.6.0` (`Single-GPU Edition`)**: `v0.8.0-tp2` is specifically a **Dual-GPU NVLink TP=2** release. **The Single-GPU track remains on `v0.6.0`** (`v0.8.0-tp2` preserves `--tp 1` zero-regression compatibility, but adds no single-GPU-only features; use `v0.6.0` if you need `--batch 8` concurrency).
-> - **Dual-GPU Users (2× RTX 2080 Ti 22GB + NVLink) → Use `v0.8.0-tp2` (`Dual-GPU NVLink TP=2 Edition`)**: True NVLink P2P tensor parallelism, 44 GB full-VRAM `Q4_K_M`, and true 1M context with zero host offload.
+**English** · [简体中文](./README_ZH.md) · [Model & BF16 Table Manifest (`MODELS.md`)](./MODELS.md) · [Speed Reproduction (`BENCHMARK_REPRO_GUIDE.md`)](./BENCHMARK_REPRO_GUIDE.md) · [AI Agent Setup (`AGENTS.md`)](./AGENTS.md) · [Presets (`presets/`)](./presets/README.md)
+
+> **📌 Quick Track Routing (Read Before Downloading)**
+> - **🟢 Single-GPU (1× RTX 2080 Ti 22GB) → Use `v0.6.1-single-gpu` (branch `single-gpu`)**: Latest single-GPU stable hotfix, **ONLY adapted for `GSQ-RCO IQ3_XXS`** (no other quants adapted), with deterministic `T=0` decoding, `max_tokens <= 2048` compaction exemption, and `--batch 8` concurrency.
+> - **🔵 Dual-GPU NVLink (2× RTX 2080 Ti 22GB + NVLink) → Use `v0.8.2-tp2` (branch `main`)**: Unified 0-spill binary supporting **all 3 verified models** (`v4-Q4_K_M` peak **`996.9 tok/s`**, `GSQ-RCO-Q4_K_S` 39/40 `IQ4_XS` built-in MTP **`958.8 tok/s`**, `v4-Q6_K` Plan-1 6-bit 1M **`913.6 tok/s`**) with true 1M context and co-resident CUDA GPU vision.
+> - **⚠️ Do NOT download a separate MTP file for `GSQ-RCO` models (`IQ3_XXS` / `Q4_K_S`)!** Their `blk.40` MTP draft weights are **already built into the main GGUF** (do NOT pass `--draft-model`). `qwen4-draft-80512-bilingual.bin` is a 315 KB locally generated draft vocabulary table, NOT an MTP model. See **[`MODELS.md`](./MODELS.md)**.
+> - **🤖 Deploying with an AI Agent?** Point Claude Code / Cursor / Codex / `dsh` to **[`AGENTS.md`](./AGENTS.md)** and **[`presets/models.json`](./presets/models.json)** directly (do NOT run upstream PolyStrata's `START-HERE.bat` or `docs/AI_SETUP.md`).
 
 ---
 
-## Edition Matrix: Single-GPU (`v0.6.0`) vs Dual-GPU (`v0.8.0-tp2`)
+## Edition Matrix: Single-GPU (`v0.6.1`) vs Dual-GPU (`v0.8.2-tp2`)
 
-| Dimension | 🟢 **Single-GPU: `Shale v0.6.0`** | 🔵 **Dual-GPU: `Shale v0.8.0-tp2`** |
+| Dimension | 🟢 **Single-GPU: `v0.6.1-single-gpu`** | 🔵 **Dual-GPU: `v0.8.2-tp2`** |
 | :--- | :--- | :--- |
-| **Target Hardware** | **1× RTX 2080 Ti 22GB** (`sm_75`) | **2× RTX 2080 Ti 22GB + NVLink NV2** (44 GB) |
-| **Branch / Tag** | `exp-v05-decode-sm75` · `v0.6.0-single-gpu` | `exp-v08-tp2-nvlink` · `v0.8.0-tp2` (`08f81ff09`) |
-| **Release Status** | **Latest Single-GPU Stable (unchanged in v0.8)** | **Latest Dual-GPU Sealed (Stock 250W · 100% 0-Spill)** |
-| **Primary Model** | `Qwen4-35B-A3B` (`IQ3_XXS`) | `Qwen4-35B-A3B` (**`v4-Standard-Mixed-Q4_K_M`**, 4-bit) |
-| **16K Cold Prefill** | `5,954.6 tok/s` | **`9,800.8 tok/s`** (`W=16`: `9,604.3` / `64K`: `8,975.1`) |
-| **Peak Code Decode** | `583.8 tok/s` (`W=8`) | **`973.4 tok/s`** (`W=16 MTP`, single-task burst `700.7`) |
-| **Daily Comprehensive** | `266 – 345 tok/s` | **`435 – 468 tok/s`** (`DFlash2-Q4`, 20 tasks in 8.5s) |
-| **Max Context Tested** | **`510K`** Hybrid RAM (`3,987.8 PF / 188.0 DEC`) | **True `1M` (`1,048,192`) Full-VRAM 0-Swap** (`6,156.3 PF / 268.8 DEC`) |
-| **Batch Concurrency** | ✅ `--batch 8` (`413.4 tok/s` agg, `3.29×`) | ⚠️ `--tp 2` is single-stream only (`--batch 0`) |
-| **Quality & Stability** | `63K` KLD `100% Top-1` · 352K 3-Needle 3/3 | Final IQ20 **`19/20 PASS`** (`0 anomalies`) · `62K→5K` **`PASS_CLEAN`** |
-| **Preset / Launch** | `presets/rtx2080ti-22gb-mod.json` (`--tp 1`) | `--tp 2 --kv q8_0 --vram-pool --prompt-batch 4096` |
+| **Target Hardware** | **1× RTX 2080 Ti 22GB** (`sm_75`) | **2× RTX 2080 Ti 22GB + NVLink NV2** (44 GB, stock 250W) |
+| **Branch / Tag** | **`single-gpu`** · **`v0.6.1-single-gpu`** | **`main`** · **`v0.8.2-tp2`** |
+| **Adapted Model(s)** | **`GSQ-RCO IQ3_XXS` ONLY** (built-in `blk.40` MTP) | **3 verified models**: `v4-Q4_K_M` / `GSQ-RCO-Q4_K_S` / `v4-Q6_K` |
+| **Preset Folder** | [`presets/single-gpu/`](./presets/single-gpu/) | [`presets/dual-gpu-tp2/`](./presets/dual-gpu-tp2/) |
+| **16K Cold Prefill** | `5,954.6 tok/s` | **`8,355 – 9,847 tok/s`** |
+| **Peak Decode (`MTP W=16`)** | `583.8 tok/s` (`W=8`) | **`996.9`** (`v4-Q4_K_M`) / **`958.8`** (`GSQ-Q4_K_S`) / **`913.6`** (`v4-Q6_K`) |
+| **Daily Decode (`DFlash2 W=8`)** | `266 – 345 tok/s` | **`396 – 452 tok/s`** (`294 – 349 tok/s` E2E on 75K AIME reasoning) |
+| **True 1M Context (`q8_0`)** | **`510K`** UVA hybrid (`3,988 PF / 188 DEC`) | `Q4_K_M 6138/254` · `GSQ 6107/272` · `Q6_K 5559/194` |
+| **GPU Vision (`strata-vision`)** | Keep `gpu: false` on 22GB single-GPU | ✅ Co-resident `gpu: true` (`0.53–0.71 s`, use `--vram-reserve-mib 1536`) |
+
+See **[`BENCHMARK_REPRO_GUIDE.md`](./BENCHMARK_REPRO_GUIDE.md)** for full speed reproduction commands and troubleshooting.
 
 ---
 
-## 🟢 Single-GPU Track: `Shale v0.6.0` (1× RTX 2080 Ti 22GB)
-- Remains the recommended stable release for single-card 22GB users.
-- Highlights: `5,955 tok/s` 16K cold prefill, `583.8 tok/s` code peak, `510K` hybrid long-context (`3,988 PF / 188 DEC`), `B=8` concurrent aggregate `413.4 tok/s`, and `min_max_tokens: 32768` anti-truncation.
+## Quick Start
 
-## 🔵 Dual-GPU NVLink Track: `Shale v0.8.0-tp2` (2× RTX 2080 Ti 22GB NVLink)
-- Built specifically for dual 2080 Ti 22GB with NVLink NV2 (stock 250W, zero overclocking, 100% 0-spill on all new/modified kernels).
-- Highlights:
-  - **True NVLink P2P TP=2**: custom LL-AllReduce, lock-free DualSpin coordinator, 0-SM async 3-way prefill overlap, true `PB=4096`.
-  - **0-Spill Turing Kernels**: register-butterfly `Q8_0 IMMA.8816` (`M5..16`), 4-warp low-reg `Q6_K IMMA` (`M2..16`), bit-shift single-read `M16 BF16 Split-K`, load-time `BF16→Q8_0 SoA GR`.
-  - **Pure `Q4_K_M` Numbers**: `9,800.8 tok/s` 16K prefill, `973.4 tok/s` peak decode (`SHA16=a048525e58ee3635`), `435–468 tok/s` daily comprehensive, **True 1M (`1,048,192 tok`) Full-VRAM `q8_0` at `6,156.3 PF (170.3s) / 268.8 DEC` (`20.0/19.4 GB`, `58–61°C`)**, `19/20` IQ20 PASS, and DeepSeek Harness `62K→5K` auto-compaction **`PASS_CLEAN`**.
-- **Known Scope**: `--tp 2 --batch N` is not yet implemented for Rank-1 sync; use `v0.6.0` (`--tp 1 --batch 8`) for multi-slot batching.
+1. **Build (`sm_75` Turing)**:
+   ```bash
+   git clone https://github.com/2954-ly/shale.git && cd shale
+   # Single-GPU: git checkout single-gpu
+   # Dual-GPU:   git checkout v0.8.2-tp2
+   cmake -S engine -B build-shale-sm75 -G Ninja \
+     -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="75-real" \
+     -DSTRATA_GEOMETRY=flash_next -DSTRATA_ENABLE_CUDA=ON
+   cmake --build build-shale-sm75 --target strata-poly -j "$(nproc)"
+   ```
+2. **Download Models, BF16 Table & Build Draft Vocab**: Follow **[`MODELS.md`](./MODELS.md)** (verified direct HuggingFace + `hf-mirror.com` URLs for all models and the 39.06 GB BF16 N-gram/PLE table) or parse **[`presets/models.json`](./presets/models.json)**.
+3. **Launch Server**: Use [`presets/single-gpu/`](./presets/single-gpu/) or [`presets/dual-gpu-tp2/`](./presets/dual-gpu-tp2/) (full `STRATA_*` env blocks are embedded directly inside every JSON preset). Step-by-step dual-GPU guide: [`presets/TP2_DEPLOY_GUIDE_ZH.md`](./presets/TP2_DEPLOY_GUIDE_ZH.md).
+
+---
+
+## Loop-Guard Defaults & Client Vision Sync
+
+- **Loop Guards (All Opt-In, OFF by Default)**: `terminal/serve/server.py` provides all 4 loop guards (`reasoning_loop_recovery`, `reasoning_plan_loop_recovery`, `content_loop_recovery`, `tool_loop_guard`) and every preset defaults all 4 to `false` so native model behavior is untouched unless you explicitly opt in via JSON.
+- **Client Vision Config (DeepSeek Harness `dsh`)**: Enabling `"vision": { "gpu": true }` on the server is not enough on its own — your client model profile MUST also declare `input: ["text", "image"]` (plus `contextWindow: 1048576`, `maxTokens: 131072` on TP=2) so `read_image` is not rejected locally with `MODEL_DOES_NOT_SUPPORT_IMAGES`.
 
 ## Credits
-Built on the open-source **PolyStrata / Strata** engine architecture.
+Built on the open-source **PolyStrata / Strata** engine architecture. Upstream multi-language READMEs are archived under `docs/upstream_readmes/`.

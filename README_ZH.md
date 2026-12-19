@@ -1,60 +1,84 @@
 # Shale（页岩）— 面向 NVIDIA Turing (`sm_75`) RTX 2080 Ti 22GB 的极速本地大模型引擎
 
-> **版本路线声明（请按你的显卡数量对号入座）**：
-> - **单卡用户（1× RTX 2080 Ti 22GB）请使用 `v0.6.0`（单卡稳定版）**：本仓库 `v0.8.0-tp2` 为**双卡 NVLink TP=2 专属大版本**，**单卡端仍维持在 `v0.6.0` 未改动**（`v0.8.0-tp2` 仅保证 `--tp 1` 零回退兼容，未新增单卡专属加速，且单卡 `--batch 8` 多并发请继续使用 `v0.6.0`）。
-> - **双卡用户（2× RTX 2080 Ti 22GB + NVLink）请使用 `v0.8.0-tp2`（双卡 NVLink 版）**：真 P2P 张量并行、44 GB 全显存跑高精 `Q4_K_M` 与真 1M 上下文。
+**简体中文** · [English](./README.md) · [模型与 BF16 表格直链 (`MODELS.md`)](./MODELS.md) · [复测速度说明 (`BENCHMARK_REPRO_GUIDE.md`)](./BENCHMARK_REPRO_GUIDE.md) · [AI 自动部署入口 (`AGENTS.md`)](./AGENTS.md) · [预设目录 (`presets/`)](./presets/README.md)
+
+> **📌 先选版本线，再下模型（30 秒避坑）**
+> - **🟢 单卡用户（1× RTX 2080 Ti 22GB）→ 使用 `v0.6.1-single-gpu`（分支 `single-gpu`）**：单卡稳定热修版，**仅适配 `GSQ-RCO IQ3_XXS`**（未适配其他量化），含 `T=0` 逐字节确定性修复、`dsh` 自动压缩 `min_max_tokens` 豁免与 `--batch 8` 多并发。
+> - **🔵 双卡用户（2× RTX 2080 Ti 22GB + NVLink）→ 使用 `v0.8.2-tp2`（分支 `main`）**：统一 0-Spill 引擎二进制通吃 **3 大实测模型**（`v4-Q4_K_M` 峰值 **`996.9 tok/s`**、`GSQ-RCO-Q4_K_S` 39/40 `IQ4_XS` 内置 MTP **`958.8 tok/s`**、`v4-Q6_K` Plan-1 6-bit 1M **`913.6 tok/s`**），全部支持真 1M 上下文与 GPU 视觉同驻。
+> - **⚠️ 别再给 `GSQ-RCO`（单卡 `IQ3_XXS` / 双卡 `Q4_K_S`）单独下 MTP！** 它们的 **`blk.40` MTP 权重已内置在主 GGUF 中**，不要传 `--draft-model`；`qwen4-draft-80512-bilingual.bin` 只是本地生成的 315 KB 草稿词表，不是 MTP 模型。详见 **[`MODELS.md`](./MODELS.md)**。
+> - **🤖 用 AI 帮你自动部署？** 直接让你的 Claude Code / Cursor / Codex / `dsh` 先读根目录 **[`AGENTS.md`](./AGENTS.md)** 与 **[`presets/models.json`](./presets/models.json)**（切勿运行上游 PolyStrata 的 `START-HERE.bat` / `docs/AI_SETUP.md`）。
 
 ---
 
-## 版本矩阵：单卡版 vs 双卡版（一目了然）
+## 一、双轨版本矩阵（按显卡数量对号入座）
 
-| 维度 | 🟢 **单卡版：`Shale v0.6.0`** | 🔵 **双卡版：`Shale v0.8.0-tp2`** |
+| 维度 | 🟢 **单卡稳定轨：`v0.6.1-single-gpu`** | 🔵 **双卡 NVLink 轨：`v0.8.2-tp2`** |
 | :--- | :--- | :--- |
-| **适用硬件** | **1× RTX 2080 Ti 22GB** (`sm_75`) | **2× RTX 2080 Ti 22GB + NVLink NV2** (44 GB) |
-| **对应分支 / Tag** | 分支 `exp-v05-decode-sm75` · Tag `v0.6.0-single-gpu` | 分支 `exp-v08-tp2-nvlink` · Tag `v0.8.0-tp2` (`08f81ff09`) |
-| **当前状态** | **单卡最新稳定版（未随 v0.8 变更）** | **双卡最新封板版（默频 250W · 100% 0-Spill）** |
-| **主力推荐模型** | `Qwen4-35B-A3B` (`IQ3_XXS`) | `Qwen4-35B-A3B` (**`v4-Standard-Mixed-Q4_K_M`**, 4-bit) |
-| **16K 冷预填充** | `5,954.6 tok/s` | **`9,800.8 tok/s`** (`W=16`: `9,604.3` / `64K`: `8,975.1`) |
-| **代码峰值解码** | `583.8 tok/s` (`W=8`) | **`973.4 tok/s`** (`W=16 MTP`, 单题爆发 `700.7`) |
-| **日常综合解码** | `266 – 345 tok/s` | **`435 – 468 tok/s`** (`DFlash2-Q4`, 20 题 8.5s 跑完) |
-| **极限长上下文** | **`510K`** 混合内存 (`3,987.8 PF / 188.0 DEC`) | **真 `1M` (`1,048,192`) 全显存 0 换页** (`6,156.3 PF / 268.8 DEC`, `20G/卡`) |
-| **多并发 (`--batch`)** | ✅ 支持 `--batch 8`（聚合 `413.4 tok/s`, `3.29×`） | ⚠️ `--tp 2` 仅限单流极速（`--batch 0`），暂不支持并发槽位 |
-| **质量与稳定性** | `63K` KLD `100% Top-1` · 352K 3 针 NIAH 3/3 | 20 题终检 **`19/20 PASS`** (`0 异常`) · 62K→5K 自动压缩 **`PASS_CLEAN`** |
-| **推荐预设 / 启动** | `presets/rtx2080ti-22gb-mod.json` (`--tp 1`) | `--tp 2 --kv q8_0 --vram-pool --prompt-batch 4096` |
+| **适用硬件** | **1× RTX 2080 Ti 22GB** (`sm_75`) | **2× RTX 2080 Ti 22GB + NVLink NV2** (44 GB，默频 250W) |
+| **对应分支 / Tag** | **`single-gpu`** · **`v0.6.1-single-gpu`** | **`main`** · **`v0.8.2-tp2`** |
+| **已适配模型** | **`GSQ-RCO IQ3_XXS`（仅此 1 个** · 内置 `blk.40` MTP） | **统一二进制通吃 3 模型**：`v4-Q4_K_M` / `GSQ-RCO-Q4_K_S` / `v4-Q6_K` |
+| **预设目录** | [`presets/single-gpu/`](./presets/single-gpu/) | [`presets/dual-gpu-tp2/`](./presets/dual-gpu-tp2/)（含 3 套完整预设） |
+| **16K 冷预填充** | `5,954.6 tok/s` | **`8,355 – 9,847 tok/s`** |
+| **峰值解码 (`MTP W=16`)** | `583.8 tok/s` (`W=8`) | **`996.9`** (`v4-Q4_K_M`) / **`958.8`** (`GSQ-Q4_K_S` 内置) / **`913.6`** (`v4-Q6_K`) |
+| **日常解码 (`DFlash2 W=8`)** | `266 – 345 tok/s` | 综合 **`396 – 452 tok/s`**（AIME 75K 长思考 E2E **`294 – 349 tok/s`**） |
+| **真 1M 长上下文 (`q8_0`)** | **`510K`** UVA 混合（`3,988 PF / 188 DEC`） | **真 `1M` (`1,048K`)**：`Q4_K_M 6138/254` · `GSQ 6107/272` · `Q6_K 5559/194` |
+| **GPU 视觉 (`strata-vision`)** | 保持 `gpu: false`（22G 单卡留给 256K 热环） | ✅ 全系同驻 `gpu: true`（`0.53–0.71 s` 识图，需 `--vram-reserve-mib 1536`） |
+
+> 完整复测命令、16K→1M 实测阶梯与掉速排查清单见 **[`BENCHMARK_REPRO_GUIDE.md`](./BENCHMARK_REPRO_GUIDE.md)**。
 
 ---
 
-## 🟢 单卡版：`Shale v0.6.0`（1× RTX 2080 Ti 22GB）
+## 二、快速上手（3 步跑通）
 
-> **说明**：单卡版本自 `v0.6.0` 封板后保持稳定，未在 `v0.8.0-tp2` 中进行单卡功能更新。单卡玩家直接拉取 `v0.6.0-single-gpu` 即可获得最稳定的单卡体验与 `--batch 8` 多并发支持。
+### 1. 编译（Linux + CUDA 12.x，`sm_75`）
 
-### 单卡实测核心数据（`IQ3_XXS` + `512K` 混合上下文）
-- **16K 冷预填充**：`5,954.6 tok/s`（2.75 秒读完 16K）
-- **单流解码**：`CODE_16K` 峰值 `583.8 tok/s` · `CODE_EDIT` `574.4 tok/s` · 中文长写 `288.6 tok/s`
-- **510K 长文阶梯**：`16K 5,495/262` · `128K 5,021/290` · `256K 4,660/210` · `510K 3,988/188`
-- **多并发聚合 (`--batch 8`)**：`413.4 tok/s`（相对单流 `3.29×`，数学 8/8 全对）
-- **防客户端截断**：内置 `min_max_tokens: 32768` 配置，彻底解决前端默认 4K/8K 截断
+```bash
+git clone https://github.com/2954-ly/shale.git
+cd shale
+# 单卡切换：git checkout single-gpu
+# 双卡保持 main 或：git checkout v0.8.2-tp2
+
+cmake -S engine -B build-shale-sm75 -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES="75-real" \
+  -DSTRATA_GEOMETRY=flash_next \
+  -DSTRATA_ENABLE_CUDA=ON
+cmake --build build-shale-sm75 --target strata-poly -j "$(nproc)"
+```
+
+双卡如需 GPU 视觉，再编 `strata-vision`（~15 秒）：
+```bash
+cmake -S terminal/tools/vision -B build-vision -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_VISION_CUDA=ON \
+  -DCMAKE_CUDA_ARCHITECTURES="75-real"
+cmake --build build-vision --target strata-vision -j "$(nproc)"
+```
+
+### 2. 下载模型、BF16 表格与生成草稿词表
+所有已验证的 HuggingFace 与国内 `hf-mirror.com` **文件直链**（含 `39.06 GB` BF16 表格 `Qwen4-35B-A3B-ngram-BF16.gguf`、3 个双卡模型、单卡 `IQ3_XXS`、草稿器、视觉权重、5 个 Tokenizer 文件）与一键 `curl` 脚本全部集中在 **[`MODELS.md`](./MODELS.md)**（AI 可直接解析 **[`presets/models.json`](./presets/models.json)**）。
+
+### 3. 启动服务与复测速度
+- **单卡 22GB**：使用 [`presets/single-gpu/rtx2080ti-22gb-iq3xxs.json`](./presets/single-gpu/rtx2080ti-22gb-iq3xxs.json)（已内嵌 `STRATA_*` 环境变量）。
+- **双卡 2×22GB NVLink**：按模型选用 [`presets/dual-gpu-tp2/`](./presets/dual-gpu-tp2/) 下对应 `.json`/`.sh` 与 **[`presets/TP2_DEPLOY_GUIDE_ZH.md`](./presets/TP2_DEPLOY_GUIDE_ZH.md)**。
 
 ---
 
-## 🔵 双卡版：`Shale v0.8.0-tp2`（2× RTX 2080 Ti 22GB NVLink）
+## 三、防循环开关策略与客户端视觉必配项
 
-> **说明**：专为 **2× 2080 Ti 22GB + NVLink**（44 GB 总显存，默频 250W 零超频）打造的真张量并行版本，主打 **4-bit 高精度 `Q4_K_M` + 真 1M 全显存零换页 + 全新增核 100% 0-Spill**。
-
-### 双卡核心特性（相比 `v0.6.0` 新增）
-1. **真 NVLink P2P TP=2 通信层**：自研低延迟 `LL-AllReduce` + 无锁 `DualSpin` 双卡协调器 + 0-SM 异步 NVLink 三路重叠预填充 + 真 `PB=4096` 块对齐。
-2. **全套 0-Spill Turing 算子栈**：零 `sw_a` 寄存器蝶形 `Q8_0 IMMA.8816` (`M5..16`)、4-Warp 低寄存器 `Q6_K IMMA` (`M2..16`, ~57r)、位运算单读 `M16 BF16 Split-K GEMV`、加载期 `BF16 → Q8_0 SoA GR`。
-3. **双投机模式自由切换**：
-   - **峰值模式 (`MTP W=16`)**：解锁 `W=1..16` 验证窗口与 128 槽 LPT 去重 MoE，峰值 **`973.4 tok/s`**，20 题质检 **`19/20 PASS`**；
-   - **日常模式 (`DFlash2-Q4`)**：Rank-0 独占块并行草稿器（0 NVLink 草稿通信）+ TP=2 专属 D-cut 调优（`slope=0.03`），日常综合 **`435–468 tok/s`**，1M 解码 **`268.8 tok/s`**。
-4. **真 1M 全显存长上下文与长会话稳定性**：
-   - `16K → 1M (1,048,192 tok)` 预热零污染实测（0 前缀复用真冷 PF）：`16K 8,985 / 336` · `64K 8,975 / 309` · `128K 8,643 / 286` · `256K 8,074 / 340` · `512K 7,304 / 229` · **`1M 6,156.3 PF (170.3s) / 268.8 DEC`**（`20.0G / 19.4G` 显存，`58–61°C`，0 换页）。
-   - **DeepSeek Harness 62K → 5K 自动压缩**：强触前缀复用与 GDN 状态回滚，热/冷对照 **100% `PASS_CLEAN`**（`rep8=0.021`，0 工具死循环）。
-
-### 双卡已知边界（诚实标注）
-- 当前 `--tp 2` 专注单流极限性能，连续批处理 `--tp 2 --batch N` 尚未接通 Rank-1 同步；需要多并发服务请使用单卡 `v0.6.0`（`--tp 1 --batch 8`）。
+1. **所有防循环护栏均已内置提供，且全部默认关闭（按需在 JSON 中开启）**：
+   - `terminal/serve/server.py` 完整提供文字/思考防循环与工具调用防循环 4 项开关，全部预设默认关闭（不干预原生输出）：
+     ```json
+     "reasoning_loop_recovery": false,
+     "reasoning_plan_loop_recovery": false,
+     "content_loop_recovery": false,
+     "tool_loop_guard": false
+     ```
+   - 如在超长 Agent 会话中遇到复读或工具卡死，无需重编，直接在 JSON 中按需改为 `"reasoning_loop_recovery": "recover"` / `"tool_loop_guard": true` 即可启用。
+2. **DeepSeek Harness (`dsh`) 客户端必配视觉字段**：
+   - 仅在服务端配置 `"vision": { "gpu": true }` 不足以让 `dsh` 发图；还必须在客户端模型配置里显式声明 **`input: [text, image]`**（否则调用 `read_image` 会报 `MODEL_DOES_NOT_SUPPORT_IMAGES`），并把双卡 `contextWindow` 设为 `1048576`、`maxTokens` 设为 `131072`。
 
 ---
 
 ## 致谢
-基于开源 **PolyStrata / Strata** 引擎架构深度定制，感谢上游与开源社区贡献。
+基于开源 **PolyStrata / Strata** 引擎架构面向 NVIDIA Turing (`sm_75`) 深度定制。上游多语言原始 README 已归档至 `docs/upstream_readmes/`。
