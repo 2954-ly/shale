@@ -3505,8 +3505,13 @@ void Engine::fill_expert_cache() {
         while (tj < taken.size() && taken[tj].il == il) ++tj;
         const size_t n_in_layer = tj - ti;
         const bool layer_full = (n_in_layer == (size_t) n_expert_);
-        const bool want_gu_soa = d_soa_tmp && layer_full && !L.mixed() && kernels::moe_soa_type_supported((int) L.gu_type);
-        const bool want_d_soa  = d_soa_tmp && layer_full && kernels::moe_soa_type_supported((int) L.d_type);
+        // SHALE_V082_FIX_B1_SOA_FALLBACK: only repack MoE SoA when INT8 TC prefill is active OR legacy iq3_soa_dequant_f16 supports the shape/type
+        const bool gu_deq_ok = Mmq::int8((int) L.gu_type, n_embd_) ||
+                               (!tp2() && (int) L.gu_type != 14 && (int) L.gu_type != 8 && (int) L.gu_type != 23);
+        const bool d_deq_ok  = Mmq::int8((int) L.d_type, n_ff_exp_) ||
+                               (!tp2() && (int) L.d_type != 14 && (int) L.d_type != 8 && (int) L.d_type != 23);
+        const bool want_gu_soa = d_soa_tmp && layer_full && !L.mixed() && kernels::moe_soa_type_supported((int) L.gu_type) && gu_deq_ok;
+        const bool want_d_soa  = d_soa_tmp && layer_full && kernels::moe_soa_type_supported((int) L.d_type) && d_deq_ok;
 
         // Assign contiguous slots for this layer
         uint8_t* const layer_base = exp_ + exp_at_;
@@ -10432,10 +10437,11 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             }
             return false;
         };
+        // SHALE_V082_FIX_B1_SOA_FALLBACK: FP16-out bit (|8) requires Mmq::int8() path; never pass soa_mode=8/9/10 to cuBLAS fallback!
         const bool gu_f16 = (m14 & 2) && n_cpu == 0 && n_round == 0 && !guard && !opt_.dump &&
-                            fused && !L.mixed() && rc > 0 && k128_moe_ok(gt, gu_soa_mode, n_embd_);
+                            fused && !L.mixed() && rc > 0 && Mmq::int8(gt, n_embd_) && k128_moe_ok(gt, gu_soa_mode, n_embd_);
         const bool dx_f16 = (m14 & 1) && n_cpu == 0 && n_round == 0 && !guard && !opt_.dump &&
-                            n >= 16 && (n_embd_ % 4) == 0 && rc > 0 && k128_moe_ok(dt, d_soa_mode, ff);
+                            n >= 16 && (n_embd_ % 4) == 0 && rc > 0 && Mmq::int8(dt, ff) && k128_moe_ok(dt, d_soa_mode, ff);
         dx_is_f16 = dx_f16;
         const int gu_soa_eff = gu_f16 ? (gu_soa_mode | 8) : gu_soa_mode;
         const int d_soa_eff  = dx_f16 ? (d_soa_mode  | 8) : d_soa_mode;
