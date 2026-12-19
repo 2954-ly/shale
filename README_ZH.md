@@ -5,6 +5,7 @@
 > **📌 先选版本线，再下模型（30 秒避坑）**
 > - **🟢 单卡用户（1× RTX 2080 Ti 22GB）→ 使用 `v0.6.1-single-gpu`（分支 `single-gpu`）**：单卡稳定热修版，**仅适配 `GSQ-RCO IQ3_XXS`**（未适配其他量化），含 `T=0` 逐字节确定性修复、`dsh` 自动压缩 `min_max_tokens` 豁免与 `--batch 8` 多并发。
 > - **🔵 双卡用户（2× RTX 2080 Ti 22GB + NVLink）→ 使用 `v0.8.2-tp2`（分支 `main`）**：统一 0-Spill 引擎二进制通吃 **3 大实测模型**（`v4-Q4_K_M` 峰值 **`996.9 tok/s`**、`GSQ-RCO-Q4_K_S` 39/40 `IQ4_XS` 内置 MTP **`958.8 tok/s`**、`v4-Q6_K` Plan-1 6-bit 1M **`913.6 tok/s`**），全部支持真 1M 上下文与 GPU 视觉同驻。
+> - **⚡ 草稿器选型提示（峰值 vs 日常）**：**极限峰值速度（`913–997 tok/s`）是在 `MTP W=16` 下测得**；**日常编码、多任务与长程干活仍推荐预设默认的 `DFlash2 W=8`**（综合 `396–452 tok/s`，吞吐更稳、回退开销更低、干活更轻松）。切换方法见 **[`BENCHMARK_REPRO_GUIDE.md`](./BENCHMARK_REPRO_GUIDE.md)**。
 > - **⚠️ 别再给 `GSQ-RCO`（单卡 `IQ3_XXS` / 双卡 `Q4_K_S`）单独下 MTP！** 它们的 **`blk.40` MTP 权重已内置在主 GGUF 中**，不要传 `--draft-model`；`qwen4-draft-80512-bilingual.bin` 只是本地生成的 315 KB 草稿词表，不是 MTP 模型。详见 **[`MODELS.md`](./MODELS.md)**。
 > - **🤖 用 AI 帮你自动部署？** 直接让你的 Claude Code / Cursor / Codex / `dsh` 先读根目录 **[`AGENTS.md`](./AGENTS.md)** 与 **[`presets/models.json`](./presets/models.json)**（切勿运行上游 PolyStrata 的 `START-HERE.bat` / `docs/AI_SETUP.md`）。
 
