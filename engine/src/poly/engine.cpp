@@ -10458,9 +10458,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             }
             return false;
         };
-        // SHALE_V082_FIX_B1_SOA_FALLBACK: FP16-out bit (|8) requires Mmq::int8() path; never pass soa_mode=8/9/10 to cuBLAS fallback!
+        // SHALE_V082_FIX_B1_SOA_FALLBACK + SHALE_V082_FIX_IQ4XS_GUF16: FP16-out bit (|8) requires Mmq::int8() path; keep IQ4_XS(23) Gate+Up in FP32 to prevent -inf/inf=NaN in SwiGLU!
         const bool gu_f16 = (m14 & 2) && n_cpu == 0 && n_round == 0 && !guard && !opt_.dump &&
-                            fused && !L.mixed() && rc > 0 && Mmq::int8(gt, n_embd_) && k128_moe_ok(gt, gu_soa_mode, n_embd_);
+                            fused && !L.mixed() && rc > 0 && gt != 23 && Mmq::int8(gt, n_embd_) && k128_moe_ok(gt, gu_soa_mode, n_embd_);
         const bool dx_f16 = (m14 & 1) && n_cpu == 0 && n_round == 0 && !guard && !opt_.dump &&
                             n >= 16 && (n_embd_ % 4) == 0 && rc > 0 && Mmq::int8(dt, ff) && k128_moe_ok(dt, d_soa_mode, ff);
         dx_is_f16 = dx_f16;
