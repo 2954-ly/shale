@@ -6566,7 +6566,8 @@ static int pf_m14_opt_mask_local() {
 #else
     static const int mask = [] {
         const char* v = std::getenv("STRATA_PF_M14_OPT");
-        if (v == nullptr || v[0] == '\0') return 7;   // bit0=moe_dx_f16, bit1=moe_gu_f16, bit2=qsa_union_m14_dual_kv
+        // SHALE_V082_FIX_M14_DEFAULT5: default 5 (dx_f16 + qsa_m14 ON, gu_f16 OFF) prevents unclamped FP16 Gate -inf/inf=NaN across Q3_K/Q4_K/IQ4_XS
+        if (v == nullptr || v[0] == '\0') return 5;   // bit0=moe_dx_f16, bit1=moe_gu_f16(opt-in), bit2=qsa_union_m14_dual_kv
         const int x = std::atoi(v);
         return x <= 0 ? 0 : x;
     }();
