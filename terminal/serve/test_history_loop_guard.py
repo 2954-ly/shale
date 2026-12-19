@@ -177,11 +177,23 @@ class ResponseToolGuard(unittest.TestCase):
         svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"),
                       model_name="qwen4-test")
         svc.answer_room = False
+        svc.tool_loop_guard = True
         return svc
 
     def chat_run(self, svc, msgs, max_new=2000):
         ids, thinking, limit = svc.prepare(msgs, TOOLS, {}, max_new)
         return list(svc.run(ids, thinking, TOOLS, limit, {}, threading.Event()))
+
+    def test_tool_loop_guard_defaults_off(self):
+        tok = ByteTokenizer()
+        call = ("<tool_call>\n<function=bash>\n<parameter=command>\ncat /tmp/a.txt\n</parameter>\n"
+                "</function>\n</tool_call>")
+        svc = self.service(["Need to read again.</think>\n\n" + call, "unused"])
+        svc.tool_loop_guard = False
+        events = self.chat_run(svc, toxic_history(3))
+        calls = [x for kind, x in events if kind == "event" and x.kind == "tool_call"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(svc.engine.turns, 1)
 
     def test_duplicate_call_is_not_sent_and_one_guard_retry_answers(self):
         tok = ByteTokenizer()
@@ -304,6 +316,7 @@ class ResponseToolGuardHTTP(unittest.TestCase):
         engine = MockEngine(self.tok, scripts, max_context=100000)
         svc = Service(engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), model_name="qwen4-test")
         svc.answer_room = False
+        svc.tool_loop_guard = True
         self.httpd = serve(svc, port=0)
         body = {"model": "m", "messages": self.openai_history(toxic_history(3)),
                 "tools": [{"type": "function", "function": t} for t in TOOLS],
