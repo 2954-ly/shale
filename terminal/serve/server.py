@@ -4952,6 +4952,7 @@ class Service:
         self.reasoning_loop_recovery = False
         self.reasoning_plan_loop_recovery = False        # opt-in: catch a short planning loop and ask for the next action
         self.content_loop_recovery = False               # opt-in: stop an answer that repeats a planning loop
+        self.tool_loop_guard = False                     # opt-in: suppress/retry repeated identical tool calls
         self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
@@ -7532,7 +7533,7 @@ class Service:
         # whole-call retry below.  The history sanitiser itself is family-independent.
         guard = getattr(self._history_guard, "info", None) or {}
         self._history_guard.info = None
-        guard_enabled = bool(guard.get("tool_loop_detected")) and self.family in (None, "qwen4") \
+        guard_enabled = self.tool_loop_guard and bool(guard.get("tool_loop_detected")) and self.family in (None, "qwen4") \
             and self.call_format == "function"
         guard_seen = set(guard.get("executed_signatures") or ())
         guard_retries = 0
@@ -10974,6 +10975,7 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         raise ValueError(f"\"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", not {loops!r}")
     plan_loops = flag("reasoning_plan_loop_recovery")   # opt-in: short planning loops are wrapped up to ask for action
     content_loops = flag("content_loop_recovery")       # opt-in: an answer that repeats a planning loop is stopped early
+    tool_loop_guard = flag("tool_loop_guard")           # opt-in: suppress/retry repeated identical tool calls
     try:
         timeout = float(cfg.get("before_load_timeout_s") or BEFORE_LOAD_TIMEOUT_S)
     except (TypeError, ValueError):
@@ -11004,6 +11006,7 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "reasoning_loop_recovery": loops,
         "reasoning_plan_loop_recovery": plan_loops,
         "content_loop_recovery": content_loops,
+        "tool_loop_guard": tool_loop_guard,
         "idle_unload_s": over["idle_unload_s"] if "idle_unload_s" in over else
         number("idle_unload_s", float, "a number of seconds"),
         "min_free_vram_mib": over["min_free_vram_mib"] if "min_free_vram_mib" in over else
@@ -11726,6 +11729,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if not isinstance(content_loops, bool):
         raise SystemExit(f"[strata] config \"content_loop_recovery\" must be true or false, not {content_loops!r}")
     svc.content_loop_recovery = content_loops
+    tool_loop_guard = cfg.get("tool_loop_guard", False)  # opt-in: suppress/retry repeated identical tool calls
+    if not isinstance(tool_loop_guard, bool):
+        raise SystemExit(f"[strata] config \"tool_loop_guard\" must be true or false, not {tool_loop_guard!r}")
+    svc.tool_loop_guard = tool_loop_guard
     if content_loops:
         print("[strata] content-loop guard: on (an answer that only repeats a plan is stopped early; "
               "content_loop_recovery)", flush=True)
