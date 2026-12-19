@@ -834,7 +834,8 @@ struct Session {
         std::vector<int32_t> pen_ids_buf, pen_cnt_buf;
         std::unordered_map<int32_t, int> pen_seen;
         auto arm_gpu_sample = [&](int n_rows, int n_draft_slots = 0, const int32_t* win_toks = nullptr) -> bool {
-            if (!card_sample || n_rows < 1 || n_rows > 8) return false;
+            /* SHALE_V081_TP2_GPU_SAMPLE: unlock W=1..16 (DFlash2 W=8 & MTP W=16) */
+            if (!card_sample || n_rows < 1 || n_rows > strata::kernels::kGpuSampleMaxRows) return false;
             if (has_penalty && n_rows > 1 && (!gpu_pen_v05 || !win_toks)) return false;   // exact per-row sliding history fallback
             strata::kernels::GpuSampleParams gp{};
             gp.temperature = s.temperature;
@@ -846,9 +847,10 @@ struct Session {
             gp.penalty_present = s.penalty_present;
             for (int i = 0; i < n_rows; ++i) gp.u[i] = next_u();
             if (use_spec_reject && n_draft_slots > 0) {
-                for (int i = 0; i < n_draft_slots; ++i) gp.u_acc[i] = next_u();
+                const int ns = std::min(n_draft_slots, strata::kernels::kSpecMaxSlots);
+                for (int i = 0; i < ns; ++i) gp.u_acc[i] = next_u();
                 gp.draft_slots = engine.draft_slots();
-                gp.n_draft_slots = n_draft_slots;
+                gp.n_draft_slots = ns;
             }
             if (has_penalty) {
                 const size_t H = history.size();
@@ -887,6 +889,24 @@ struct Session {
             return true;
         };
         if (max_new > 0) {
+            // Deterministic window sizing for greedy (T=0) and explicit STRATA_GUESS_FIXED=1 / STRATA_SPEC_FIXED=1:
+            // isolate policy + guesses per request and freeze wall-clock cost updates so identical prompts always
+            // traverse the exact same verification window sequence (avoiding GPU batch-width 1-2 ULP argmax flips).
+            // Set STRATA_T0_FIXED=0 or STRATA_GUESS_FIXED=0 to revert T=0 to live wall-clock adaptation.
+            static const bool t0_fixed_on = [] {
+                const char* v = std::getenv("STRATA_T0_FIXED");
+                return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
+            }();
+            const int guess_ov = Guesses::fixed_env_override();
+            const bool fixed_det = (guess_ov == 1) || (guess_ov != 0 && Sampler::greedy(s) && t0_fixed_on);
+            strata::spec::DraftPolicy det_policy(most);
+            Guesses det_guesses;
+            if (fixed_det) {
+                if (!det_policy.fixed()) det_policy.set_fixed_costs(nullptr, 0);
+                det_guesses.set_fixed(true);
+            }
+            strata::spec::DraftPolicy& req_policy = fixed_det ? det_policy : policy;
+            Guesses& req_guesses = fixed_det ? det_guesses : guesses;
             int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
             float dp[strata::spec::DraftPolicy::kMaxT];
             const int block_window = (engine.guesses_at_once() || Guesses::dyn_window_enabled()) ? most : kBlockWindow;
@@ -924,18 +944,18 @@ struct Session {
                 // block guesses, each guess from the one before, while a guess more pays (Guesses).
                 const bool blocks =
                     use_df2 && engine.drafts() && room && !suffix_fast_bypass &&
-                    !(k == widest - 1 && policy.lookup_rate(match) >= 0.9);
-                const bool ask = guesses.begin(blocks, policy, engine.guesses_at_once());
+                    !(k == widest - 1 && req_policy.lookup_rate(match) >= 0.9);
+                const bool ask = req_guesses.begin(blocks, req_policy, engine.guesses_at_once());
                 // the round's time, as the policy counts it: a window of `in` tokens wrote n of them
                 const auto count = [&](int in, int n, bool fused = false) {
-                    return guesses.end(in, n, ms_since(round), engine.took_record(), fused);
+                    return req_guesses.end(in, n, ms_since(round), engine.took_record(), fused);
                 };
                 const bool have_prefetched =
                     prefetched_draft && prefetched_anchor == t && prefetched_pos == engine.pos() && engine.fused_draft_ready();
                 prefetched_draft = false;
-                strata::spec::DraftPolicy::Pick use = policy.choose(1, k, match);
-                if (suffix_fast_bypass && (!use.lookup || (cursor_hit && use.t < policy.fit(k + 1)))) {
-                    const int t_fit = policy.fit(k + 1);
+                strata::spec::DraftPolicy::Pick use = req_policy.choose(1, k, match);
+                if (suffix_fast_bypass && (!use.lookup || (cursor_hit && use.t < req_policy.fit(k + 1)))) {
+                    const int t_fit = req_policy.fit(k + 1);
                     if (t_fit > 1) {
                         use.lookup = true;
                         use.t = t_fit;
@@ -970,7 +990,7 @@ struct Session {
                     if (use_dcut && max_d > 0) {
                         double ask_ms = 0.0;
                         int avail = 0;
-                        if (have_prefetched && guesses.has_ask_ms()) {
+                        if (have_prefetched && req_guesses.has_ask_ms()) {
                             avail = std::min(max_d, engine.block_drafts());
                             for (int i = 0; i < avail; ++i) {
                                 d[i] = engine.block_token(i);
@@ -987,17 +1007,17 @@ struct Session {
                                 dp[i] = engine.block_prob(i);
                             }
                         }
-                        n_d = guesses.choose_block(dp, avail, ask_ms);
+                        n_d = req_guesses.choose_block(dp, avail, ask_ms);
                         dcut_sent = n_d;
-                    } else if (have_prefetched && guesses.has_ask_ms()) {
+                    } else if (have_prefetched && req_guesses.has_ask_ms()) {
                         const int avail = std::min(max_d, engine.block_drafts());
-                        for (int i = 0; i < avail && guesses.wants(n_d); ++i) {
+                        for (int i = 0; i < avail && req_guesses.wants(n_d); ++i) {
                             d[n_d] = engine.block_token(i);
-                            if (!guesses.takes(n_d, engine.block_prob(i), 0.0)) break;
+                            if (!req_guesses.takes(n_d, engine.block_prob(i), 0.0)) break;
                             ++n_d;
                         }
                     } else {
-                        for (int32_t from = t; n_d < max_d && guesses.wants(n_d); from = d[n_d++]) {
+                        for (int32_t from = t; n_d < max_d && req_guesses.wants(n_d); from = d[n_d++]) {
                             if (engine.guesses_at_once()) {
                                 if (n_d == 0) arm_block_spec();
                             } else if (use_spec_reject && n_d < 8) { // SHALE_V08_TP2_PHASE4B_W16
@@ -1016,11 +1036,11 @@ struct Session {
                             const Clock::time_point asked_at = Clock::now();
                             d[n_d] = engine.draft(from, n_d, &p);
                             dp[n_d] = p;
-                            if (!guesses.takes(n_d, p, ms_since(asked_at))) break;
+                            if (!req_guesses.takes(n_d, p, ms_since(asked_at))) break;
                         }
-                        if (Guesses::dyn_window_enabled() && n_d > 0) guesses.record_seq(dp, n_d);
+                        if (Guesses::dyn_window_enabled() && n_d > 0) req_guesses.record_seq(dp, n_d);
                     }
-                    use = policy.choose(1 + n_d, k, match);
+                    use = req_policy.choose(1 + n_d, k, match);
                 }
                 if (use.t == 1) {
                     engine.clear_fused_draft();
@@ -1031,7 +1051,7 @@ struct Session {
                     t = card_picks ? engine.picked(0)
                                    : (engine.has_sampled(0) ? engine.sampled(0)
                                                             : pick(engine.logits(), engine.sampled_penalized()));
-                    policy.observe(false, 1, 0, 0, count(1, 1));
+                    req_policy.observe(false, 1, 0, 0, count(1, 1));
                     kept.checkpoint_tail();
                     continue;
                 }
@@ -1081,9 +1101,9 @@ struct Session {
                     }
                 }
                 if (!use.lookup && ((use_dcut && dcut_sent > 0) || (Guesses::dyn_window_enabled() && use.t > 1)))
-                    guesses.observe_block(use.t - 1, right);
-                policy.observe(use.lookup, use.t, right, match,
-                               count(use.t, right + 1, engine.fused_draft_ready()));
+                    req_guesses.observe_block(use.t - 1, right);
+                req_policy.observe(use.lookup, use.t, right, match,
+                                   count(use.t, right + 1, engine.fused_draft_ready()));
                 if (!more) break;
                 kept.checkpoint_tail();
                 if (engine.fused_draft_ready()) {

@@ -4852,7 +4852,7 @@ class Service:
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
         self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
-        self.min_max_tokens = 0                       # opt-in floor for client max_tokens >= 256 (0: off; prevents 4K/8K client truncation)
+        self.min_max_tokens = 0                       # opt-in floor for client max_tokens > 2048 (0: off; skips probes/compaction summaries)
         self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
         self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction is rendered with its conversation's tools
         self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
@@ -7051,10 +7051,10 @@ class Service:
         room = ctx - CTX_SLACK - len(ids)
         fit = self.fit_max_tokens or self.drop_oldest
         if (self.min_max_tokens > 0 and max_new is not None
-                and 256 <= max_new < self.min_max_tokens and room > max_new):
+                and 2048 < max_new < self.min_max_tokens and room > max_new):
             raised = min(self.min_max_tokens, room)
             print(f"[strata] max_tokens {max_new} raised to {raised} (min_max_tokens={self.min_max_tokens}; "
-                  "prevents client default truncation on thinking/code outputs)", flush=True)
+                  "skips explicit small caps <= 2048 such as probes/compaction summaries)", flush=True)
             max_new = raised
         if max_new is None or max_new <= 0 or (fit and room < 1):
             if room < 1:
@@ -11560,7 +11560,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     mmt = cfg.get("min_max_tokens")
     svc.min_max_tokens = int(mmt) if isinstance(mmt, int) and not isinstance(mmt, bool) and mmt > 0 else 0
     if svc.min_max_tokens > 0:
-        print(f"[strata] min_max_tokens: {svc.min_max_tokens} (client requests with max_tokens >= 256 are raised to at least this floor)", flush=True)
+        print(f"[strata] min_max_tokens: {svc.min_max_tokens} (client requests with max_tokens > 2048 are raised to at least this floor; <= 2048 untouched)", flush=True)
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
         icfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
