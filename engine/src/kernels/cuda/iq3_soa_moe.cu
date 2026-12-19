@@ -783,11 +783,139 @@ template <> struct SoaTraits<12> {
     static constexpr bool kHasGrid = false;
     __device__ __forceinline__ static const uint4* grid_src4() { return nullptr; }
 };
+// ---- SHALE_V082_Q6K_Q80_SOA_MOE: Q6_K (T=14) & Q8_0 (T=8) pure-ALU 0-SMEM-codebook dp4a helpers ----
+__device__ __forceinline__ int q6k_sub32(uint32_t v) {
+    return (int) (((v | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+}
+
+__device__ __forceinline__ void subblock_dp4a_q6k_m1(
+    uint4 ql, uint2 qh, const int (&xv)[8], int& s_lo, int& s_hi) {
+    int lo = 0, hi = 0;
+    lo = soa_dp4a(q6k_sub32((ql.x & 0x0F0F0F0Fu)        | ((qh.x << 4) & 0x30303030u)), xv[0], lo);
+    lo = soa_dp4a(q6k_sub32(((ql.x >> 4) & 0x0F0F0F0Fu) | ((qh.x << 2) & 0x30303030u)), xv[1], lo);
+    lo = soa_dp4a(q6k_sub32((ql.y & 0x0F0F0F0Fu)        | ( qh.x       & 0x30303030u)), xv[2], lo);
+    lo = soa_dp4a(q6k_sub32(((ql.y >> 4) & 0x0F0F0F0Fu) | ((qh.x >> 2) & 0x30303030u)), xv[3], lo);
+    hi = soa_dp4a(q6k_sub32((ql.z & 0x0F0F0F0Fu)        | ((qh.y << 4) & 0x30303030u)), xv[4], hi);
+    hi = soa_dp4a(q6k_sub32(((ql.z >> 4) & 0x0F0F0F0Fu) | ((qh.y << 2) & 0x30303030u)), xv[5], hi);
+    hi = soa_dp4a(q6k_sub32((ql.w & 0x0F0F0F0Fu)        | ( qh.y       & 0x30303030u)), xv[6], hi);
+    hi = soa_dp4a(q6k_sub32(((ql.w >> 4) & 0x0F0F0F0Fu) | ((qh.y >> 2) & 0x30303030u)), xv[7], hi);
+    s_lo = lo; s_hi = hi;
+}
+
+template <int M>
+__device__ __forceinline__ void subblock_dp4a_q6k_gu_smem(
+    uint4 ql, uint2 qh, const int* __restrict__ s_xq, int lane, int (&s_lo)[M], int (&s_hi)[M]) {
+    auto step2 = [&](uint32_t u0, uint32_t u1, uint32_t h, int base_j, int (&dst)[M]) {
+        const int w0 = q6k_sub32((u0 & 0x0F0F0F0Fu)        | ((h << 4) & 0x30303030u));
+        const int w1 = q6k_sub32(((u0 >> 4) & 0x0F0F0F0Fu) | ((h << 2) & 0x30303030u));
+        const int w2 = q6k_sub32((u1 & 0x0F0F0F0Fu)        | ( h       & 0x30303030u));
+        const int w3 = q6k_sub32(((u1 >> 4) & 0x0F0F0F0Fu) | ((h >> 2) & 0x30303030u));
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            const int* base = s_xq + t * 512 + lane;
+            dst[t] = soa_dp4a(w0, base[(base_j + 0) * 32], dst[t]);
+            dst[t] = soa_dp4a(w1, base[(base_j + 1) * 32], dst[t]);
+            dst[t] = soa_dp4a(w2, base[(base_j + 2) * 32], dst[t]);
+            dst[t] = soa_dp4a(w3, base[(base_j + 3) * 32], dst[t]);
+        }
+    };
+    step2(ql.x, ql.y, qh.x, 0, s_lo);
+    step2(ql.z, ql.w, qh.y, 4, s_hi);
+}
+
+template <int M>
+__device__ __forceinline__ void subblock_dp4a_q6k_u4(
+    uint4 ql, uint2 qh, const int4* __restrict__ s_xq4, int sb_idx, int sb_stride_u4,
+    int (&s_lo)[M], int (&s_hi)[M]) {
+    auto step2 = [&](uint32_t u0, uint32_t u1, uint32_t h, int u4_off, int (&dst)[M]) {
+        const int w0 = q6k_sub32((u0 & 0x0F0F0F0Fu)        | ((h << 4) & 0x30303030u));
+        const int w1 = q6k_sub32(((u0 >> 4) & 0x0F0F0F0Fu) | ((h << 2) & 0x30303030u));
+        const int w2 = q6k_sub32((u1 & 0x0F0F0F0Fu)        | ( h       & 0x30303030u));
+        const int w3 = q6k_sub32(((u1 >> 4) & 0x0F0F0F0Fu) | ((h >> 2) & 0x30303030u));
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            const int4 xv = s_xq4[t * sb_stride_u4 + sb_idx * 2 + u4_off];
+            dst[t] = soa_dp4a(w0, xv.x, dst[t]);
+            dst[t] = soa_dp4a(w1, xv.y, dst[t]);
+            dst[t] = soa_dp4a(w2, xv.z, dst[t]);
+            dst[t] = soa_dp4a(w3, xv.w, dst[t]);
+        }
+    };
+    step2(ql.x, ql.y, qh.x, 0, s_lo);
+    step2(ql.z, ql.w, qh.y, 1, s_hi);
+}
+
+__device__ __forceinline__ int subblock_dp4a_q8_m1(uint4 q0, uint4 q1, const int (&xv)[8]) {
+    int s = 0;
+    s = soa_dp4a((int) q0.x, xv[0], s);
+    s = soa_dp4a((int) q0.y, xv[1], s);
+    s = soa_dp4a((int) q0.z, xv[2], s);
+    s = soa_dp4a((int) q0.w, xv[3], s);
+    s = soa_dp4a((int) q1.x, xv[4], s);
+    s = soa_dp4a((int) q1.y, xv[5], s);
+    s = soa_dp4a((int) q1.z, xv[6], s);
+    s = soa_dp4a((int) q1.w, xv[7], s);
+    return s;
+}
+
+template <int M>
+__device__ __forceinline__ void subblock_dp4a_q8_gu_smem(
+    uint4 q0, uint4 q1, const int* __restrict__ s_xq, int lane, int (&sumi)[M]) {
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+        const int* base = s_xq + t * 512 + lane;
+        sumi[t] = soa_dp4a((int) q0.x, base[0 * 32], sumi[t]);
+        sumi[t] = soa_dp4a((int) q0.y, base[1 * 32], sumi[t]);
+        sumi[t] = soa_dp4a((int) q0.z, base[2 * 32], sumi[t]);
+        sumi[t] = soa_dp4a((int) q0.w, base[3 * 32], sumi[t]);
+        sumi[t] = soa_dp4a((int) q1.x, base[4 * 32], sumi[t]);
+        sumi[t] = soa_dp4a((int) q1.y, base[5 * 32], sumi[t]);
+        sumi[t] = soa_dp4a((int) q1.z, base[6 * 32], sumi[t]);
+        sumi[t] = soa_dp4a((int) q1.w, base[7 * 32], sumi[t]);
+    }
+}
+
+template <int M>
+__device__ __forceinline__ void subblock_dp4a_q8_u4(
+    uint4 q0, uint4 q1, const int4* __restrict__ s_xq4, int sb_idx, int sb_stride_u4, int (&sumi)[M]) {
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+        const int4 xv0 = s_xq4[t * sb_stride_u4 + sb_idx * 2 + 0];
+        const int4 xv1 = s_xq4[t * sb_stride_u4 + sb_idx * 2 + 1];
+        sumi[t] = soa_dp4a((int) q0.x, xv0.x, sumi[t]);
+        sumi[t] = soa_dp4a((int) q0.y, xv0.y, sumi[t]);
+        sumi[t] = soa_dp4a((int) q0.z, xv0.z, sumi[t]);
+        sumi[t] = soa_dp4a((int) q0.w, xv0.w, sumi[t]);
+        sumi[t] = soa_dp4a((int) q1.x, xv1.x, sumi[t]);
+        sumi[t] = soa_dp4a((int) q1.y, xv1.y, sumi[t]);
+        sumi[t] = soa_dp4a((int) q1.z, xv1.z, sumi[t]);
+        sumi[t] = soa_dp4a((int) q1.w, xv1.w, sumi[t]);
+    }
+}
+
 template <> struct SoaTraits<13> {
     using GuTile = GateUpSoaTile16_Q5K;
     using DnTile = DownSlice8Tile64_Q5K;
     using ScaleT = uint32_t;
     static constexpr size_t kBlkBytes = 176u;
+    static constexpr int kGridWords = 4;
+    static constexpr bool kHasGrid = false;
+    __device__ __forceinline__ static const uint4* grid_src4() { return nullptr; }
+};
+template <> struct SoaTraits<14> {
+    using GuTile = GateUpSoaTile16_Q6K;
+    using DnTile = DownSlice8Tile64_Q6K;
+    using ScaleT = uint16_t;
+    static constexpr size_t kBlkBytes = 210u;
+    static constexpr int kGridWords = 4;
+    static constexpr bool kHasGrid = false;
+    __device__ __forceinline__ static const uint4* grid_src4() { return nullptr; }
+};
+template <> struct SoaTraits<8> {
+    using GuTile = GateUpSoaTile16_Q8_0;
+    using DnTile = DownSlice8Tile64_Q8_0;
+    using ScaleT = uint32_t;
+    static constexpr size_t kBlkBytes = 272u;
     static constexpr int kGridWords = 4;
     static constexpr bool kHasGrid = false;
     __device__ __forceinline__ static const uint4* grid_src4() { return nullptr; }
@@ -840,6 +968,34 @@ __device__ __forceinline__ float gu_pair_m1(
         const float sum_d = rdx0 * (float) (s0 * sc0) + rdx1 * (float) (s1 * sc1);
         const float sum_m = rsx0 * (float) m0 + rsx1 * (float) m1;
         return d_sb * sum_d - dmin_sb * sum_m;
+    } else if constexpr (T == 14) {
+        const uint16_t dv = (lane < 8) ? __ldcs(Tile->d + lr * 8 + lane) : 0;
+        const float d_sb = __half2float(__ushort_as_half((uint16_t) __shfl_sync(0xffffffffu, (int) dv, sb)));
+        const uint32_t sc32 = __ldcs(Tile->scales + ti);
+        const uint4 ql0 = __ldcs(reinterpret_cast<const uint4*>(Tile->ql_ev) + ti);
+        const uint2 qh0 = __ldcs(reinterpret_cast<const uint2*>(Tile->qh_ev) + ti);
+        int s0_lo, s0_hi, s1_lo, s1_hi;
+        subblock_dp4a_q6k_m1(ql0, qh0, rx0, s0_lo, s0_hi);
+        const uint4 ql1 = __ldcs(reinterpret_cast<const uint4*>(Tile->ql_od) + ti);
+        const uint2 qh1 = __ldcs(reinterpret_cast<const uint2*>(Tile->qh_od) + ti);
+        subblock_dp4a_q6k_m1(ql1, qh1, rx1, s1_lo, s1_hi);
+        const int sc00 = (int) (int8_t) (sc32 & 0xFFu);
+        const int sc01 = (int) (int8_t) ((sc32 >> 8) & 0xFFu);
+        const int sc10 = (int) (int8_t) ((sc32 >> 16) & 0xFFu);
+        const int sc11 = (int) (int8_t) ((sc32 >> 24) & 0xFFu);
+        return d_sb * (rdx0 * (float) (s0_lo * sc00 + s0_hi * sc01) +
+                       rdx1 * (float) (s1_lo * sc10 + s1_hi * sc11));
+    } else if constexpr (T == 8) {
+        const uint32_t d2 = __ldcs(Tile->d2 + ti);
+        const float d0 = __half2float(__ushort_as_half((uint16_t) (d2 & 0xFFFFu)));
+        const float d1 = __half2float(__ushort_as_half((uint16_t) (d2 >> 16)));
+        const uint4 q00 = __ldcs(reinterpret_cast<const uint4*>(Tile->qs_ev0) + ti);
+        const uint4 q01 = __ldcs(reinterpret_cast<const uint4*>(Tile->qs_ev1) + ti);
+        const int s0 = subblock_dp4a_q8_m1(q00, q01, rx0);
+        const uint4 q10 = __ldcs(reinterpret_cast<const uint4*>(Tile->qs_od0) + ti);
+        const uint4 q11 = __ldcs(reinterpret_cast<const uint4*>(Tile->qs_od1) + ti);
+        const int s1 = subblock_dp4a_q8_m1(q10, q11, rx1);
+        return d0 * rdx0 * (float) s0 + d1 * rdx1 * (float) s1;
     } else if constexpr (T == 11) {
         const uint16_t dv = (lane < 8) ? __ldcs(Tile->d + lr * 8 + lane) : 0;
         const float d_sb = __half2float(__ushort_as_half((uint16_t) __shfl_sync(0xffffffffu, (int) dv, sb)));
@@ -1032,6 +1188,60 @@ __device__ __forceinline__ void gu_pair_smem(
             }
         }
         return;
+    } else if constexpr (T == 14) {
+        const uint16_t dv = (lane < 8) ? __ldcs(Tile->d + lr * 8 + lane) : 0;
+        const float d_sb = __half2float(__ushort_as_half((uint16_t) __shfl_sync(0xffffffffu, (int) dv, sb)));
+        const uint32_t sc32 = __ldcs(Tile->scales + ti);
+        const int sc00 = (int) (int8_t) (sc32 & 0xFFu);
+        const int sc01 = (int) (int8_t) ((sc32 >> 8) & 0xFFu);
+        int s_lo[M] = {}, s_hi[M] = {};
+        {
+            const uint4 ql0 = __ldcs(reinterpret_cast<const uint4*>(Tile->ql_ev) + ti);
+            const uint2 qh0 = __ldcs(reinterpret_cast<const uint2*>(Tile->qh_ev) + ti);
+            subblock_dp4a_q6k_gu_smem<M>(ql0, qh0, s_xq, lane, s_lo, s_hi);
+        }
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            out[t] = s_dx[t * dx_stride + b0] * (float) (s_lo[t] * sc00 + s_hi[t] * sc01);
+            s_lo[t] = 0; s_hi[t] = 0;
+        }
+        const int sc10 = (int) (int8_t) ((sc32 >> 16) & 0xFFu);
+        const int sc11 = (int) (int8_t) ((sc32 >> 24) & 0xFFu);
+        {
+            const uint4 ql1 = __ldcs(reinterpret_cast<const uint4*>(Tile->ql_od) + ti);
+            const uint2 qh1 = __ldcs(reinterpret_cast<const uint2*>(Tile->qh_od) + ti);
+            subblock_dp4a_q6k_gu_smem<M>(ql1, qh1, s_xq + 256, lane, s_lo, s_hi);
+        }
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            out[t] = d_sb * (out[t] + s_dx[t * dx_stride + b1] * (float) (s_lo[t] * sc10 + s_hi[t] * sc11));
+        }
+        return;
+    } else if constexpr (T == 8) {
+        const uint32_t d2 = __ldcs(Tile->d2 + ti);
+        const float d0 = __half2float(__ushort_as_half((uint16_t) (d2 & 0xFFFFu)));
+        const float d1 = __half2float(__ushort_as_half((uint16_t) (d2 >> 16)));
+        int s[M] = {};
+        {
+            const uint4 q0 = __ldcs(reinterpret_cast<const uint4*>(Tile->qs_ev0) + ti);
+            const uint4 q1 = __ldcs(reinterpret_cast<const uint4*>(Tile->qs_ev1) + ti);
+            subblock_dp4a_q8_gu_smem<M>(q0, q1, s_xq, lane, s);
+        }
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            out[t] = d0 * s_dx[t * dx_stride + b0] * (float) s[t];
+            s[t] = 0;
+        }
+        {
+            const uint4 q0 = __ldcs(reinterpret_cast<const uint4*>(Tile->qs_od0) + ti);
+            const uint4 q1 = __ldcs(reinterpret_cast<const uint4*>(Tile->qs_od1) + ti);
+            subblock_dp4a_q8_gu_smem<M>(q0, q1, s_xq + 256, lane, s);
+        }
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            out[t] += d1 * s_dx[t * dx_stride + b1] * (float) s[t];
+        }
+        return;
     } else if constexpr (T == 11) {
         const uint16_t dv = (lane < 8) ? __ldcs(Tile->d + lr * 8 + lane) : 0;
         const float d_sb = __half2float(__ushort_as_half((uint16_t) __shfl_sync(0xffffffffu, (int) dv, sb)));
@@ -1144,12 +1354,30 @@ template <> struct DnRaw<13> {
     uint32_t sc24;
     uint32_t dmv;
 };
+// Compact handle for T=14 (Q6_K) & T=8 (Q8_0) so DnRaw stays tiny & zero-spill (ev/od streamed sequentially in eval_dn_raw)
+template <> struct DnRaw<14> {
+    const DownSlice8Tile64_Q6K* tile;
+    int      lr64;
+    uint16_t dv;
+};
+template <> struct DnRaw<8> {
+    const DownSlice8Tile64_Q8_0* tile;
+    int      lr64;
+};
 
 template <int T>
 __device__ __forceinline__ DnRaw<T> load_dn_raw_with_d(
     const typename SoaTraits<T>::DnTile* Tile, int lr64, typename SoaTraits<T>::ScaleT dv) {
     DnRaw<T> r{};
-    if constexpr (T == 12) {
+    if constexpr (T == 14) {
+        r.tile = Tile;
+        r.lr64 = lr64;
+        r.dv   = dv;
+    } else if constexpr (T == 8) {
+        (void) dv;
+        r.tile = Tile;
+        r.lr64 = lr64;
+    } else if constexpr (T == 12) {
         r.dmv  = dv;
         r.qv0  = __ldcs(reinterpret_cast<const uint4*>(Tile->qs_ev) + lr64);
         r.qv1  = __ldcs(reinterpret_cast<const uint4*>(Tile->qs_od) + lr64);
@@ -1197,7 +1425,12 @@ __device__ __forceinline__ DnRaw<T> load_dn_raw_with_d(
 template <int T>
 __device__ __forceinline__ DnRaw<T> load_dn_raw(
     const typename SoaTraits<T>::DnTile* Tile, int lr64, const typename SoaTraits<T>::ScaleT* d_ptr, int d_off) {
-    return load_dn_raw_with_d<T>(Tile, lr64, __ldcs(d_ptr + d_off));
+    if constexpr (T == 8) {
+        (void) d_ptr; (void) d_off;
+        return load_dn_raw_with_d<8>(Tile, lr64, 0u);
+    } else {
+        return load_dn_raw_with_d<T>(Tile, lr64, __ldcs(d_ptr + d_off));
+    }
 }
 
 template <int T, int M>
@@ -1206,7 +1439,60 @@ __device__ __forceinline__ void eval_dn_raw(
     const int4* __restrict__ s_xq4, const float* __restrict__ s_dx,
     int b0, int b1, int sb_stride_u4, int dx_stride, float (&out)[M],
     const float* __restrict__ s_sx = nullptr) {
-    if constexpr (T == 12) {
+    if constexpr (T == 14) {
+        const float d_sb = __half2float(__ushort_as_half(r.dv));
+        const uint32_t sc32 = __ldcs(r.tile->scales + r.lr64);
+        const int sc00 = (int) (int8_t) (sc32 & 0xFFu);
+        const int sc01 = (int) (int8_t) ((sc32 >> 8) & 0xFFu);
+        int s_lo[M] = {}, s_hi[M] = {};
+        {
+            const uint4 ql0 = __ldcs(reinterpret_cast<const uint4*>(r.tile->ql_ev) + r.lr64);
+            const uint2 qh0 = __ldcs(reinterpret_cast<const uint2*>(r.tile->qh_ev) + r.lr64);
+            subblock_dp4a_q6k_u4<M>(ql0, qh0, s_xq4, b0, sb_stride_u4, s_lo, s_hi);
+        }
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            out[t] = s_dx[t * dx_stride + b0] * (float) (s_lo[t] * sc00 + s_hi[t] * sc01);
+            s_lo[t] = 0; s_hi[t] = 0;
+        }
+        const int sc10 = (int) (int8_t) ((sc32 >> 16) & 0xFFu);
+        const int sc11 = (int) (int8_t) ((sc32 >> 24) & 0xFFu);
+        {
+            const uint4 ql1 = __ldcs(reinterpret_cast<const uint4*>(r.tile->ql_od) + r.lr64);
+            const uint2 qh1 = __ldcs(reinterpret_cast<const uint2*>(r.tile->qh_od) + r.lr64);
+            subblock_dp4a_q6k_u4<M>(ql1, qh1, s_xq4, b1, sb_stride_u4, s_lo, s_hi);
+        }
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            out[t] = d_sb * (out[t] + s_dx[t * dx_stride + b1] * (float) (s_lo[t] * sc10 + s_hi[t] * sc11));
+        }
+        return;
+    } else if constexpr (T == 8) {
+        const uint32_t d2 = __ldcs(r.tile->d2 + r.lr64);
+        const float d0 = __half2float(__ushort_as_half((uint16_t) (d2 & 0xFFFFu)));
+        const float d1 = __half2float(__ushort_as_half((uint16_t) (d2 >> 16)));
+        int s[M] = {};
+        {
+            const uint4 q0 = __ldcs(reinterpret_cast<const uint4*>(r.tile->qs_ev0) + r.lr64);
+            const uint4 q1 = __ldcs(reinterpret_cast<const uint4*>(r.tile->qs_ev1) + r.lr64);
+            subblock_dp4a_q8_u4<M>(q0, q1, s_xq4, b0, sb_stride_u4, s);
+        }
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            out[t] = d0 * s_dx[t * dx_stride + b0] * (float) s[t];
+            s[t] = 0;
+        }
+        {
+            const uint4 q0 = __ldcs(reinterpret_cast<const uint4*>(r.tile->qs_od0) + r.lr64);
+            const uint4 q1 = __ldcs(reinterpret_cast<const uint4*>(r.tile->qs_od1) + r.lr64);
+            subblock_dp4a_q8_u4<M>(q0, q1, s_xq4, b1, sb_stride_u4, s);
+        }
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            out[t] += d1 * s_dx[t * dx_stride + b1] * (float) s[t];
+        }
+        return;
+    } else if constexpr (T == 12) {
         const float d_sb    = __half2float(__ushort_as_half((uint16_t) (r.dmv & 0xFFFFu)));
         const float dmin_sb = __half2float(__ushort_as_half((uint16_t) (r.dmv >> 16)));
         int s0[M] = {}, s1[M] = {};
@@ -1453,6 +1739,73 @@ __device__ __forceinline__ void repack_q5k_pair(
     out_qh = make_uint2(h0, h1);
 }
 
+__device__ __forceinline__ uint8_t read_q6k_u6_raw(const uint8_t* blk, int idx) {
+    const int h = idx >> 7;
+    const int rem = idx & 127;
+    const int qgrp = rem >> 5;
+    const int l = rem & 31;
+    const uint8_t* ql = blk + 64 * h;
+    const uint8_t* qh = blk + 128 + 32 * h;
+    const uint8_t lb = ql[((qgrp & 1) ? 32 : 0) + l];
+    const uint8_t lo = (qgrp >= 2) ? (lb >> 4) : (lb & 0x0Fu);
+    const uint8_t hi = (qh[l] >> (2 * qgrp)) & 3u;
+    return uint8_t(lo | (hi << 4));
+}
+
+__device__ __forceinline__ void repack_q6k_pair(
+    const uint8_t* blk, int pair, uint4& out_ql0, uint4& out_ql1,
+    uint2& out_qh0, uint2& out_qh1, uint32_t& out_sc32) {
+    auto pack_sb = [&](int ib, uint4& ql_out, uint2& qh_out) {
+        const int base = ib * 32;
+        uint32_t u0 = 0, u1 = 0, u2 = 0, u3 = 0;
+        uint32_t h0 = 0, h1 = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint8_t q00 = read_q6k_u6_raw(blk, base +  0 + i);
+            const uint8_t q04 = read_q6k_u6_raw(blk, base +  4 + i);
+            const uint8_t q08 = read_q6k_u6_raw(blk, base +  8 + i);
+            const uint8_t q12 = read_q6k_u6_raw(blk, base + 12 + i);
+            const uint8_t q16 = read_q6k_u6_raw(blk, base + 16 + i);
+            const uint8_t q20 = read_q6k_u6_raw(blk, base + 20 + i);
+            const uint8_t q24 = read_q6k_u6_raw(blk, base + 24 + i);
+            const uint8_t q28 = read_q6k_u6_raw(blk, base + 28 + i);
+            u0 |= uint32_t((q00 & 0x0Fu) | ((q04 & 0x0Fu) << 4)) << (8 * i);
+            u1 |= uint32_t((q08 & 0x0Fu) | ((q12 & 0x0Fu) << 4)) << (8 * i);
+            u2 |= uint32_t((q16 & 0x0Fu) | ((q20 & 0x0Fu) << 4)) << (8 * i);
+            u3 |= uint32_t((q24 & 0x0Fu) | ((q28 & 0x0Fu) << 4)) << (8 * i);
+            const uint8_t b0 = ((q00 >> 4) & 3u) | (((q04 >> 4) & 3u) << 2)
+                             | (((q08 >> 4) & 3u) << 4) | (((q12 >> 4) & 3u) << 6);
+            const uint8_t b1 = ((q16 >> 4) & 3u) | (((q20 >> 4) & 3u) << 2)
+                             | (((q24 >> 4) & 3u) << 4) | (((q28 >> 4) & 3u) << 6);
+            h0 |= uint32_t(b0) << (8 * i);
+            h1 |= uint32_t(b1) << (8 * i);
+        }
+        ql_out = make_uint4(u0, u1, u2, u3);
+        qh_out = make_uint2(h0, h1);
+    };
+    pack_sb(2 * pair,     out_ql0, out_qh0);
+    pack_sb(2 * pair + 1, out_ql1, out_qh1);
+    const uint8_t* scp = blk + 192 + pair * 4;
+    out_sc32 = (uint32_t) scp[0] | ((uint32_t) scp[1] << 8)
+             | ((uint32_t) scp[2] << 16) | ((uint32_t) scp[3] << 24);
+}
+
+__device__ __forceinline__ void repack_q8_pair(
+    const uint8_t* blk, int pair, uint4& q00, uint4& q01, uint4& q10, uint4& q11, uint32_t& out_d2) {
+    auto ld32 = [](const uint8_t* p) -> uint32_t {
+        return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
+    };
+    const uint8_t* b0 = blk + (2 * pair) * 34;
+    const uint8_t* b1 = blk + (2 * pair + 1) * 34;
+    const uint16_t d0 = (uint16_t) b0[0] | ((uint16_t) b0[1] << 8);
+    const uint16_t d1 = (uint16_t) b1[0] | ((uint16_t) b1[1] << 8);
+    out_d2 = (uint32_t) d0 | ((uint32_t) d1 << 16);
+    q00 = make_uint4(ld32(b0 +  2), ld32(b0 +  6), ld32(b0 + 10), ld32(b0 + 14));
+    q01 = make_uint4(ld32(b0 + 18), ld32(b0 + 22), ld32(b0 + 26), ld32(b0 + 30));
+    q10 = make_uint4(ld32(b1 +  2), ld32(b1 +  6), ld32(b1 + 10), ld32(b1 + 14));
+    q11 = make_uint4(ld32(b1 + 18), ld32(b1 + 22), ld32(b1 + 26), ld32(b1 + 30));
+}
+
 // ============================================================================
 // 1. GPU Streaming Tile-Local SoA Repack Kernels (0 B padding, 0 B stack)
 // ============================================================================
@@ -1524,6 +1877,23 @@ __global__ void __launch_bounds__(256) repack_gate_up_soa_kernel(
             dst->sc_lo[idx] = slo;
             dst->sc_hi[idx] = shi;
             if (pair == 0) dst->dm[lr * 8 + sb] = ld_u32_unaligned(blk);
+        } else if constexpr (T == 14) {
+            uint4 ql0, ql1; uint2 qh0, qh1; uint32_t sc32;
+            repack_q6k_pair(blk, pair, ql0, ql1, qh0, qh1, sc32);
+            reinterpret_cast<uint4*>(dst->ql_ev)[idx] = ql0;
+            reinterpret_cast<uint4*>(dst->ql_od)[idx] = ql1;
+            reinterpret_cast<uint2*>(dst->qh_ev)[idx] = qh0;
+            reinterpret_cast<uint2*>(dst->qh_od)[idx] = qh1;
+            dst->scales[idx] = sc32;
+            if (pair == 0) dst->d[lr * 8 + sb] = (uint16_t) blk[208] | ((uint16_t) blk[209] << 8);
+        } else if constexpr (T == 8) {
+            uint4 q00, q01, q10, q11; uint32_t d2;
+            repack_q8_pair(blk, pair, q00, q01, q10, q11, d2);
+            reinterpret_cast<uint4*>(dst->qs_ev0)[idx] = q00;
+            reinterpret_cast<uint4*>(dst->qs_ev1)[idx] = q01;
+            reinterpret_cast<uint4*>(dst->qs_od0)[idx] = q10;
+            reinterpret_cast<uint4*>(dst->qs_od1)[idx] = q11;
+            dst->d2[idx] = d2;
         } else {
             if constexpr (T == 21 || T == 18 || T == 16 || T == 17) {
                 const uint8_t* qs_p = blk + 2 + pair * 16;
@@ -1626,6 +1996,23 @@ __global__ void __launch_bounds__(256) repack_down_soa_kernel(
             dst.sc_lo[lr] = slo;
             dst.sc_hi[lr] = shi;
             if (q == 0) dst_d[sb * kDownOut + row] = ld_u32_unaligned(blk);
+        } else if constexpr (T == 14) {
+            uint4 ql0, ql1; uint2 qh0, qh1; uint32_t sc32;
+            repack_q6k_pair(blk, q, ql0, ql1, qh0, qh1, sc32);
+            reinterpret_cast<uint4*>(dst.ql_ev)[lr] = ql0;
+            reinterpret_cast<uint4*>(dst.ql_od)[lr] = ql1;
+            reinterpret_cast<uint2*>(dst.qh_ev)[lr] = qh0;
+            reinterpret_cast<uint2*>(dst.qh_od)[lr] = qh1;
+            dst.scales[lr] = sc32;
+            if (q == 0) dst_d[sb * kDownOut + row] = (uint16_t) blk[208] | ((uint16_t) blk[209] << 8);
+        } else if constexpr (T == 8) {
+            uint4 q00, q01, q10, q11; uint32_t d2;
+            repack_q8_pair(blk, q, q00, q01, q10, q11, d2);
+            reinterpret_cast<uint4*>(dst.qs_ev0)[lr] = q00;
+            reinterpret_cast<uint4*>(dst.qs_ev1)[lr] = q01;
+            reinterpret_cast<uint4*>(dst.qs_od0)[lr] = q10;
+            reinterpret_cast<uint4*>(dst.qs_od1)[lr] = q11;
+            dst.d2[lr] = d2;
         } else {
             if constexpr (T == 21 || T == 18 || T == 16 || T == 17) {
                 const uint8_t* qs_p = blk + 2 + q * 16;
@@ -2181,9 +2568,12 @@ __global__ void __launch_bounds__(128, 4) soa_mmvq_ids_down_kernel(MmvqIds ids, 
 
         const TileT* dn_slices = reinterpret_cast<const TileT*>(
             reinterpret_cast<const uint8_t*>(ids.table[cur_e]) + ids.offset);
-        const ScaleT* dn_d = reinterpret_cast<const ScaleT*>(dn_slices + n_slices * 32);
-        const ScaleT dv0 = __ldcs(dn_d + row);
-        const ScaleT dv1 = (n_slices > 4) ? __ldcs(dn_d + kDownOut + row) : dv0;
+        ScaleT dv0 = 0, dv1 = 0;
+        if constexpr (T != 8) {
+            const ScaleT* dn_d = reinterpret_cast<const ScaleT*>(dn_slices + n_slices * 32);
+            dv0 = __ldcs(dn_d + row);
+            dv1 = (n_slices > 4) ? __ldcs(dn_d + kDownOut + row) : dv0;
+        }
 
         if (cur_m == 1) {
             float acc = 0.f;
@@ -2335,9 +2725,12 @@ __global__ void __launch_bounds__(128, 4) soa_mmvq_slots_down_kernel(MmvqSlots s
     const int row  = t64 * 64 + lr64;
 
     const TileT* dn_slices = reinterpret_cast<const TileT*>(slots.w[j]);
-    const ScaleT* dn_d = reinterpret_cast<const ScaleT*>(dn_slices + n_slices * 32);
-    const ScaleT dv0 = __ldcs(dn_d + row);
-    const ScaleT dv1 = (n_slices > 4) ? __ldcs(dn_d + kDownOut + row) : dv0;
+    ScaleT dv0 = 0, dv1 = 0;
+    if constexpr (T != 8) {
+        const ScaleT* dn_d = reinterpret_cast<const ScaleT*>(dn_slices + n_slices * 32);
+        dv0 = __ldcs(dn_d + row);
+        dv1 = (n_slices > 4) ? __ldcs(dn_d + kDownOut + row) : dv0;
+    }
     float acc = 0.f;
 #pragma unroll 1
     for (int s8 = 0; s8 < n_slices; ++s8) {
@@ -2369,14 +2762,32 @@ template <> struct DnRawSub<13> {
     uint32_t sc12;
     uint32_t dmv;
 };
+template <> struct DnRawSub<14> {
+    const DownSlice8Tile64_Q6K* tile;
+    int      lr64;
+    int      sub;
+    uint16_t dv;
+};
+template <> struct DnRawSub<8> {
+    const DownSlice8Tile64_Q8_0* tile;
+    int      lr64;
+    int      sub;
+};
 
 template <int T>
 __device__ __forceinline__ DnRawSub<T> load_dn_raw_sub(
     const typename SoaTraits<T>::DnTile* Tile, int lr64,
     const typename SoaTraits<T>::ScaleT* d_ptr, int d_off, int sub) {
     DnRawSub<T> r{};
+    if constexpr (T == 8) {
+        (void) d_ptr; (void) d_off;
+        r.tile = Tile; r.lr64 = lr64; r.sub = sub;
+        return r;
+    }
     const auto dv = __ldcs(d_ptr + d_off);
-    if constexpr (T == 12) {
+    if constexpr (T == 14) {
+        r.tile = Tile; r.lr64 = lr64; r.sub = sub; r.dv = dv;
+    } else if constexpr (T == 12) {
         r.dmv = dv;
         r.qv  = __ldcs(reinterpret_cast<const uint4*>(sub ? Tile->qs_od : Tile->qs_ev) + lr64);
         const uint32_t sc24 = (uint32_t) __ldcs(Tile->sc_lo + lr64) | ((uint32_t) __ldcs(Tile->sc_hi + lr64) << 16);
@@ -2428,7 +2839,32 @@ __device__ __forceinline__ void eval_dn_raw_sub(
     const int4* __restrict__ s_xq4, const float* __restrict__ s_dx,
     int sb_stride_u4, int dx_stride, float (&out)[M],
     const float* __restrict__ s_sx = nullptr) {
-    if constexpr (T == 12) {
+    if constexpr (T == 14) {
+        const float d_sb = __half2float(__ushort_as_half(r.dv));
+        const uint32_t sc32 = __ldcs(r.tile->scales + r.lr64);
+        const uint32_t sc16 = r.sub ? (sc32 >> 16) : (sc32 & 0xFFFFu);
+        const int sc_lo = (int) (int8_t) (sc16 & 0xFFu);
+        const int sc_hi = (int) (int8_t) ((sc16 >> 8) & 0xFFu);
+        const uint4 ql = __ldcs(reinterpret_cast<const uint4*>(r.sub ? r.tile->ql_od : r.tile->ql_ev) + r.lr64);
+        const uint2 qh = __ldcs(reinterpret_cast<const uint2*>(r.sub ? r.tile->qh_od : r.tile->qh_ev) + r.lr64);
+        int s_lo[M] = {}, s_hi[M] = {};
+        subblock_dp4a_q6k_u4<M>(ql, qh, s_xq4, 0, sb_stride_u4, s_lo, s_hi);
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            out[t] = d_sb * s_dx[t * dx_stride] * (float) (s_lo[t] * sc_lo + s_hi[t] * sc_hi);
+        }
+    } else if constexpr (T == 8) {
+        const uint32_t d2 = __ldcs(r.tile->d2 + r.lr64);
+        const float dw = __half2float(__ushort_as_half((uint16_t) (r.sub ? (d2 >> 16) : (d2 & 0xFFFFu))));
+        const uint4 q0 = __ldcs(reinterpret_cast<const uint4*>(r.sub ? r.tile->qs_od0 : r.tile->qs_ev0) + r.lr64);
+        const uint4 q1 = __ldcs(reinterpret_cast<const uint4*>(r.sub ? r.tile->qs_od1 : r.tile->qs_ev1) + r.lr64);
+        int s0[M] = {};
+        subblock_dp4a_q8_u4<M>(q0, q1, s_xq4, 0, sb_stride_u4, s0);
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            out[t] = dw * s_dx[t * dx_stride] * (float) s0[t];
+        }
+    } else if constexpr (T == 12) {
         const float d_sb    = __half2float(__ushort_as_half((uint16_t) (r.dmv & 0xFFFFu)));
         const float dmin_sb = __half2float(__ushort_as_half((uint16_t) (r.dmv >> 16)));
         int s0[M] = {};
@@ -2830,6 +3266,8 @@ void repack_iq3_gate_up_soa_gpu(int ty, const void* src_gate_aos, const void* sr
         case 11: repack_gate_up_soa_kernel<11><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts, n_ff); break;
         case 12: repack_gate_up_soa_kernel<12><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts, n_ff); break;
         case 13: repack_gate_up_soa_kernel<13><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts, n_ff); break;
+        case 14: repack_gate_up_soa_kernel<14><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts, n_ff); break;
+        case 8:  repack_gate_up_soa_kernel<8> <<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts, n_ff); break;
         default: break;
     }
 }
@@ -2850,6 +3288,8 @@ void repack_iq3_down_soa_gpu(int ty, const void* src_down_aos, void* dst_soa, si
         case 11: repack_down_soa_kernel<11><<<grid, 256, 0, st>>>(sd, dst, dst_stride, n_experts, n_ff); break;
         case 12: repack_down_soa_kernel<12><<<grid, 256, 0, st>>>(sd, dst, dst_stride, n_experts, n_ff); break;
         case 13: repack_down_soa_kernel<13><<<grid, 256, 0, st>>>(sd, dst, dst_stride, n_experts, n_ff); break;
+        case 14: repack_down_soa_kernel<14><<<grid, 256, 0, st>>>(sd, dst, dst_stride, n_experts, n_ff); break;
+        case 8:  repack_down_soa_kernel<8> <<<grid, 256, 0, st>>>(sd, dst, dst_stride, n_experts, n_ff); break;
         default: break;
     }
 }
@@ -2886,6 +3326,19 @@ bool moe_persistent_iq3_soa(int gu_ty, int dn_ty, const void* const* table, size
             case 11: launch_persistent_s8<GU, 11, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, n_ff, out_buf, st); break;
             case 12: launch_persistent_s8<GU, 12, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, n_ff, out_buf, st); break;
             case 13: launch_persistent_s8<GU, 13, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, n_ff, out_buf, st); break;
+            case 14: launch_persistent_s8<GU, 14, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, n_ff, out_buf, st); break;
+            case 8:  launch_persistent_s8<GU, 8,  D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, n_ff, out_buf, st); break;
+            default: return false;
+        }
+        return cudaGetLastError() == cudaSuccess;
+    };
+    auto dispatch_dn_hi = [&](auto gu_tag, auto det_tag) -> bool {
+        constexpr int GU = decltype(gu_tag)::value;
+        constexpr bool D = decltype(det_tag)::value;
+        switch (dn_ty) {
+            case 13: launch_persistent_s8<GU, 13, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, n_ff, out_buf, st); break;
+            case 14: launch_persistent_s8<GU, 14, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, n_ff, out_buf, st); break;
+            case 8:  launch_persistent_s8<GU, 8,  D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, n_ff, out_buf, st); break;
             default: return false;
         }
         return cudaGetLastError() == cudaSuccess;
@@ -2900,6 +3353,8 @@ bool moe_persistent_iq3_soa(int gu_ty, int dn_ty, const void* const* table, size
             case 11: return dispatch_dn_kq(std::integral_constant<int, 11>{}, det_tag);
             case 12: return dispatch_dn_kq(std::integral_constant<int, 12>{}, det_tag);
             case 13: return dispatch_dn_kq(std::integral_constant<int, 13>{}, det_tag);
+            case 14: return dispatch_dn_hi(std::integral_constant<int, 14>{}, det_tag);
+            case 8:  return dispatch_dn_hi(std::integral_constant<int, 8>{},  det_tag);
             default: return false;
         }
     };
@@ -2920,6 +3375,8 @@ bool moe_soa_mmvq_ids_gate_up(int ty, const MmvqIds& ids, int rr, int n_in, int 
         case 11: soa_mmvq_ids_gate_up_kernel<11><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_ff); break;
         case 12: soa_mmvq_ids_gate_up_kernel<12><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_ff); break;
         case 13: soa_mmvq_ids_gate_up_kernel<13><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_ff); break;
+        case 14: soa_mmvq_ids_gate_up_kernel<14><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_ff); break;
+        case 8:  soa_mmvq_ids_gate_up_kernel<8> <<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_ff); break;
         default: return false;
     }
     return cudaGetLastError() == cudaSuccess;
@@ -2938,6 +3395,8 @@ bool moe_soa_mmvq_ids_down(int ty, const MmvqIds& ids, int rr, int n_in, int n_o
         case 11: soa_mmvq_ids_down_kernel<11><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_in); break;
         case 12: soa_mmvq_ids_down_kernel<12><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_in); break;
         case 13: soa_mmvq_ids_down_kernel<13><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_in); break;
+        case 14: soa_mmvq_ids_down_kernel<14><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_in); break;
+        case 8:  soa_mmvq_ids_down_kernel<8> <<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_in); break;
         default: return false;
     }
     return cudaGetLastError() == cudaSuccess;
@@ -2959,6 +3418,8 @@ bool moe_soa_mmvq_slots(int ty, const MmvqSlots& slots, int count, int n_in, int
             case 11: soa_mmvq_slots_gate_up_kernel<11><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_ff); break;
             case 12: soa_mmvq_slots_gate_up_kernel<12><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_ff); break;
             case 13: soa_mmvq_slots_gate_up_kernel<13><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_ff); break;
+            case 14: soa_mmvq_slots_gate_up_kernel<14><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_ff); break;
+            case 8:  soa_mmvq_slots_gate_up_kernel<8> <<<grid, dim3(32, 4), 0, st>>>(slots, count, n_ff); break;
             default: return false;
         }
     } else {
@@ -2973,6 +3434,8 @@ bool moe_soa_mmvq_slots(int ty, const MmvqSlots& slots, int count, int n_in, int
             case 11: soa_mmvq_slots_down_kernel<11><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_in); break;
             case 12: soa_mmvq_slots_down_kernel<12><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_in); break;
             case 13: soa_mmvq_slots_down_kernel<13><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_in); break;
+            case 14: soa_mmvq_slots_down_kernel<14><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_in); break;
+            case 8:  soa_mmvq_slots_down_kernel<8> <<<grid, dim3(32, 4), 0, st>>>(slots, count, n_in); break;
             default: return false;
         }
     }
@@ -3007,6 +3470,27 @@ __device__ __forceinline__ float soa_dequant_elem(
             qval |= (int) (((qh_w >> (8 * j + (in32 >> 2))) & 1u) << 4);
         }
         return d_w * (float) sc * (float) qval - dmin_w * (float) m;
+    } else if constexpr (T == 14) {
+        const uint4 ql = reinterpret_cast<const uint4*>(half ? Tile->ql_od : Tile->ql_ev)[ti];
+        const uint2 qh = reinterpret_cast<const uint2*>(half ? Tile->qh_od : Tile->qh_ev)[ti];
+        const uint32_t sc32 = Tile->scales[ti];
+        const uint32_t sc16 = half ? (sc32 >> 16) : (sc32 & 0xFFFFu);
+        const int sc = (int) (int8_t) ((in32 >= 16) ? ((sc16 >> 8) & 0xFFu) : (sc16 & 0xFFu));
+        const int g = in32 >> 3, rem8 = in32 & 7, j = rem8 & 3;
+        const uint32_t ug = (g == 0) ? ql.x : (g == 1) ? ql.y : (g == 2) ? ql.z : ql.w;
+        const int lo = (int) ((ug >> (8 * j + ((rem8 >= 4) ? 4 : 0))) & 0xFu);
+        const uint32_t hw = (in32 < 16) ? qh.x : qh.y;
+        const int q4_idx = (in32 & 15) >> 2;
+        const int hi = (int) ((hw >> (8 * j + 2 * q4_idx)) & 3u);
+        return d_w * (float) sc * (float) ((lo | (hi << 4)) - 32);
+    } else if constexpr (T == 8) {
+        const uint32_t d2 = Tile->d2[ti];
+        const float dw = __half2float(__ushort_as_half((uint16_t) (half ? (d2 >> 16) : (d2 & 0xFFFFu))));
+        const uint4 qv = reinterpret_cast<const uint4*>(half ? ((in32 < 16) ? Tile->qs_od0 : Tile->qs_od1)
+                                                             : ((in32 < 16) ? Tile->qs_ev0 : Tile->qs_ev1))[ti];
+        const int k4 = (in32 & 15) >> 2, j = in32 & 3;
+        const uint32_t w = (k4 == 0) ? qv.x : (k4 == 1) ? qv.y : (k4 == 2) ? qv.z : qv.w;
+        return dw * (float) (int8_t) ((w >> (8 * j)) & 0xFFu);
     }
     uint32_t q_byte = 0, s_bit = 0;
     float scale = 0.f;
@@ -3086,7 +3570,7 @@ __global__ void __launch_bounds__(256) iq3_soa_dequant_f16_kernel(
             const uint32_t dmv = Tile->dm[lr * 8 + S_];
             d_w    = __half2float(__ushort_as_half((uint16_t) (dmv & 0xFFFFu)));
             dmin_w = __half2float(__ushort_as_half((uint16_t) (dmv >> 16)));
-        } else {
+        } else if constexpr (T != 8) {
             d_w = __half2float(__ushort_as_half(Tile->d[lr * 8 + S_]));
         }
         v = soa_dequant_elem<T>(Tile, lr * 32 + lane, d_w, dmin_w, half, in32);
@@ -3104,7 +3588,7 @@ __global__ void __launch_bounds__(256) iq3_soa_dequant_f16_kernel(
             const uint32_t dmv = dn_d[S_ * kDownOut + row];
             d_w    = __half2float(__ushort_as_half((uint16_t) (dmv & 0xFFFFu)));
             dmin_w = __half2float(__ushort_as_half((uint16_t) (dmv >> 16)));
-        } else {
+        } else if constexpr (T != 8) {
             d_w = __half2float(__ushort_as_half(dn_d[S_ * kDownOut + row]));
         }
         v = soa_dequant_elem<T>(Tile, lr64, d_w, dmin_w, half, in32);
@@ -3129,6 +3613,8 @@ bool iq3_soa_dequant_f16(int ty, const void* w_soa, int soa_mode, int64_t n_valu
             case 11: iq3_soa_dequant_f16_kernel<11, M><<<blocks, 256, 0, st>>>(w, dst, n_values); break;
             case 12: iq3_soa_dequant_f16_kernel<12, M><<<blocks, 256, 0, st>>>(w, dst, n_values); break;
             case 13: iq3_soa_dequant_f16_kernel<13, M><<<blocks, 256, 0, st>>>(w, dst, n_values); break;
+            case 14: iq3_soa_dequant_f16_kernel<14, M><<<blocks, 256, 0, st>>>(w, dst, n_values); break;
+            case 8:  iq3_soa_dequant_f16_kernel<8,  M><<<blocks, 256, 0, st>>>(w, dst, n_values); break;
             default: return false;
         }
         return true;

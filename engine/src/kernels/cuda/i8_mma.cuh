@@ -740,7 +740,9 @@ __device__ __forceinline__ void i8_load_kq_soa(const uint8_t* mat, int row, int 
     if constexpr (SOA_MODE == 1) {
         using TileT = typename std::conditional<T == 11, strata::kernels::GateUpSoaTile16_Q3K,
                       typename std::conditional<T == 12, strata::kernels::GateUpSoaTile16_Q4K,
-                                                         strata::kernels::GateUpSoaTile16_Q5K>::type>::type;
+                      typename std::conditional<T == 13, strata::kernels::GateUpSoaTile16_Q5K,
+                      typename std::conditional<T == 14, strata::kernels::GateUpSoaTile16_Q6K,
+                                                         strata::kernels::GateUpSoaTile16_Q8_0>::type>::type>::type>::type;
         const int n_ff     = n_out >> 1;
         const int is_up    = (row >= n_ff) ? 1 : 0;
         const int r_ff     = row - (is_up ? n_ff : 0);
@@ -757,6 +759,23 @@ __device__ __forceinline__ void i8_load_kq_soa(const uint8_t* mat, int row, int 
             const uint32_t sc24 = (uint32_t) __ldg(Tile->sc_lo + ti) | ((uint32_t) __ldg(Tile->sc_hi + ti) << 16);
             r[3] = (sc24 >> (12 * half)) & 0xFFFu;
             r[4] = __ldg(Tile->d + (lr * 8 + S_));
+        } else if constexpr (T == 14) {
+            /* SHALE_V082_Q6K_Q80_SOA_MOE: Q6_K GateUp SoA -> 8 u32s */
+            const uint4 ql = __ldg(reinterpret_cast<const uint4*>(half ? Tile->ql_od : Tile->ql_ev) + ti);
+            const uint2 qh = __ldg(reinterpret_cast<const uint2*>(half ? Tile->qh_od : Tile->qh_ev) + ti);
+            const uint32_t sc32 = __ldg(Tile->scales + ti);
+            r[0] = ql.x; r[1] = ql.y; r[2] = ql.z; r[3] = ql.w;
+            r[4] = qh.x; r[5] = qh.y;
+            r[6] = half ? (sc32 >> 16) : (sc32 & 0xFFFFu);
+            r[7] = __ldg(Tile->d + (lr * 8 + S_));
+        } else if constexpr (T == 8) {
+            /* SHALE_V082_Q6K_Q80_SOA_MOE: Q8_0 GateUp SoA -> 9 u32s */
+            const uint4 q0 = __ldg(reinterpret_cast<const uint4*>(half ? Tile->qs_od0 : Tile->qs_ev0) + ti);
+            const uint4 q1 = __ldg(reinterpret_cast<const uint4*>(half ? Tile->qs_od1 : Tile->qs_ev1) + ti);
+            const uint32_t d2 = __ldg(Tile->d2 + ti);
+            r[0] = q0.x; r[1] = q0.y; r[2] = q0.z; r[3] = q0.w;
+            r[4] = q1.x; r[5] = q1.y; r[6] = q1.z; r[7] = q1.w;
+            r[8] = half ? (d2 >> 16) : (d2 & 0xFFFFu);
         } else {
             const uint4 qv = reinterpret_cast<const uint4*>(half ? Tile->qs_od : Tile->qs_ev)[ti];
             r[0] = qv.x; r[1] = qv.y; r[2] = qv.z; r[3] = qv.w;
@@ -768,7 +787,9 @@ __device__ __forceinline__ void i8_load_kq_soa(const uint8_t* mat, int row, int 
     } else {
         using TileT = typename std::conditional<T == 11, strata::kernels::DownSlice8Tile64_Q3K,
                       typename std::conditional<T == 12, strata::kernels::DownSlice8Tile64_Q4K,
-                                                         strata::kernels::DownSlice8Tile64_Q5K>::type>::type;
+                      typename std::conditional<T == 13, strata::kernels::DownSlice8Tile64_Q5K,
+                      typename std::conditional<T == 14, strata::kernels::DownSlice8Tile64_Q6K,
+                                                         strata::kernels::DownSlice8Tile64_Q8_0>::type>::type>::type>::type;
         const int s8   = S_ * 4 + (ib >> 1);
         const int t64  = row >> 6;
         const int lr64 = row & 63;
@@ -783,6 +804,22 @@ __device__ __forceinline__ void i8_load_kq_soa(const uint8_t* mat, int row, int 
             const uint32_t sc24 = (uint32_t) __ldg(Tile->sc_lo + lr64) | ((uint32_t) __ldg(Tile->sc_hi + lr64) << 16);
             r[3] = (sc24 >> (12 * half)) & 0xFFFu;
             r[4] = __ldg(dn_d + (S_ * n_out + row));
+        } else if constexpr (T == 14) {
+            const uint16_t* dn_d = reinterpret_cast<const uint16_t*>(dn_slices + (K >> 6) * 32);
+            const uint4 ql = __ldg(reinterpret_cast<const uint4*>(half ? Tile->ql_od : Tile->ql_ev) + lr64);
+            const uint2 qh = __ldg(reinterpret_cast<const uint2*>(half ? Tile->qh_od : Tile->qh_ev) + lr64);
+            const uint32_t sc32 = __ldg(Tile->scales + lr64);
+            r[0] = ql.x; r[1] = ql.y; r[2] = ql.z; r[3] = ql.w;
+            r[4] = qh.x; r[5] = qh.y;
+            r[6] = half ? (sc32 >> 16) : (sc32 & 0xFFFFu);
+            r[7] = __ldg(dn_d + (S_ * n_out + row));
+        } else if constexpr (T == 8) {
+            const uint4 q0 = __ldg(reinterpret_cast<const uint4*>(half ? Tile->qs_od0 : Tile->qs_ev0) + lr64);
+            const uint4 q1 = __ldg(reinterpret_cast<const uint4*>(half ? Tile->qs_od1 : Tile->qs_ev1) + lr64);
+            const uint32_t d2 = __ldg(Tile->d2 + lr64);
+            r[0] = q0.x; r[1] = q0.y; r[2] = q0.z; r[3] = q0.w;
+            r[4] = q1.x; r[5] = q1.y; r[6] = q1.z; r[7] = q1.w;
+            r[8] = half ? (d2 >> 16) : (d2 & 0xFFFFu);
         } else {
             const uint32_t* dn_dm = reinterpret_cast<const uint32_t*>(dn_slices + (K >> 6) * 32);
             const uint4 qv = reinterpret_cast<const uint4*>(half ? Tile->qs_od : Tile->qs_ev)[lr64];
@@ -813,6 +850,24 @@ __device__ __forceinline__ void i8_convert_kq_soa(const uint32_t* r, uint32_t (&
         const float d = i8_half(r[4]);
         f0 = d * (float) ((int) (r[3] & 63u) - 32);
         f1 = d * (float) ((int) ((r[3] >> 6) & 63u) - 32);
+    } else if constexpr (T == 14) {
+        const uint32_t u0 = r[0], u1 = r[1], u2 = r[2], u3 = r[3], h0 = r[4], h1 = r[5];
+        auto sub32 = [](uint32_t v) -> uint32_t { return (((v | 0x80808080u) - 0x20202020u) ^ 0x80808080u); };
+        q[0] = sub32((u0 & 0x0f0f0f0fu) | ((h0 << 4) & 0x30303030u));
+        q[1] = sub32(((u0 >> 4) & 0x0f0f0f0fu) | ((h0 << 2) & 0x30303030u));
+        q[2] = sub32((u1 & 0x0f0f0f0fu) | (h0 & 0x30303030u));
+        q[3] = sub32(((u1 >> 4) & 0x0f0f0f0fu) | ((h0 >> 2) & 0x30303030u));
+        q[4] = sub32((u2 & 0x0f0f0f0fu) | ((h1 << 4) & 0x30303030u));
+        q[5] = sub32(((u2 >> 4) & 0x0f0f0f0fu) | ((h1 << 2) & 0x30303030u));
+        q[6] = sub32((u3 & 0x0f0f0f0fu) | (h1 & 0x30303030u));
+        q[7] = sub32(((u3 >> 4) & 0x0f0f0f0fu) | ((h1 >> 2) & 0x30303030u));
+        const float d = i8_half(r[7]);
+        f0 = d * (float) (int8_t) (r[6] & 255u);
+        f1 = d * (float) (int8_t) ((r[6] >> 8) & 255u);
+    } else if constexpr (T == 8) {
+        q[0] = r[0]; q[1] = r[1]; q[2] = r[2]; q[3] = r[3];
+        q[4] = r[4]; q[5] = r[5]; q[6] = r[6]; q[7] = r[7];
+        f0 = f1 = i8_half(r[8]);
     } else {
         if constexpr (T == 13) {
             const uint32_t qh = r[6];
@@ -1950,7 +2005,7 @@ i8m_k128_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_byte
     // Staging registers (PER=1 weight sub-block + NX activation uint4s + NSC activation scales)
     // K-Quant MoE True SoA (SOA_MODE=1/2, T=11/12/13) packs raw subblock into just 5/6/7 u32s -> full pipeline overlap & STACK=0!
     constexpr bool kKqMoeSoa = (SOA_MODE == 1 || SOA_MODE == 2) && strata::kernels::kq_soa_type_supported(T);
-    constexpr int  kRawN     = kKqMoeSoa ? (T == 11 ? 5 : (T == 12 ? 6 : 7)) : I8M_RAW<T>;
+    constexpr int  kRawN     = kKqMoeSoa ? (T == 11 ? 5 : (T == 12 ? 6 : (T == 13 ? 7 : (T == 14 ? 8 : 9)))) : I8M_RAW<T>;
     constexpr bool kDeferW   = (!kKqMoeSoa) && ((I8M_RAW<T> >= 16) || (T == 12 && NJ == 8 && OUT_F16));
     uint32_t wraw[kDeferW ? 1 : kRawN];
     uint4 xr[NX];

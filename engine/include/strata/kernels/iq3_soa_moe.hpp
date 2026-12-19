@@ -31,14 +31,15 @@ bool moe_det_enabled();
 
 STRATA_SOA_HD inline constexpr bool iq3_soa_type_supported(int ty) { return ty == 21 || ty == 18; }
 STRATA_SOA_HD inline constexpr bool iq2_soa_type_supported(int ty) { return ty == 16 || ty == 17 || ty == 22; }
-STRATA_SOA_HD inline constexpr bool kq_soa_type_supported(int ty)  { return ty == 11 || ty == 12 || ty == 13; }
+/* SHALE_V082_Q6K_Q80_SOA_MOE: Q6_K (14) + Q8_0 (8) 0-pad 0-spill persistent SoA MoE */
+STRATA_SOA_HD inline constexpr bool kq_soa_type_supported(int ty)  { return ty == 8 || ty == 11 || ty == 12 || ty == 13 || ty == 14; }
 inline bool moe_soa_type_supported(int ty) {
     return (iq3_soa_enabled() && iq3_soa_type_supported(ty)) ||
            (iq2_soa_enabled() && iq2_soa_type_supported(ty)) ||
            (kq_soa_enabled()  && kq_soa_type_supported(ty));
 }
 STRATA_SOA_HD inline constexpr bool moe_soa_type_any(int ty) {
-    return ty == 21 || ty == 18 || ty == 16 || ty == 17 || ty == 22 || ty == 11 || ty == 12 || ty == 13;
+    return ty == 21 || ty == 18 || ty == 16 || ty == 17 || ty == 22 || ty == 8 || ty == 11 || ty == 12 || ty == 13 || ty == 14;
 }
 // SHALE_V08_TP2_PHASE2A
 STRATA_SOA_HD inline constexpr bool iq3_soa_dims_supported(int n_embd, int n_ff) { return n_embd == 2048 && (n_ff == 512 || n_ff == 256); }
@@ -239,6 +240,52 @@ struct alignas(16) DownSlice8Tile64_Q5K {
 static_assert(sizeof(DownSlice8Tile64_Q5K) == 2752, "Q5_K Down tile must be 2752 B");
 static_assert(8 * 32 * sizeof(DownSlice8Tile64_Q5K) + 2 * 2048 * 4 == 2048 * 2 * 176,
               "Q5_K Down expert must have 0 B padding");
+
+// SHALE_V082_Q6K_Q80_SOA_MOE: Q6_K (type 14, 210 B / 256 weights) Zero-Padding True SoA Layouts:
+//   Gate+Up per expert = 64 x GateUpSoaTile16_Q6K = 1,720,320 B (TP=2 n_ff=256: 32 tiles = 860,160 B)
+//   Down    per expert = 256 x DownSlice8Tile64_Q6K + uint16_t d[2 * 2048] = 860,160 B (TP=2: 128 tiles + 2048*2 = 430,080 B)
+struct alignas(16) GateUpSoaTile16_Q6K {
+    uint32_t ql_ev[16 * 32 * 4];  // 8,192 B (16 rows x 32 lanes x uint4 low-4b for even subblock)
+    uint32_t ql_od[16 * 32 * 4];  // 8,192 B (16 rows x 32 lanes x uint4 low-4b for odd  subblock)
+    uint32_t qh_ev[16 * 32 * 2];  // 4,096 B (16 rows x 32 lanes x uint2 high-2b for even subblock)
+    uint32_t qh_od[16 * 32 * 2];  // 4,096 B (16 rows x 32 lanes x uint2 high-2b for odd  subblock)
+    uint32_t scales[16 * 32];     // 2,048 B (16 rows x 32 lanes x 4 x int8_t scales: ev_lo, ev_hi, od_lo, od_hi)
+    uint16_t d[16 * 8];           //   256 B (16 rows x 8 superblocks x fp16)
+};
+static_assert(sizeof(GateUpSoaTile16_Q6K) == 16 * 8 * 210, "Q6_K GateUp tile must have 0 B padding");
+
+struct alignas(16) DownSlice8Tile64_Q6K {
+    uint32_t ql_ev[64 * 4];       // 1,024 B (64 rows x uint4 for even subblock)
+    uint32_t ql_od[64 * 4];       // 1,024 B (64 rows x uint4 for odd  subblock)
+    uint32_t qh_ev[64 * 2];       //   512 B (64 rows x uint2 for even subblock)
+    uint32_t qh_od[64 * 2];       //   512 B (64 rows x uint2 for odd  subblock)
+    uint32_t scales[64];          //   256 B (64 rows x 4 x int8_t scales)
+};
+static_assert(sizeof(DownSlice8Tile64_Q6K) == 3328, "Q6_K Down tile must be 3328 B");
+static_assert(8 * 32 * sizeof(DownSlice8Tile64_Q6K) + 2 * 2048 * 2 == 2048 * 2 * 210,
+              "Q6_K Down expert must have 0 B padding");
+
+// SHALE_V082_Q6K_Q80_SOA_MOE: Q8_0 (type 8, 34 B / 32 weights -> 272 B / 256 weights) Zero-Padding True SoA Layouts:
+//   Stores per-pair half2{d_ev, d_od} inline inside each tile (zero tail d[] array for Down!).
+struct alignas(16) GateUpSoaTile16_Q8_0 {
+    uint32_t qs_ev0[16 * 32 * 4]; // 8,192 B (even block weights 0..15)
+    uint32_t qs_ev1[16 * 32 * 4]; // 8,192 B (even block weights 16..31)
+    uint32_t qs_od0[16 * 32 * 4]; // 8,192 B (odd  block weights 0..15)
+    uint32_t qs_od1[16 * 32 * 4]; // 8,192 B (odd  block weights 16..31)
+    uint32_t d2[16 * 32];         // 2,048 B (half2{d_ev, d_od} per (lr, lane))
+};
+static_assert(sizeof(GateUpSoaTile16_Q8_0) == 16 * 8 * 272, "Q8_0 GateUp tile must have 0 B padding");
+
+struct alignas(16) DownSlice8Tile64_Q8_0 {
+    uint32_t qs_ev0[64 * 4];      // 1,024 B (even block weights 0..15)
+    uint32_t qs_ev1[64 * 4];      // 1,024 B (even block weights 16..31)
+    uint32_t qs_od0[64 * 4];      // 1,024 B (odd  block weights 0..15)
+    uint32_t qs_od1[64 * 4];      // 1,024 B (odd  block weights 16..31)
+    uint32_t d2[64];              //   256 B (half2{d_ev, d_od} inline)
+};
+static_assert(sizeof(DownSlice8Tile64_Q8_0) == 4352, "Q8_0 Down tile must be 4352 B");
+static_assert(8 * 32 * sizeof(DownSlice8Tile64_Q8_0) == 2048 * 2 * 272,
+              "Q8_0 Down expert must have 0 B padding");
 
 // GPU streaming Tile-Local SoA repack (operates on a single expert or small contiguous batch <= 128 MiB scratch).
 // src_gate_aos: [n_experts, n_ff, n_embd] AoS; src_up_aos: [n_experts, n_ff, n_embd] AoS -> dst_soa (strided by dst_stride).
