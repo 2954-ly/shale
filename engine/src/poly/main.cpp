@@ -902,7 +902,29 @@ struct Session {
             strata::spec::DraftPolicy det_policy(most);
             Guesses det_guesses;
             if (fixed_det) {
-                if (!det_policy.fixed()) det_policy.set_fixed_costs(nullptr, 0);
+                /* SHALE_V082_FIX_T0_SLOPE: full-VRAM GPUs (especially TP=2 NVLink) have flat ~0.03-0.05/tok verify cost;
+                 * never choke T=0 with CPU-offload kShape (+0.35..0.40/tok) or single-GPU 0.18 slope! */
+                if (!det_policy.fixed()) {
+                    if (engine.all_cached()) {
+                        static const double dcut_floor = [] {
+                            const char* v = std::getenv("STRATA_DCUT_SLOPE_FLOOR");
+                            if (v && v[0] != '\0') {
+                                const double x = std::strtod(v, nullptr);
+                                if (x >= 0.01 && x <= 0.50) return x;
+                            }
+                            return 0.03;
+                        }();
+                        const double step_r = engine.guesses_at_once() ? dcut_floor : std::max(0.03, dcut_floor);
+                        const double ask_r  = engine.guesses_at_once() ? 0.10 : 0.05;
+                        double gpu_tab[strata::spec::DraftPolicy::kMaxT];
+                        for (int i = 0; i < strata::spec::DraftPolicy::kMaxT; ++i)
+                            gpu_tab[i] = 1.0 + step_r * double(i);
+                        det_policy.set_fixed_costs(gpu_tab, most);
+                        det_guesses.set_fixed_ratios(step_r, ask_r);
+                    } else {
+                        det_policy.set_fixed_costs(nullptr, 0);
+                    }
+                }
                 det_guesses.set_fixed(true);
             }
             strata::spec::DraftPolicy& req_policy = fixed_det ? det_policy : policy;

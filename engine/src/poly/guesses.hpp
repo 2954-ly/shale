@@ -85,6 +85,8 @@ public:
     static bool fixed_env_enabled() { return fixed_env_override() == 1; }
 
     void set_fixed(bool on) { fixed_ = on; }
+    /* SHALE_V082_FIX_T0_SLOPE: allow full-VRAM TP=2 flat static ratios without wall-clock reads */
+    void set_fixed_ratios(double step, double ask) { fixed_step_ov_ = step; fixed_ask_ov_ = ask; }
     bool fixed() const { return fixed_; }
 
     /// A round begins.  `blocks`: the block may be asked in it.  `at_once`: the first draft call makes the whole
@@ -306,7 +308,7 @@ private:
         }
         return std::min(0.25, slope_floor * 2.5) * one_;
     }
-    static double fixed_step_ratio(bool at_once) {
+    double fixed_step_ratio(bool at_once) const {
         static const double env_step = [] {
             const char* v = std::getenv("STRATA_GUESS_FIXED_STEP");
             if (v && v[0] != '\0') {
@@ -316,10 +318,11 @@ private:
             return -1.0;
         }();
         if (env_step > 0.0) return env_step;
+        if (fixed_step_ov_ > 0.0) return fixed_step_ov_;
         if (at_once) return 0.18;
         return dyn_window_enabled() ? 0.15 : kUnmeasured;
     }
-    static double fixed_ask_ratio(bool at_once) {
+    double fixed_ask_ratio(bool at_once) const {
         static const double env_ask = [] {
             const char* v = std::getenv("STRATA_GUESS_FIXED_ASK");
             if (v && v[0] != '\0') {
@@ -329,6 +332,7 @@ private:
             return -1.0;
         }();
         if (env_ask >= 0.0) return env_ask;
+        if (fixed_ask_ov_ >= 0.0) return fixed_ask_ov_;
         return at_once ? 0.15 : 0.08;
     }
     double unmeasured_step() const { return (dyn_window_enabled() && !at_once_) ? 0.18 : kUnmeasured; }
@@ -339,6 +343,7 @@ private:
     }
 
     bool fixed_ = false;
+    double fixed_step_ov_ = -1.0, fixed_ask_ov_ = -1.0;
     long long round_ = 0;                            // the first is 1
     double ms_[spec::DraftPolicy::kMaxT + 1] = {};   // a round's verify time by its window's tokens
     long long at_[spec::DraftPolicy::kMaxT + 1] = {};   // the round that time is of; 0: none yet
