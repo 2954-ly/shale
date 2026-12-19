@@ -31,7 +31,7 @@ bool moe_det_enabled();
 
 STRATA_SOA_HD inline constexpr bool iq3_soa_type_supported(int ty) { return ty == 21 || ty == 18; }
 STRATA_SOA_HD inline constexpr bool iq2_soa_type_supported(int ty) { return ty == 16 || ty == 17 || ty == 22; }
-/* SHALE_V082_Q6K_Q80_SOA_MOE_V2: Q6_K (14) + Q8_0 (8) 0-pad 0-spill persistent SoA MoE */
+/* SHALE_V082_Q6K_Q80_SOA_MOE_V3: Q6_K (14) + Q8_0 (8) 0-pad 0-spill persistent SoA MoE */
 STRATA_SOA_HD inline constexpr bool kq_soa_type_supported(int ty)  { return ty == 8 || ty == 11 || ty == 12 || ty == 13 || ty == 14; }
 inline bool moe_soa_type_supported(int ty) {
     return (iq3_soa_enabled() && iq3_soa_type_supported(ty)) ||
@@ -241,7 +241,7 @@ static_assert(sizeof(DownSlice8Tile64_Q5K) == 2752, "Q5_K Down tile must be 2752
 static_assert(8 * 32 * sizeof(DownSlice8Tile64_Q5K) + 2 * 2048 * 4 == 2048 * 2 * 176,
               "Q5_K Down expert must have 0 B padding");
 
-// SHALE_V082_Q6K_Q80_SOA_MOE_V2: Q6_K (type 14, 210 B / 256 weights) Zero-Padding True SoA Layouts:
+// SHALE_V082_Q6K_Q80_SOA_MOE_V3: Q6_K (type 14, 210 B / 256 weights) Zero-Padding True SoA Layouts:
 //   Gate+Up per expert = 64 x GateUpSoaTile16_Q6K = 1,720,320 B (TP=2 n_ff=256: 32 tiles = 860,160 B)
 //   Down    per expert = 256 x DownSlice8Tile64_Q6K + uint16_t d[2 * 2048] = 860,160 B (TP=2: 128 tiles + 2048*2 = 430,080 B)
 struct alignas(16) GateUpSoaTile16_Q6K {
@@ -265,7 +265,7 @@ static_assert(sizeof(DownSlice8Tile64_Q6K) == 3328, "Q6_K Down tile must be 3328
 static_assert(8 * 32 * sizeof(DownSlice8Tile64_Q6K) + 2 * 2048 * 2 == 2048 * 2 * 210,
               "Q6_K Down expert must have 0 B padding");
 
-// SHALE_V082_Q6K_Q80_SOA_MOE_V2: Q8_0 (type 8, 34 B / 32 weights -> 272 B / 256 weights) Zero-Padding True SoA Layouts:
+// SHALE_V082_Q6K_Q80_SOA_MOE_V3: Q8_0 (type 8, 34 B / 32 weights -> 272 B / 256 weights) Zero-Padding True SoA Layouts:
 //   Stores per-pair half2{d_ev, d_od} inline inside each tile (zero tail d[] array for Down!).
 struct alignas(16) GateUpSoaTile16_Q8_0 {
     uint32_t qs_ev0[16 * 32 * 4]; // 8,192 B (even block weights 0..15)
