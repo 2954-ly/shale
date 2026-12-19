@@ -102,6 +102,8 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     LOW_EFFORT,
     PAR_COUNTERS,
     PICTURE_FORMATS,
+    PLAN_LOOP_CHARS,
+    PLANNING_WRAP_UP,
     PP_CHUNK_MAX,
     PP_FLOOR_TOK_S,
     PP_SLACK,
@@ -116,11 +118,13 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     V1_V1_ALIASES,
     VISION_START,
     _timeout_env,
+    content_loop_metrics,
     engine_frozen,
     fit_floor,
     focused_recovery_prompt,
     listen_problem,
     collapse_tool_loop_history,
+    planning_loop_metrics,
     prune_reasoning_history,
     prune_reasoning_loop,
     reasoning_repeat_coverage,
@@ -4946,6 +4950,8 @@ class Service:
         self.vision_no_shrink_said = False
         self.last_image_at = 0.0                         # when an image turn last ended (the elastic encoder's idle)
         self.reasoning_loop_recovery = False
+        self.reasoning_plan_loop_recovery = False        # opt-in: catch a short planning loop and ask for the next action
+        self.content_loop_recovery = False               # opt-in: stop an answer that repeats a planning loop
         self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
@@ -7641,6 +7647,9 @@ class Service:
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
+        plan_looped, plan_report, next_plan_check = False, None, LOOP_CHECK_EVERY   # opt-in: short planning loops
+        content_looped, content_report, next_content_check = False, None, LOOP_CHECK_EVERY  # opt-in: answer-side loop
+        content_text = ""                               # tail of the answer text while content_loop_recovery is on
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
@@ -7790,7 +7799,7 @@ class Service:
                         gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
                             else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
                         recover_prompt = None
-                        seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
+                        seg, wrap, leaving, wrap_plan = [], False, False, False   # this pass's tokens; the budget is reached; closed
                         guard_dup = None                # a tool call equal to one already executed in this user turn
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         opens = False                   # the thinking is over: write the forced call's opening
@@ -7856,8 +7865,10 @@ class Service:
                                     last_print = self._progress(last_print, st=st)
                                     last_print_pc = now_pc
                                 for ev in evs:
-                                    if self.reasoning_loop_recovery and ev.kind == "reasoning":
+                                    if (self.reasoning_loop_recovery or self.reasoning_plan_loop_recovery) and ev.kind == "reasoning":
                                         reasoning_text += ev.text or ""
+                                    if self.content_loop_recovery and ev.kind == "content":
+                                        content_text = (content_text + (ev.text or ""))[-PLAN_LOOP_CHARS:]
                                     if ev.kind in ("content", "tool_start", "tool_call"):
                                         answered = True
                                     yield "event", ev
@@ -7889,6 +7900,25 @@ class Service:
                                             recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
                                             if recover_prompt is not None:
                                                 break
+                                if (self.reasoning_plan_loop_recovery and not plan_looped
+                                        and parser.state == "reasoning" and n >= next_plan_check
+                                        and not parser.buf and not parser.pending and not detok.pending()):
+                                    next_plan_check = n + LOOP_CHECK_EVERY
+                                    plan_report = planning_loop_metrics(reasoning_text)
+                                    if plan_report is not None:
+                                        plan_looped = True
+                                        wrap = True
+                                        wrap_plan = True
+                                        break
+                                if (self.content_loop_recovery and not content_looped
+                                        and parser.state == "content" and n >= next_content_check
+                                        and not parser.buf and not parser.pending and not detok.pending()):
+                                    next_content_check = n + LOOP_CHECK_EVERY
+                                    content_report = content_loop_metrics(content_text)
+                                    if content_report is not None:
+                                        content_looped = True
+                                        finish = "length"
+                                        break
                                 if budget and parser.state == "reasoning":
                                     thought += 1
                                     # at a clean point: no tag held back, no character split across tokens
@@ -8098,14 +8128,15 @@ class Service:
                         if wrap:
                             budget = st["thinking_budget"] = None
                             sampling, restore_sampling_pending = base_sampling, False
+                            wrap_text = PLANNING_WRAP_UP if wrap_plan else REASONING_WRAP_UP
                             if self.call_format == "inkling":
                                 # #273: Inkling 2's thinking is a block of its own.  End it as the model does and open
                                 # the next one, whose kind (text, or a call's tool name) the model writes; a forced
                                 # call's opening starts with that INK_MSG itself.
-                                text = (REASONING_WRAP_UP.partition("\n" + THINK_END)[0] + INK_END
+                                text = (wrap_text.partition("\n" + THINK_END)[0] + INK_END
                                         + (force or INK_MSG))
                             else:
-                                text = closed_with(REASONING_WRAP_UP, parser.think_end,
+                                text = closed_with(wrap_text, parser.think_end,
                                                    compact=self.compact_think) + (force or "")
                         elif self.call_format == "inkling":     # a block of its own: no blank line before it
                             text = force
@@ -8116,8 +8147,14 @@ class Service:
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
                         if wrap:
-                            print(f"[strata] thinking budget reached ({thought} tokens): wrapping up the thinking",
-                                  flush=True)
+                            if wrap_plan:
+                                cues, tokens, coverage = plan_report or (0, 0, 0.0)
+                                print(f"[strata] planning loop detected at {n} tokens ({cues} planning phrases, "
+                                      f"{tokens} tokens, repeated coverage={coverage:.3f}): closing the thinking "
+                                      "and asking for the next action (reasoning_plan_loop_recovery)", flush=True)
+                            else:
+                                print(f"[strata] thinking budget reached ({thought} tokens): wrapping up the thinking",
+                                      flush=True)
                         for t in extra:
                             n += 1
                             raw_ids.append(t)
@@ -8136,6 +8173,11 @@ class Service:
                         print(f"[strata] the thinking repeated the same passages (coverage={repeat_coverage:.3f}) at "
                               f"{n} tokens: ended as \"length\" (reasoning_loop_recovery: \"stop\" in "
                               "strata-<model>.json; remove it to turn this off)", flush=True)
+                    elif content_looped:
+                        cues, tokens, coverage = content_report or (0, 0, 0.0)
+                        print(f"[strata] the answer repeated a planning loop at {n} tokens ({cues} planning phrases, "
+                              f"{tokens} tokens, repeated coverage={coverage:.3f}): ended as \"length\" "
+                              "(content_loop_recovery in strata-<model>.json; remove it to turn this off)", flush=True)
                     elif repeated:
                         print(f"[strata] the reply repeated one token ({self.tok.decode([run_tok])!r}) "
                               f"{run_len} times in a row: ended as \"length\" (repeat_stop_tokens in "
@@ -8180,6 +8222,8 @@ class Service:
                                 "prompt_total": len(ids), "prompt_read": last.get("prompt_read"),
                                 "reasoning_recoveries": recovery_count,
                                 "reasoning_repeat_coverage": round(repeat_coverage, 3),
+                                "reasoning_plan_loop": plan_looped,
+                                "content_plan_loop": content_looped,
                                 "engine_generated": last.get("generated"),
                                 "prompt_ms": last.get("prompt_ms"), "decode_ms": last.get("decode_ms"),
                                 "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
@@ -10928,6 +10972,8 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         loops = "recover"
     if loops is not False and loops not in ("stop", "recover"):
         raise ValueError(f"\"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", not {loops!r}")
+    plan_loops = flag("reasoning_plan_loop_recovery")   # opt-in: short planning loops are wrapped up to ask for action
+    content_loops = flag("content_loop_recovery")       # opt-in: an answer that repeats a planning loop is stopped early
     try:
         timeout = float(cfg.get("before_load_timeout_s") or BEFORE_LOAD_TIMEOUT_S)
     except (TypeError, ValueError):
@@ -10956,6 +11002,8 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "repeat_stop_tokens": rs,
         "reasoning_budget_tokens": budget if budget is not None else 0,
         "reasoning_loop_recovery": loops,
+        "reasoning_plan_loop_recovery": plan_loops,
+        "content_loop_recovery": content_loops,
         "idle_unload_s": over["idle_unload_s"] if "idle_unload_s" in over else
         number("idle_unload_s", float, "a number of seconds"),
         "min_free_vram_mib": over["min_free_vram_mib"] if "min_free_vram_mib" in over else
@@ -11667,6 +11715,20 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", "
                          f"not {recovery!r}")
     svc.reasoning_loop_recovery = recovery
+    plan_loops = cfg.get("reasoning_plan_loop_recovery", False)   # opt-in: short planning loops are wrapped up to ask for action
+    if not isinstance(plan_loops, bool):
+        raise SystemExit(f"[strata] config \"reasoning_plan_loop_recovery\" must be true or false, not {plan_loops!r}")
+    svc.reasoning_plan_loop_recovery = plan_loops
+    if plan_loops:
+        print("[strata] planning-loop guard: on (a reasoning turn that only restates a plan is closed and asked to "
+              "take the next action; reasoning_plan_loop_recovery)", flush=True)
+    content_loops = cfg.get("content_loop_recovery", False)   # opt-in: an answer that repeats a planning loop is stopped early
+    if not isinstance(content_loops, bool):
+        raise SystemExit(f"[strata] config \"content_loop_recovery\" must be true or false, not {content_loops!r}")
+    svc.content_loop_recovery = content_loops
+    if content_loops:
+        print("[strata] content-loop guard: on (an answer that only repeats a plan is stopped early; "
+              "content_loop_recovery)", flush=True)
     svc.gpu_index = monitored_gpu(gpu_list(cfg), env if a.engine == "strata" else None, cfg.get("backend"))   # the card the engine runs on (#51, #4640)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
     if a.engine == "strata" and groups:                 # replicas: every card of every group
