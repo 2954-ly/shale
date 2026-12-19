@@ -742,7 +742,8 @@ __device__ __forceinline__ void i8_load_kq_soa(const uint8_t* mat, int row, int 
                       typename std::conditional<T == 12, strata::kernels::GateUpSoaTile16_Q4K,
                       typename std::conditional<T == 13, strata::kernels::GateUpSoaTile16_Q5K,
                       typename std::conditional<T == 14, strata::kernels::GateUpSoaTile16_Q6K,
-                                                         strata::kernels::GateUpSoaTile16_Q8_0>::type>::type>::type>::type;
+                      typename std::conditional<T == 23, strata::kernels::GateUpSoaTile16_IQ4XS,
+                                                         strata::kernels::GateUpSoaTile16_Q8_0>::type>::type>::type>::type>::type;
         const int n_ff     = n_out >> 1;
         const int is_up    = (row >= n_ff) ? 1 : 0;
         const int r_ff     = row - (is_up ? n_ff : 0);
@@ -777,6 +778,16 @@ __device__ __forceinline__ void i8_load_kq_soa(const uint8_t* mat, int row, int 
             r[0] = q0.x; r[1] = q0.y; r[2] = q0.z; r[3] = q0.w;
             r[4] = q1.x; r[5] = q1.y; r[6] = q1.z; r[7] = q1.w;
             r[8] = half ? (d2 >> 16) : (d2 & 0xFFFFu);
+        } else if constexpr (T == 23) {
+            /* SHALE_V082_IQ4XS_SOA_MOE_V1: IQ4_XS GateUp SoA -> 5 u32s (strictly 0-spill!) */
+            const uint4 qs = __ldg(reinterpret_cast<const uint4*>(half ? Tile->qs_od : Tile->qs_ev) + ti);
+            const uint32_t d_sh = __ldg(Tile->d_sh + (lr * 8 + S_));
+            const uint32_t sc_l = (uint32_t) __ldg(Tile->scales_l + ti);
+            const uint32_t sh4  = (d_sh >> (16 + 4 * (ib >> 1))) & 0xFu;
+            const uint32_t ls   = half ? ((sc_l >> 4) | ((sh4 & 0xCu) << 2))
+                                       : ((sc_l & 0xFu) | ((sh4 & 3u) << 4));
+            r[0] = qs.x; r[1] = qs.y; r[2] = qs.z; r[3] = qs.w;
+            r[4] = (d_sh & 0xFFFFu) | (ls << 16);
         } else {
             const uint4 qv = reinterpret_cast<const uint4*>(half ? Tile->qs_od : Tile->qs_ev)[ti];
             r[0] = qv.x; r[1] = qv.y; r[2] = qv.z; r[3] = qv.w;
@@ -790,7 +801,8 @@ __device__ __forceinline__ void i8_load_kq_soa(const uint8_t* mat, int row, int 
                       typename std::conditional<T == 12, strata::kernels::DownSlice8Tile64_Q4K,
                       typename std::conditional<T == 13, strata::kernels::DownSlice8Tile64_Q5K,
                       typename std::conditional<T == 14, strata::kernels::DownSlice8Tile64_Q6K,
-                                                         strata::kernels::DownSlice8Tile64_Q8_0>::type>::type>::type>::type;
+                      typename std::conditional<T == 23, strata::kernels::DownSlice8Tile64_IQ4XS,
+                                                         strata::kernels::DownSlice8Tile64_Q8_0>::type>::type>::type>::type>::type;
         const int s8   = S_ * 4 + (ib >> 1);
         const int t64  = row >> 6;
         const int lr64 = row & 63;
@@ -822,6 +834,16 @@ __device__ __forceinline__ void i8_load_kq_soa(const uint8_t* mat, int row, int 
             r[0] = q0.x; r[1] = q0.y; r[2] = q0.z; r[3] = q0.w;
             r[4] = q1.x; r[5] = q1.y; r[6] = q1.z; r[7] = q1.w;
             r[8] = half ? (d2 >> 16) : (d2 & 0xFFFFu);
+        } else if constexpr (T == 23) {
+            const uint32_t* dn_d = reinterpret_cast<const uint32_t*>(dn_slices + (K >> 6) * 32);
+            const uint4 qs = __ldg(reinterpret_cast<const uint4*>(half ? Tile->qs_od : Tile->qs_ev) + lr64);
+            const uint32_t d_sh = __ldg(dn_d + (S_ * n_out + row));
+            const uint32_t sc_l = (uint32_t) __ldg(Tile->scales_l + lr64);
+            const uint32_t sh4  = (d_sh >> (16 + 4 * (ib >> 1))) & 0xFu;
+            const uint32_t ls   = half ? ((sc_l >> 4) | ((sh4 & 0xCu) << 2))
+                                       : ((sc_l & 0xFu) | ((sh4 & 3u) << 4));
+            r[0] = qs.x; r[1] = qs.y; r[2] = qs.z; r[3] = qs.w;
+            r[4] = (d_sh & 0xFFFFu) | (ls << 16);
         } else {
             const uint32_t* dn_dm = reinterpret_cast<const uint32_t*>(dn_slices + (K >> 6) * 32);
             const uint4 qv = reinterpret_cast<const uint4*>(half ? Tile->qs_od : Tile->qs_ev)[lr64];
@@ -870,6 +892,20 @@ __device__ __forceinline__ void i8_convert_kq_soa(const uint32_t* r, uint32_t (&
         q[0] = r[0]; q[1] = r[1]; q[2] = r[2]; q[3] = r[3];
         q[4] = r[4]; q[5] = r[5]; q[6] = r[6]; q[7] = r[7];
         f0 = f1 = i8_half(r[8]);
+    } else if constexpr (T == 23) {
+        auto lut16 = [](uint32_t q4, uint32_t& lo, uint32_t& hi) {
+            constexpr uint32_t t0 = 0xBFAD9881u, t1 = 0xF6EADDCFu, t2 = 0x26190D01u, t3 = 0x71594535u;
+            const uint32_t sel = 0x32103210u | ((q4 & 0x88888888u) >> 1);
+            const uint32_t m0 = __byte_perm(__byte_perm(t0, t1, q4), __byte_perm(t2, t3, q4), sel);
+            const uint32_t m1 = __byte_perm(__byte_perm(t0, t1, q4 >> 16), __byte_perm(t2, t3, q4 >> 16), sel >> 16);
+            lo = __byte_perm(m0, m1, 0x6420);
+            hi = __byte_perm(m0, m1, 0x7531);
+        };
+        lut16(r[0], q[0], q[4]);
+        lut16(r[1], q[1], q[5]);
+        lut16(r[2], q[2], q[6]);
+        lut16(r[3], q[3], q[7]);
+        f0 = f1 = i8_half(r[4]) * (float) ((int) (r[4] >> 16) - 32);
     } else {
         if constexpr (T == 13) {
             const uint32_t qh = r[6];
@@ -1973,7 +2009,7 @@ i8m_k128_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_byte
     }
 
     uint32_t kv[4] = {0, 0, 0, 0};
-    if constexpr (T == 20 || T == 23) {
+    if constexpr ((T == 20 || T == 23) && !((SOA_MODE == 1 || SOA_MODE == 2) && strata::kernels::kq_soa_type_supported(T))) {
         const uint32_t* t = (const uint32_t*) kvalues_iq4nl;
 #pragma unroll
         for (int i = 0; i < 4; ++i) kv[i] = t[i];
@@ -2007,8 +2043,8 @@ i8m_k128_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_byte
     // Staging registers (PER=1 weight sub-block + NX activation uint4s + NSC activation scales)
     // K-Quant MoE True SoA (SOA_MODE=1/2, T=11/12/13) packs raw subblock into just 5/6/7 u32s -> full pipeline overlap & STACK=0!
     constexpr bool kKqMoeSoa = (SOA_MODE == 1 || SOA_MODE == 2) && strata::kernels::kq_soa_type_supported(T);
-    constexpr int  kRawN     = kKqMoeSoa ? (T == 11 ? 5 : (T == 12 ? 6 : ((T == 13 || T == 14) ? 7 : 9))) : I8M_RAW<T>;
-    constexpr bool kDeferW   = ((!kKqMoeSoa) && ((I8M_RAW<T> >= 16) || (T == 12 && NJ == 8 && OUT_F16))) || (kKqMoeSoa && T == 8 && NJ == 8);
+    constexpr int  kRawN     = kKqMoeSoa ? ((T == 11 || T == 23) ? 5 : (T == 12 ? 6 : ((T == 13 || T == 14) ? 7 : 9))) : I8M_RAW<T>;
+    constexpr bool kDeferW   = ((!kKqMoeSoa) && ((I8M_RAW<T> >= 16) || (T == 12 && NJ == 8 && OUT_F16))) || (kKqMoeSoa && (T == 8 || T == 23) && NJ == 8);
     uint32_t wraw[kDeferW ? 1 : kRawN];
     uint4 xr[NX];
     float xdr[NSC];
@@ -2431,7 +2467,7 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
     const int m12 = (card.arch == 750) ? i8m_m12_opt_mask() : 0;
     const int k128 = (card.arch == 750 && (K % 256) == 0 && wr == 64) ? i8m_k128_mask() : 0;
     /* SHALE_V082_Q6K_Q80_SOA_MOE_V3: unlock full-speed 2-CTA/SM kK128Moe8 INT8 TC prefill for Q6_K (14) & Q8_0 (8) */
-    constexpr bool kK128Moe8_Promote = (SOA_MODE == 1 || SOA_MODE == 2) && (T == 8 || T == 11 || T == 12 || T == 13 || T == 14 || T == 16 || T == 18 || T == 21);
+    constexpr bool kK128Moe8_Promote = (SOA_MODE == 1 || SOA_MODE == 2) && (T == 8 || T == 11 || T == 12 || T == 13 || T == 14 || T == 16 || T == 18 || T == 21 || T == 23);
     if ((out_f16 || (kK128Moe8_Promote && (k128 & 32))) && nj == 1) nj = 2;
     if ((k128 != 0 || out_f16) && card.arch == 750 && (K % 256) == 0 && wr == 64 && (nj == 8 || nj == 4 || nj == 2)) {
         auto launch_k128_with_tasks = [&](auto nj_tag, auto bg_tag, auto f16_tag) -> bool {
@@ -2466,7 +2502,7 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
         constexpr bool kK128DenseK = (SOA_MODE == 3 || SOA_MODE == 0) && (T == 12 || T == 13 || T == 14 || T == 23);
         constexpr bool kK128MoeK   = (SOA_MODE == 0) && (T == 11 || T == 12 || T == 13);
         constexpr bool kK128Q8     = (SOA_MODE == 4 || SOA_MODE == 0) && T == 8;
-        constexpr bool kK128Moe8   = (SOA_MODE == 1 || SOA_MODE == 2) && (T == 8 || T == 11 || T == 12 || T == 13 || T == 14 || T == 16 || T == 18 || T == 21);
+        constexpr bool kK128Moe8   = (SOA_MODE == 1 || SOA_MODE == 2) && (T == 8 || T == 11 || T == 12 || T == 13 || T == 14 || T == 16 || T == 18 || T == 21 || T == 23);
         constexpr bool kK128MoeGG  = (SOA_MODE == 1 || SOA_MODE == 2) && (T == 17 || T == 22);
         constexpr bool kK128Iq1m   = (SOA_MODE == 0) && (T == 29);
         if constexpr (kK128MoeK) {
