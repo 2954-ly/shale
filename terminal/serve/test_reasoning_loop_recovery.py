@@ -277,6 +277,20 @@ class ReasoningLoopRecovery(unittest.TestCase):
                 list(service.run(self.ids, True, [], 2000, {}, threading.Event()))
                 self.assertEqual(len(engine.calls), calls)
 
+    def test_qwen4_concise_effort_sentence_is_recovered(self):
+        """Qwen4's template emits `Reasoning effort is set to xhigh.` / `high.` (without Qwen3.8's long sentence)."""
+        for effort in ("xhigh", "high"):
+            with self.subTest(effort=effort):
+                ids = self.tok.encode(
+                    f'<|im_start|>system\nReasoning effort is set to {effort}.\n\n# Tools<|im_end|>\n'
+                    '<|im_start|>user\nSolve<|im_end|>\n<|im_start|>assistant\n<think>\n', parse_special=True)
+                rec = focused_recovery_prompt(self.tok, ids, self.tok.encode('partial thought'))
+                self.assertIsNotNone(rec)
+                decoded = self.tok.decode(rec)
+                self.assertIn('Reasoning effort is set to low.\n\n# Tools', decoded)
+                self.assertNotIn(f'Reasoning effort is set to {effort}.', decoded)
+                self.assertTrue(decoded.endswith('partial thought'))
+
     def test_disabled_is_one_pass(self):
         engine, events = self.run_case(False)
         self.assertEqual(len(engine.calls), 1)
