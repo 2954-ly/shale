@@ -7027,12 +7027,21 @@ bool Engine::try_lin_fp16tc(const Dev& w, const float* x, float* y, int n, bool 
         }
     }
 #endif
+    // SHALE_V08_TP2_ODD_N_F16_FIX: reuse cached xh_f16_off_ even when allocated with padded hc_n_eff (odd n)
     size_t x_off = 0;
-    void* const x_buf = xh_f16_buf(x_bytes, w_bytes, &x_off);
-    if (!x_buf) return false;
-    const bool hit = (xh_f16_x_ == x && xh_f16_n_ == n && xh_f16_k_ == w.n_in && xh_f16_off_ == x_off);
-    // Invalidate stale cached xh_f16 if our weight write at [0, w_bytes) overlaps an old cached xh_f16.
-    if (!hit && xh_f16_x_ && w_bytes > xh_f16_off_) clear_xh_f16();
+    void* x_buf = nullptr;
+    bool hit = false;
+    const size_t w_aligned = (w_bytes + 255u) & ~size_t(255u);
+    if (xh_f16_x_ == x && xh_f16_n_ == n && xh_f16_k_ == w.n_in && w_aligned <= xh_f16_off_) {
+        x_off = xh_f16_off_;
+        x_buf = reinterpret_cast<uint8_t*>(fp16tc_base()) + x_off;
+        hit = true;
+    } else {
+        x_buf = xh_f16_buf(x_bytes, w_bytes, &x_off);
+        if (!x_buf) return false;
+        // Invalidate stale cached xh_f16 if our weight write at [0, w_bytes) overlaps an old cached xh_f16.
+        if (xh_f16_x_ && w_bytes > xh_f16_off_) clear_xh_f16();
+    }
     uint16_t* const w_f16 = reinterpret_cast<uint16_t*>(fp16tc_base());
     bool deq_ok = false;
     if (w.soa == 1) {
@@ -7211,14 +7220,24 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
 #endif
         if (n >= kStageRows && (w.type == kTypeF32 || (wf_ && count <= bf16_max_))) {
 #if !defined(STRATA_GPU_METAL)
+            // SHALE_V08_TP2_ODD_N_F16_FIX: reuse xh_f16_off_ on odd-n padded ag_f16 so BF16 GEMMs never read stale xn_ or clobber ag_f16
             if (w.type == kTypeBF16 && per == w.n_out && (pf_m7_opt_mask() & 1)) {
                 void* const tc_base = fp16tc_base();
                 const size_t w_bytes = count * 2u;
                 const size_t x_bytes = (size_t) n * (size_t) w.n_in * 2u;
                 size_t x_off = 0;
-                void* const x_cache = xh_f16_buf(x_bytes, w_bytes, &x_off);
+                void* x_cache = nullptr;
+                bool hit = false;
+                const size_t w_aligned = (w_bytes + 255u) & ~size_t(255u);
+                if (tc_base && xh_f16_x_ == x && xh_f16_n_ == n && xh_f16_k_ == w.n_in && w_aligned <= xh_f16_off_) {
+                    x_off = xh_f16_off_;
+                    x_cache = reinterpret_cast<uint8_t*>(tc_base) + x_off;
+                    hit = true;
+                } else {
+                    x_cache = xh_f16_buf(x_bytes, w_bytes, &x_off);
+                }
                 if (tc_base && x_cache) {
-                    const bool hit = (xh_f16_x_ == x && xh_f16_n_ == n && xh_f16_k_ == w.n_in && xh_f16_off_ == x_off);
+                    if (!hit && xh_f16_x_ && w_bytes > xh_f16_off_) clear_xh_f16();
                     if (gemm_bf16_f16tc_sm75(blas_, (const uint16_t*) w.p, x, y,
                                              tc_base, x_cache, hit, w.n_in, w.n_out, n)) {
                         xh_f16_x_ = x;

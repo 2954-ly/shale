@@ -4617,14 +4617,16 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
 #if !defined(STRATA_GPU_METAL)
     if (!opt_.dump && !rows_of_ && !recording_ && !basinkv_on() && n >= 256 && (pf_m13_opt_mask() & 1) &&
         df2_head_slot < 0) {
+        // SHALE_V08_TP2_ODD_N_F16_FIX: validate skip_attn_f32 against hc_n_eff so w_aligned <= ag_f16_off holds strictly on odd n
+        const int chk_n = hc_half ? hc_n_eff : n;
         auto uses_f16tc = [&](const Dev& d) -> bool {
             if (!d.p || d.n_in != n_embd_) return false;
             if (d.type == kTypeBF16) {
                 const size_t cnt = (size_t) d.n_in * (size_t) d.n_out;
                 return (pf_m7_opt_mask() & 1) && wf_ && cnt <= bf16_max_ &&
-                       xh_f16_buf((size_t) n * (size_t) d.n_in * 2u, cnt * 2u) != nullptr;
+                       xh_f16_buf((size_t) chk_n * (size_t) d.n_in * 2u, cnt * 2u) != nullptr;
             }
-            return can_fp16tc_prompt(d, n);
+            return can_fp16tc_prompt(d, chk_n);
         };
         if (B.gdn) {
             const bool qkv_ok = B.wqkv_gate.p ? uses_f16tc(B.wqkv_gate)
