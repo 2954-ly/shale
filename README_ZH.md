@@ -71,13 +71,13 @@
 | `reasoning_budget_tokens` | **`32768`** | **最大思考预算（32K）**，复杂算法/3D/工程任务不提前腰斩推理（设 `0` 则不限制，但复杂任务易失控；生产推荐 `32768`） |
 | `answer_room` | **`true`** | **必须开启！** 强制在思考预算之外为最终正文/代码预留独立输出空间 |
 | `min_max_tokens` | **`98304`** | **必须 ≥ `98304`**（自动把前端默认发来的 4K/8K/16K `max_tokens` 抬升到 96K，彻底消除长代码截断） |
-| `reasoning_loop_recovery` | **`"recover"`** | 自动检测并跳出思考复读死循环 |
+| `reasoning_loop_recovery` | **`"recover"`** | 自动检测并跳出大段重复思考死循环（长 Agent 会话若遇“Let me…”规划空转或正文循环，还可按需开启社区新增的 opt-in 开关 `"reasoning_plan_loop_recovery": true` 与 `"content_loop_recovery": true`，默认关闭，零性能损耗） |
 | `sampling` | `temperature: 0.7`, `top_p: 0.9`, `top_k: 20`, **`presence_penalty: 0.4`** | 双卡 `Q4_K_M` 实测长代码与 3D 几何最稳组合 |
 | `--vram-reserve-mib` | **`1536`**（开 GPU 视觉）/ `256`（纯文本） | 给 `strata-vision --gpu`（819 MiB）预留安全余量，防止挤出专家 |
 | **前端客户端同步配置** | `contextWindow: 1048576`, `maxTokens: 131072` | WorkBuddy / DeepSeek Harness / OpenWebUI 必须同步调大，否则前端会在 32K–40K 提前自动压缩把需求压没 |
 
 #### 2. 必开环境变量开关（极其重要！）
-> **`python3 -m serve.server` 不会读取 `.json` 里的 `STRATA_*` 变量！** 必须在启动脚本（如 `start-shale.sh`）里全部 `export`，漏导任何核心开关都会掉回 `~133–235 tok/s`。
+> **推荐做法**：最新版 [`presets/rtx2080ti-22gb-tp2-nvlink.json`](./presets/rtx2080ti-22gb-tp2-nvlink.json) 已内置完整的 `"env": { "STRATA_*": ... }` 块（`serve.server` 启动子进程 `strata-poly` 时会自动注入）；若自定义了不含 `"env"` 的 JSON，则必须在启动脚本（如 `start-shale.sh`）里全部 `export`，漏导任何核心开关都会掉回 `~133–235 tok/s`。
 
 - **v0.8.1-tp2 最关键的 3 个 `T > 0` 提速开关（必开）**：
   - `export STRATA_GPU_SAMPLE=1`（启用 GPU `T > 0` 采样）

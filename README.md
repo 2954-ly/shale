@@ -44,11 +44,11 @@
 
 1. **Thinking Budget & Anti-Truncation Server JSON** *(do NOT copy single-GPU `v0.6`'s `answer_room: false` + `min_max_tokens: 32768` to dual-GPU)*:
    - `"reasoning_budget_tokens": 32768` (max thinking budget — prevents premature CoT truncation on hard coding/3D tasks)
-   - `"answer_room": true` + `"min_max_tokens": 98304` + `"reasoning_loop_recovery": "recover"` (reserves full answer budget beyond 32K thinking & overrides small client 4K/8K defaults)
+   - `"answer_room": true` + `"min_max_tokens": 98304` + `"reasoning_loop_recovery": "recover"` (reserves full answer budget beyond 32K thinking & overrides small client 4K/8K defaults; optional opt-in `"reasoning_plan_loop_recovery": true` & `"content_loop_recovery": true` are also available for long Agent sessions to catch `"Let me ..."` planning loops without rebuilding the engine)
    - `"sampling": { "temperature": 0.7, "top_p": 0.9, "top_k": 20, "presence_penalty": 0.4 }`
    - `--vram-reserve-mib 1536` when enabling CUDA GPU vision (`"vision": { "gpu": true }`), or `256` for text-only
    - **Frontend / Agent Client Sync**: set `contextWindow: 1048576` and `maxTokens: 131072` (prevents early client compaction at 32K–40K).
-2. **Required Environment Switches** *(`python3 -m serve.server` does NOT read `STRATA_*` from JSON — export all variables in your launch script!)*:
+2. **Required Environment Switches** *(`presets/rtx2080ti-22gb-tp2-nvlink.json` now embeds the full `"env"` block directly for `serve.server`; if using a custom JSON without `"env"`, export all `STRATA_*` variables in your launch script!)*:
    - **Critical `v0.8.1-tp2` `T > 0` switches**: `STRATA_GPU_SAMPLE=1`, `STRATA_TP2_GPU_SAMPLE=1`, `STRATA_SPEC_REJECT=1`
    - **Core TP=2 & DFlash2 switches**: `CUDA_DEVICE_ORDER=PCI_BUS_ID`, `STRATA_TP2_HC_SPLIT=1`, `STRATA_TP2_MOE64=1`, `STRATA_GR_UP_512=1`, `STRATA_TP2_AG_SKIP_F32=1`, `STRATA_TP2_MOE_CTAS=102`, `STRATA_POLY_DF2_QUANT=q4_0`, `STRATA_DCUT=1`, `STRATA_DF2_BREAKER=0`, `STRATA_DCUT_SLOPE_FLOOR=0.03`, `STRATA_SUFFIX_CURSOR=0` (plus the `v0.1–v0.6` baseline switches in [`presets/rtx2080ti-22gb-tp2-nvlink.sh`](./presets/rtx2080ti-22gb-tp2-nvlink.sh)).
 3. **Recommended Weights & Real-World Speed Expectations** (`NVLink NV2`, ~84 rounds/s):
