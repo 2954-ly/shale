@@ -10424,7 +10424,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         }();
         auto k128_moe_ok = [](int ty, int soa, int K) -> bool {
             if ((K % 256) != 0) return false;
-            if (soa == 1 || soa == 2) return ty == 11 || ty == 12 || ty == 13 || ty == 16 || ty == 17 || ty == 18 || ty == 21 || ty == 22;
+            /* SHALE_V082_Q6K_Q80_SOA_MOE_V2: enable k128 FP16-out & 2-CTA/SM prefill for Q6_K (14) & Q8_0 (8) SoA */
+            if (soa == 1 || soa == 2) return ty == 8 || ty == 11 || ty == 12 || ty == 13 || ty == 14 || ty == 16 || ty == 17 || ty == 18 || ty == 21 || ty == 22;
             if (soa == 0) {
                 if (ty == 29) return true;
                 if ((k128_mask_eng & 64) && (ty == 11 || ty == 12 || ty == 13)) return true;

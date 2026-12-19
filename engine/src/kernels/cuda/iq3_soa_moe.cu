@@ -783,7 +783,7 @@ template <> struct SoaTraits<12> {
     static constexpr bool kHasGrid = false;
     __device__ __forceinline__ static const uint4* grid_src4() { return nullptr; }
 };
-// ---- SHALE_V082_Q6K_Q80_SOA_MOE: Q6_K (T=14) & Q8_0 (T=8) pure-ALU 0-SMEM-codebook dp4a helpers ----
+// ---- SHALE_V082_Q6K_Q80_SOA_MOE_V2: Q6_K (T=14) & Q8_0 (T=8) pure-ALU 0-SMEM-codebook dp4a helpers ----
 __device__ __forceinline__ int q6k_sub32(uint32_t v) {
     return (int) (((v | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
 }
@@ -859,37 +859,28 @@ __device__ __forceinline__ int subblock_dp4a_q8_m1(uint4 q0, uint4 q1, const int
 }
 
 template <int M>
-__device__ __forceinline__ void subblock_dp4a_q8_gu_smem(
-    uint4 q0, uint4 q1, const int* __restrict__ s_xq, int lane, int (&sumi)[M]) {
+__device__ __forceinline__ void subblock_dp4a_q8_half_gu_smem(
+    uint4 q4, const int* __restrict__ s_xq, int lane, int j_off, int (&sumi)[M]) {
 #pragma unroll
     for (int t = 0; t < M; ++t) {
         const int* base = s_xq + t * 512 + lane;
-        sumi[t] = soa_dp4a((int) q0.x, base[0 * 32], sumi[t]);
-        sumi[t] = soa_dp4a((int) q0.y, base[1 * 32], sumi[t]);
-        sumi[t] = soa_dp4a((int) q0.z, base[2 * 32], sumi[t]);
-        sumi[t] = soa_dp4a((int) q0.w, base[3 * 32], sumi[t]);
-        sumi[t] = soa_dp4a((int) q1.x, base[4 * 32], sumi[t]);
-        sumi[t] = soa_dp4a((int) q1.y, base[5 * 32], sumi[t]);
-        sumi[t] = soa_dp4a((int) q1.z, base[6 * 32], sumi[t]);
-        sumi[t] = soa_dp4a((int) q1.w, base[7 * 32], sumi[t]);
+        sumi[t] = soa_dp4a((int) q4.x, base[(j_off + 0) * 32], sumi[t]);
+        sumi[t] = soa_dp4a((int) q4.y, base[(j_off + 1) * 32], sumi[t]);
+        sumi[t] = soa_dp4a((int) q4.z, base[(j_off + 2) * 32], sumi[t]);
+        sumi[t] = soa_dp4a((int) q4.w, base[(j_off + 3) * 32], sumi[t]);
     }
 }
 
 template <int M>
-__device__ __forceinline__ void subblock_dp4a_q8_u4(
-    uint4 q0, uint4 q1, const int4* __restrict__ s_xq4, int sb_idx, int sb_stride_u4, int (&sumi)[M]) {
+__device__ __forceinline__ void subblock_dp4a_q8_half_u4(
+    uint4 q4, const int4* __restrict__ s_xq4, int sb_idx, int u4_off, int sb_stride_u4, int (&sumi)[M]) {
 #pragma unroll
     for (int t = 0; t < M; ++t) {
-        const int4 xv0 = s_xq4[t * sb_stride_u4 + sb_idx * 2 + 0];
-        const int4 xv1 = s_xq4[t * sb_stride_u4 + sb_idx * 2 + 1];
-        sumi[t] = soa_dp4a((int) q0.x, xv0.x, sumi[t]);
-        sumi[t] = soa_dp4a((int) q0.y, xv0.y, sumi[t]);
-        sumi[t] = soa_dp4a((int) q0.z, xv0.z, sumi[t]);
-        sumi[t] = soa_dp4a((int) q0.w, xv0.w, sumi[t]);
-        sumi[t] = soa_dp4a((int) q1.x, xv1.x, sumi[t]);
-        sumi[t] = soa_dp4a((int) q1.y, xv1.y, sumi[t]);
-        sumi[t] = soa_dp4a((int) q1.z, xv1.z, sumi[t]);
-        sumi[t] = soa_dp4a((int) q1.w, xv1.w, sumi[t]);
+        const int4 xv = s_xq4[t * sb_stride_u4 + sb_idx * 2 + u4_off];
+        sumi[t] = soa_dp4a((int) q4.x, xv.x, sumi[t]);
+        sumi[t] = soa_dp4a((int) q4.y, xv.y, sumi[t]);
+        sumi[t] = soa_dp4a((int) q4.z, xv.z, sumi[t]);
+        sumi[t] = soa_dp4a((int) q4.w, xv.w, sumi[t]);
     }
 }
 
@@ -1219,24 +1210,18 @@ __device__ __forceinline__ void gu_pair_smem(
         return;
     } else if constexpr (T == 8) {
         const uint32_t d2 = __ldcs(Tile->d2 + ti);
-        const float d0 = __half2float(__ushort_as_half((uint16_t) (d2 & 0xFFFFu)));
-        const float d1 = __half2float(__ushort_as_half((uint16_t) (d2 >> 16)));
         int s[M] = {};
-        {
-            const uint4 q0 = __ldcs(reinterpret_cast<const uint4*>(Tile->qs_ev0) + ti);
-            const uint4 q1 = __ldcs(reinterpret_cast<const uint4*>(Tile->qs_ev1) + ti);
-            subblock_dp4a_q8_gu_smem<M>(q0, q1, s_xq, lane, s);
-        }
+        subblock_dp4a_q8_half_gu_smem<M>(__ldcs(reinterpret_cast<const uint4*>(Tile->qs_ev0) + ti), s_xq, lane, 0, s);
+        subblock_dp4a_q8_half_gu_smem<M>(__ldcs(reinterpret_cast<const uint4*>(Tile->qs_ev1) + ti), s_xq, lane, 4, s);
+        const float d0 = __half2float(__ushort_as_half((uint16_t) (d2 & 0xFFFFu)));
 #pragma unroll
         for (int t = 0; t < M; ++t) {
             out[t] = d0 * s_dx[t * dx_stride + b0] * (float) s[t];
             s[t] = 0;
         }
-        {
-            const uint4 q0 = __ldcs(reinterpret_cast<const uint4*>(Tile->qs_od0) + ti);
-            const uint4 q1 = __ldcs(reinterpret_cast<const uint4*>(Tile->qs_od1) + ti);
-            subblock_dp4a_q8_gu_smem<M>(q0, q1, s_xq + 256, lane, s);
-        }
+        subblock_dp4a_q8_half_gu_smem<M>(__ldcs(reinterpret_cast<const uint4*>(Tile->qs_od0) + ti), s_xq + 256, lane, 0, s);
+        subblock_dp4a_q8_half_gu_smem<M>(__ldcs(reinterpret_cast<const uint4*>(Tile->qs_od1) + ti), s_xq + 256, lane, 4, s);
+        const float d1 = __half2float(__ushort_as_half((uint16_t) (d2 >> 16)));
 #pragma unroll
         for (int t = 0; t < M; ++t) {
             out[t] += d1 * s_dx[t * dx_stride + b1] * (float) s[t];
@@ -1469,27 +1454,19 @@ __device__ __forceinline__ void eval_dn_raw(
         return;
     } else if constexpr (T == 8) {
         const uint32_t d2 = __ldcs(r.tile->d2 + r.lr64);
-        const float d0 = __half2float(__ushort_as_half((uint16_t) (d2 & 0xFFFFu)));
-        const float d1 = __half2float(__ushort_as_half((uint16_t) (d2 >> 16)));
-        int s[M] = {};
-        {
-            const uint4 q0 = __ldcs(reinterpret_cast<const uint4*>(r.tile->qs_ev0) + r.lr64);
-            const uint4 q1 = __ldcs(reinterpret_cast<const uint4*>(r.tile->qs_ev1) + r.lr64);
-            subblock_dp4a_q8_u4<M>(q0, q1, s_xq4, b0, sb_stride_u4, s);
-        }
 #pragma unroll
-        for (int t = 0; t < M; ++t) {
-            out[t] = d0 * s_dx[t * dx_stride + b0] * (float) s[t];
-            s[t] = 0;
-        }
-        {
-            const uint4 q0 = __ldcs(reinterpret_cast<const uint4*>(r.tile->qs_od0) + r.lr64);
-            const uint4 q1 = __ldcs(reinterpret_cast<const uint4*>(r.tile->qs_od1) + r.lr64);
-            subblock_dp4a_q8_u4<M>(q0, q1, s_xq4, b1, sb_stride_u4, s);
-        }
+        for (int t = 0; t < M; ++t) out[t] = 0.0f;
+#pragma unroll 1
+        for (int half = 0; half < 2; ++half) {
+            const int sb_h = half ? b1 : b0;
+            const float dh = __half2float(__ushort_as_half((uint16_t) (half ? (d2 >> 16) : (d2 & 0xFFFFu))));
+            int s[M] = {};
+            subblock_dp4a_q8_half_u4<M>(__ldcs(reinterpret_cast<const uint4*>(half ? r.tile->qs_od0 : r.tile->qs_ev0) + r.lr64), s_xq4, sb_h, 0, sb_stride_u4, s);
+            subblock_dp4a_q8_half_u4<M>(__ldcs(reinterpret_cast<const uint4*>(half ? r.tile->qs_od1 : r.tile->qs_ev1) + r.lr64), s_xq4, sb_h, 1, sb_stride_u4, s);
 #pragma unroll
-        for (int t = 0; t < M; ++t) {
-            out[t] += d1 * s_dx[t * dx_stride + b1] * (float) s[t];
+            for (int t = 0; t < M; ++t) {
+                out[t] = fmaf(dh * s_dx[t * dx_stride + sb_h], (float) s[t], out[t]);
+            }
         }
         return;
     } else if constexpr (T == 12) {
@@ -2782,54 +2759,52 @@ __device__ __forceinline__ DnRawSub<T> load_dn_raw_sub(
     if constexpr (T == 8) {
         (void) d_ptr; (void) d_off;
         r.tile = Tile; r.lr64 = lr64; r.sub = sub;
-        return r;
-    } else {
-    const auto dv = __ldcs(d_ptr + d_off);
-    if constexpr (T == 14) {
-        r.tile = Tile; r.lr64 = lr64; r.sub = sub; r.dv = dv;
+    } else if constexpr (T == 14) {
+        r.tile = Tile; r.lr64 = lr64; r.sub = sub; r.dv = __ldcs(d_ptr + d_off);
     } else if constexpr (T == 12) {
+        const auto dv = __ldcs(d_ptr + d_off);
         r.dmv = dv;
         r.qv  = __ldcs(reinterpret_cast<const uint4*>(sub ? Tile->qs_od : Tile->qs_ev) + lr64);
         const uint32_t sc24 = (uint32_t) __ldcs(Tile->sc_lo + lr64) | ((uint32_t) __ldcs(Tile->sc_hi + lr64) << 16);
         r.sc12 = (sc24 >> (12 * sub)) & 0xFFFu;
     } else if constexpr (T == 13) {
+        const auto dv = __ldcs(d_ptr + d_off);
         r.dmv = dv;
         r.qv  = __ldcs(reinterpret_cast<const uint4*>(sub ? Tile->qs_od : Tile->qs_ev) + lr64);
         r.qh  = __ldcs(Tile->qh + lr64 * 2 + sub);
         const uint32_t sc24 = (uint32_t) __ldcs(Tile->sc_lo + lr64) | ((uint32_t) __ldcs(Tile->sc_hi + lr64) << 16);
         r.sc12 = (sc24 >> (12 * sub)) & 0xFFFu;
     } else if constexpr (T == 11) {
-        r.dv  = dv;
+        r.dv  = __ldcs(d_ptr + d_off);
         r.qv  = __ldcs(reinterpret_cast<const uint2*>(Tile->qs) + lr64 * 2 + sub);
         r.sv  = __ldcs(Tile->hm + lr64 * 2 + sub);
         const uint32_t sc24 = (uint32_t) __ldcs(Tile->sc_lo + lr64) | ((uint32_t) __ldcs(Tile->sc_hi + lr64) << 16);
         r.aux = (sc24 >> (12 * sub)) & 0xFFFu;
     } else if constexpr (T == 21) {
-        r.dv  = dv;
+        r.dv  = __ldcs(d_ptr + d_off);
         r.qv  = __ldcs(reinterpret_cast<const uint2*>(Tile->qs) + lr64 * 2 + sub);
         r.sv  = __ldcs(Tile->signs + lr64 * 2 + sub);
         const uint32_t qh = (uint32_t) ((__ldcs(Tile->qh + lr64) >> (8 * sub)) & 0xFFu);
         const uint32_t sc = (uint32_t) ((__ldcs(Tile->scales + lr64) >> (4 * sub)) & 0xFu);
         r.aux = qh | (sc << 8);
     } else if constexpr (T == 18) {
-        r.dv  = dv;
+        r.dv  = __ldcs(d_ptr + d_off);
         r.qv  = __ldcs(reinterpret_cast<const uint2*>(Tile->qs) + lr64 * 2 + sub);
         r.sv  = __ldcs(Tile->ss + lr64 * 2 + sub);
     } else if constexpr (T == 16) {
-        r.dv  = dv;
+        r.dv  = __ldcs(d_ptr + d_off);
         r.qv  = __ldcs(reinterpret_cast<const uint2*>(Tile->qs) + lr64 * 2 + sub);
     } else if constexpr (T == 17) {
-        r.dv  = dv;
+        r.dv  = __ldcs(d_ptr + d_off);
         r.qv  = __ldcs(reinterpret_cast<const uint2*>(Tile->qs) + lr64 * 2 + sub);
         r.aux = (uint32_t) ((__ldcs(Tile->scales + lr64) >> (8 * sub)) & 0xFFu);
     } else {
-        r.dv  = dv;
+        r.dv  = __ldcs(d_ptr + d_off);
         r.qv.x = __ldcs(Tile->qs + lr64 * 2 + sub);
         r.sv   = __ldcs(Tile->signs + lr64 * 2 + sub);
         const uint32_t qh = (uint32_t) ((__ldcs(Tile->qh + lr64) >> (8 * sub)) & 0xFFu);
         const uint32_t sc = (uint32_t) ((__ldcs(Tile->scales + lr64) >> (8 * sub)) & 0xFFu);
         r.aux = qh | (sc << 8);
-    }
     }
     return r;
 }
@@ -2857,10 +2832,9 @@ __device__ __forceinline__ void eval_dn_raw_sub(
     } else if constexpr (T == 8) {
         const uint32_t d2 = __ldcs(r.tile->d2 + r.lr64);
         const float dw = __half2float(__ushort_as_half((uint16_t) (r.sub ? (d2 >> 16) : (d2 & 0xFFFFu))));
-        const uint4 q0 = __ldcs(reinterpret_cast<const uint4*>(r.sub ? r.tile->qs_od0 : r.tile->qs_ev0) + r.lr64);
-        const uint4 q1 = __ldcs(reinterpret_cast<const uint4*>(r.sub ? r.tile->qs_od1 : r.tile->qs_ev1) + r.lr64);
         int s0[M] = {};
-        subblock_dp4a_q8_u4<M>(q0, q1, s_xq4, 0, sb_stride_u4, s0);
+        subblock_dp4a_q8_half_u4<M>(__ldcs(reinterpret_cast<const uint4*>(r.sub ? r.tile->qs_od0 : r.tile->qs_ev0) + r.lr64), s_xq4, 0, 0, sb_stride_u4, s0);
+        subblock_dp4a_q8_half_u4<M>(__ldcs(reinterpret_cast<const uint4*>(r.sub ? r.tile->qs_od1 : r.tile->qs_ev1) + r.lr64), s_xq4, 0, 1, sb_stride_u4, s0);
 #pragma unroll
         for (int t = 0; t < M; ++t) {
             out[t] = dw * s_dx[t * dx_stride] * (float) s0[t];
