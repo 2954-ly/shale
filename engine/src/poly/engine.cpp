@@ -4220,11 +4220,12 @@ int Engine::grow_cache(size_t bytes, bool later) {
             if (!refills_mirror()) mirror_give(c.il, c.e);
         } else {
 #if !defined(STRATA_GPU_METAL)
+            /* SHALE_V082_FIX_TP2_GROW_CACHE_IMA: pass n_ff_exp_ (256 under TP=2) to avoid 2x OOB IMA during SoA refill */
             if (L.gu_soa && d_soa_tmp) {
                 h2d(d_soa_tmp, L.exp_gate + e * L.gu_stride, L.gu_bytes);
                 h2d(d_soa_tmp + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
                 kernels::repack_iq3_gate_up_soa_gpu((int) L.gu_type, d_soa_tmp, d_soa_tmp + L.gu_bytes,
-                                                    s, L.slot_bytes, 1, st_);
+                                                    s, L.slot_bytes, 1, st_, n_ff_exp_);
             } else
 #endif
             {
@@ -4234,7 +4235,7 @@ int Engine::grow_cache(size_t bytes, bool later) {
 #if !defined(STRATA_GPU_METAL)
             if (L.d_soa && d_soa_tmp) {
                 h2d(d_soa_tmp, L.exp_down + e * L.d_bytes, L.d_bytes);
-                kernels::repack_iq3_down_soa_gpu((int) L.d_type, d_soa_tmp, s + L.gu2(), L.slot_bytes, 1, st_);
+                kernels::repack_iq3_down_soa_gpu((int) L.d_type, d_soa_tmp, s + L.gu2(), L.slot_bytes, 1, st_, n_ff_exp_);
             } else
 #endif
             {
@@ -4282,7 +4283,7 @@ void Engine::fill_now() {
                 h2d(d_soa_tmp, L.exp_gate + e * L.gu_stride, L.gu_bytes);
                 h2d(d_soa_tmp + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
                 kernels::repack_iq3_gate_up_soa_gpu((int) L.gu_type, d_soa_tmp, d_soa_tmp + L.gu_bytes,
-                                                    r.slot, L.slot_bytes, 1, st_);
+                                                    r.slot, L.slot_bytes, 1, st_, n_ff_exp_);
             } else
 #endif
             {
@@ -4292,7 +4293,7 @@ void Engine::fill_now() {
 #if !defined(STRATA_GPU_METAL)
             if (L.d_soa && d_soa_tmp) {
                 h2d(d_soa_tmp, L.exp_down + e * L.d_bytes, L.d_bytes);
-                kernels::repack_iq3_down_soa_gpu((int) L.d_type, d_soa_tmp, r.slot + L.gu2(), L.slot_bytes, 1, st_);
+                kernels::repack_iq3_down_soa_gpu((int) L.d_type, d_soa_tmp, r.slot + L.gu2(), L.slot_bytes, 1, st_, n_ff_exp_);
             } else
 #endif
             {
