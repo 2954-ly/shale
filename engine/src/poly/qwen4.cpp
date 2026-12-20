@@ -4522,11 +4522,22 @@ void Qwen4::attn_rows(Block& B, int il, int n, bool store_only) {
         pos_ = keep;
         if (B.idx_block > 0 && sized > idx_top_k_) {
             int max_blocks = sized / B.idx_block;
-            if (qsa_batch_mask & 8) {
-                // Only the index blocks this pair's rows can reach: room() doubles at its 2^k watermark, so
-                // sized/B.idx_block can be twice the blocks actually read (16K after the crossing, 28K for the
-                // whole run).  The score cells written are the same; the top-k reads nv = (p+1)/idx_block <=
-                // max_blocks blocks wherever the bound sits.
+            // STRATA_QSA_BATCH & 8: only the index blocks this pair's rows can reach now.  room() doubles at its
+            // watermark, so sized/B.idx_block can be twice the blocks actually read (16K after the crossing, 28K
+            // for the whole run).  That holds for a launch that reads the live position: a step with no recording,
+            // or run_direct()'s live run of a failed/interrupted recording.
+            //
+            // NOT while recording a graph: max_blocks is baked into the score grid and the top-k stride, and the
+            // recorded step is replayed at every later position of the same room_key bucket (the step's graph key
+            // holds head_key() = room_key() per row, not the position: engine.cpp step()).  A tightened capture
+            // bound would be passed by nv = (p+1)/idx_block as p grows inside the bucket; the top-k reads
+            // score[.. b] for b < nv, so cells past max_blocks (never written by this replay) would be taken for
+            // scores.  A recorded launch therefore keeps the room bound (what upstream does), which the bucket's
+            // key guarantees covers every position the graph can be replayed at: the key holds room_key(at[i]+1)
+            // for every row, and sized = room(m) = room_bucket(r.pos + m).  run_direct() (recording_ && direct_)
+            // still tightens, being live.
+            const bool baked = recording_ && !direct_;
+            if ((qsa_batch_mask & 8) && !baked) {
                 const int need = (int) (std::min<int64_t>(r.pos + m, (int64_t) opt_.max_context) / B.idx_block);
                 if (need < max_blocks) max_blocks = need;
             }
