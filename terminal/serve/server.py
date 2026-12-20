@@ -102,6 +102,8 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     LOW_EFFORT,
     PAR_COUNTERS,
     PICTURE_FORMATS,
+    PLAN_LOOP_CHARS,
+    PLANNING_WRAP_UP,
     PP_CHUNK_MAX,
     PP_FLOOR_TOK_S,
     PP_SLACK,
@@ -116,12 +118,19 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     V1_V1_ALIASES,
     VISION_START,
     _timeout_env,
+    content_loop_metrics,
     engine_frozen,
     fit_floor,
     focused_recovery_prompt,
     listen_problem,
+    collapse_tool_loop_history,
+    planning_loop_metrics,
+    prune_reasoning_history,
+    prune_reasoning_loop,
     reasoning_repeat_coverage,
     rttime_limit_note,
+    sanitize_history,
+    tool_call_signature,
     write_temporary,
 )
 from serve.server_parts.core import (  # noqa: F401  (moved unchanged, file split)
@@ -1883,9 +1892,14 @@ class StrataEngine:
                     self.progress = (int(f[1]), int(f[2]))
                     self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
                     self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
-                if not stopped and cancel.is_set():
+                if not stopped and (cancel.is_set() or (stop_when is not None and stop_when())):
                     # #879: a Stop during the prompt read went out only after the first token (or after 10 s of
-                    # silence, which a stream of PP lines never allows): the engine read the whole prompt first
+                    # silence, which a stream of PP lines never allows): the engine read the whole prompt first.
+                    # ADMIT (STRATA_COALESCE_PREFILL): the same at a PP line when another request is waiting: a solo
+                    # read is STOPped at its next piece boundary (the engine checks stop between pieces and before
+                    # the last token), the request is promoted to a slot with its BGEN and reuses the prefix it read
+                    # - so a burst's first request does not decode alone and its followers' prompts go with its
+                    # BGEN's read.  Single requests are unaffected (stop_when is false).
                     send_stop()
                     stopped = True
                 yield None
@@ -2142,6 +2156,8 @@ class StrataEngine:
             self.waiting += 1
             self.wait_lens.append(entry)
             self.arrivals.append(entry[1])
+        if os.environ.get("STRATA_COALESCE_DEBUG"):
+            print(f"[coalesce-debug] register plen={plen} waiting={self.waiting} t={entry[1]:.3f}", flush=True)
         beat = time.monotonic()
         try:
             while True:
@@ -2223,6 +2239,21 @@ class StrataEngine:
         info = self.info or {}
         return int(info.get("batch_slots") or 0) if info.get("co_read") == 1 else 0
 
+    def _others_reserved(self) -> bool:
+        """STRATA_COALESCE_PREFILL: another request already holds an HTTP admission reservation, taken before its
+        body is parsed and its prompt tokenized (Service.reserve_inference; bound as self._admission_count).  A
+        burst's first request must not take the solo path while its neighbours are still being tokenized: it would
+        read alone and start decoding, be STOPped when they arrive, and its promoted BGEN could only pick up the
+        rest - a 2-5 s hole before the followers' first tokens and a decode gap for the leader.  A request alone on
+        the engine sees 1 and keeps the solo path (so single-request prefill is unchanged)."""
+        fn = getattr(self, "_admission_count", None)
+        if fn is None or self._co_n() <= 1:
+            return False
+        try:
+            return int(fn()) > 1
+        except Exception:                            # (a service whose admission count is not reachable: solo as before)
+            return False
+
     def _coalesce(self, cancel, lead_prompt):
         """STRATA_COALESCE_PREFILL (the caller holds the control lines and sends its BGEN right after): reserve free slots
         for requests still waiting for the control lines and send their prompts as BCO lines; the engine reads them in the
@@ -2234,10 +2265,33 @@ class StrataEngine:
             now = time.monotonic()
             with self.slot_cv:
                 return max(sum(1 for t in self.arrivals if now - t <= COALESCE_BURST_MS / 1000.0), 1 + len(self.wait_lens))
+        def pending() -> int:
+            """Requests reserved at the server that are neither waiting for the control lines nor decoding: the
+            burst's neighbours whose bodies are still being parsed and tokenized (Service.reserve_inference runs
+            before the body is read, so they are counted before they can register in wait_lens)."""
+            count = getattr(self, "_admission_count", None)
+            if count is None:
+                return 0
+            try:
+                reserved = int(count())
+            except Exception:
+                return 0
+            with self.slot_cv:
+                return max(0, reserved - 1 - len(self.wait_lens) - sum(1 for b in self.slot_busy if b))
         recent = seen()
-        if recent < COALESCE_MIN_REQS and COALESCE_WAIT_MS > 0:
-            time.sleep(0.010)                        # (the first request of a burst holds the lines before its neighbours have arrived)
-            recent = seen()
+        if os.environ.get("STRATA_COALESCE_DEBUG"):
+            print(f"[coalesce-debug] coalesce lead={len(lead_prompt)} recent={recent} waiting={len(self.wait_lens)} pending={pending()} t={time.monotonic():.3f}", flush=True)
+        # The first request of a burst holds the lines before its neighbours have been parsed and tokenized.  Wait
+        # (bounded by STRATA_COALESCE_ARRIVAL_MS) while neighbours are still on their way (pending) or fewer than
+        # COALESCE_MIN_REQS have arrived; a lone request waits the same ARRIVAL_MS as before and reads plainly.
+        wait_s = max(0, int(os.environ.get("STRATA_COALESCE_ARRIVAL_MS") or 10)) / 1000.0
+        if COALESCE_WAIT_MS > 0 and wait_s > 0:
+            deadline = time.monotonic() + wait_s
+            while time.monotonic() < deadline and (recent < COALESCE_MIN_REQS or pending() > 0):
+                time.sleep(0.01)
+                recent = seen()
+        if os.environ.get("STRATA_COALESCE_DEBUG"):
+            print(f"[coalesce-debug] coalesce after-wait lead={len(lead_prompt)} recent={recent} waiting={len(self.wait_lens)} pending={pending()} t={time.monotonic():.3f}", flush=True)
         if recent < COALESCE_MIN_REQS:
             return                                   # one or two requests on this engine: a plain read, at most 10 ms lost
         if COALESCE_WAIT_MS > 0:
@@ -2411,6 +2465,10 @@ class StrataEngine:
                     lines_q, sq = self.lines, self.slot_q           # (it holds no slot of the engine before: nothing to lose)
                 with self.slot_cv:
                     alone = not any(self.slot_busy) and self.waiting == 0
+                if alone and self._others_reserved():
+                    alone = False                           # (a burst's neighbours are on their way: do not read and start decoding alone)
+                if os.environ.get("STRATA_COALESCE_DEBUG"):
+                    print(f"[coalesce-debug] solo-check alone={alone} busy={any(self.slot_busy)} waiting={self.waiting} reserved={getattr(self, '_admission_count', lambda: -1)()} t={time.monotonic():.3f}", flush=True)
                 if alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt)):
                     pf = self.pen_from_key(orig_len, len(prompt))
                     self._last_done = None                  # (#879: this request's DONE decides below)
@@ -2560,7 +2618,13 @@ class StrataEngine:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
-                    if self._co_n() > 1 and not embeddings:
+                    if os.environ.get("STRATA_COALESCE_DEBUG"):
+                        print(f"[coalesce-debug] BGEN pre={pre} slot={slot} tokens={len(prompt)} t={time.monotonic():.3f}", flush=True)
+                    # (a follower whose prompt was already read ahead into its slot reads no prompt here: its BGEN
+                    #  hits the engine's ahead path.  Recruiting on top of it would send BCO lines that the ahead
+                    #  path takes for a prompt read of its own and drops - so only a request without a preslot
+                    #  coalesces, i.e. the leader of the pass)
+                    if self._co_n() > 1 and not embeddings and pre is None:
                         self._coalesce(cancel, prompt)
                     self._send_gen("BGEN", left, f"{leg_keys()}{pf}" if embeddings else f"{leg_keys()}{pf}{sr}",
                                    prompt, embeddings=embeddings, slot=slot, payload_bytes=prompt_bytes)
@@ -4847,7 +4911,7 @@ class Service:
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
         self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
-        self.min_max_tokens = 0                       # opt-in floor for client max_tokens >= 256 (0: off; prevents 4K/8K client truncation)
+        self.min_max_tokens = 0                       # opt-in floor for client max_tokens > 2048 (0: off; skips probes/compaction summaries)
         self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
         self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction is rendered with its conversation's tools
         self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
@@ -4893,6 +4957,7 @@ class Service:
         self.max_queue: int | None = None
         self.queue_timeout_s: float | None = None
         self.admission_reserved = 0
+        self._bind_admission()                          # STRATA_COALESCE_PREFILL: the engine sees a burst's reservations
         self.admission_rejected = 0
         self.queue_timeouts = 0
         self.client_disconnect_cancels = 0
@@ -4903,6 +4968,7 @@ class Service:
         self.api_monitor = False
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
         self.request_trace = threading.local()
+        self._history_guard = threading.local()          # sanitize_history()'s result for the request being prepared
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
@@ -4940,6 +5006,9 @@ class Service:
         self.vision_no_shrink_said = False
         self.last_image_at = 0.0                         # when an image turn last ended (the elastic encoder's idle)
         self.reasoning_loop_recovery = False
+        self.reasoning_plan_loop_recovery = False        # opt-in: catch a short planning loop and ask for the next action
+        self.content_loop_recovery = False               # opt-in: stop an answer that repeats a planning loop
+        self.tool_loop_guard = False                     # opt-in: suppress/retry repeated identical tool calls
         self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
@@ -5367,6 +5436,7 @@ class Service:
                     except (OSError, RuntimeError):
                         pass
             self.engine, self.tok, self.template, self.vision = engine, tok, template, vision
+            self._bind_admission()
             self.model = cfg.get("model_name", target["id"])
             self.sampling_defaults = dict(sampling_defaults or {})
             self.effort_end = bool(effort_end)
@@ -5538,6 +5608,15 @@ class Service:
             row["outcome"] = outcome
         self.terminal_events.append(row)
 
+    def _bind_admission(self) -> None:
+        """Let the engine's solo choice see how many HTTP inference calls are reserved at this server
+        (STRATA_COALESCE_PREFILL): another request that has reserved but not yet tokenized its prompt must keep the
+        first one of a burst off the solo path (see StrataEngine._others_reserved)."""
+        try:
+            self.engine._admission_count = lambda: self.admission_reserved
+        except Exception:                            # (a mock engine that takes no attributes: solo as before)
+            pass
+
     def reserve_inference(self) -> bool | None:
         """Reserve one bounded HTTP inference call before response headers are written."""
         with self.status_lock:
@@ -5548,6 +5627,8 @@ class Service:
                 self.admission_rejected += 1
                 return False
             self.admission_reserved += 1
+            if os.environ.get("STRATA_COALESCE_DEBUG"):
+                print(f"[coalesce-debug] reserve n={self.admission_reserved} t={time.monotonic():.3f}", flush=True)
             return True
 
     def release_inference(self) -> None:
@@ -6931,6 +7012,10 @@ class Service:
         fetched = self._note_unreadable_tool_images(messages, cancel)
         if self.preserve_thinking and kwargs.get("preserve_thinking") is not False:
             messages = self.restore_reasoning(messages)
+        # Read-only history inspection for the response-side duplicate guard.  Do NOT clean/truncate the history
+        # here: deleting earlier reasoning removes the model's spatial/geometric working memory and degrades quality.
+        messages, guard_info = sanitize_history(messages)
+        self._history_guard.info = guard_info
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if self.drop_oldest:
             messages, ids = self.drop_oldest_turns(messages, tools, kwargs, ids, max_new)
@@ -7041,10 +7126,10 @@ class Service:
         room = ctx - CTX_SLACK - len(ids)
         fit = self.fit_max_tokens or self.drop_oldest
         if (self.min_max_tokens > 0 and max_new is not None
-                and 256 <= max_new < self.min_max_tokens and room > max_new):
+                and 2048 < max_new < self.min_max_tokens and room > max_new):
             raised = min(self.min_max_tokens, room)
             print(f"[strata] max_tokens {max_new} raised to {raised} (min_max_tokens={self.min_max_tokens}; "
-                  "prevents client default truncation on thinking/code outputs)", flush=True)
+                  "skips explicit small caps <= 2048 such as probes/compaction summaries)", flush=True)
             max_new = raised
         if max_new is None or max_new <= 0 or (fit and room < 1):
             if room < 1:
@@ -7512,7 +7597,19 @@ class Service:
         opened = bool(self.think_open_ids) and ids[-len(self.think_open_ids):] == self.think_open_ids
         if self.text_open_ids:                          # Inkling 2: the prompt opened the reply's text block
             opened = ids[-len(self.text_open_ids):] == self.text_open_ids
-        parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
+        # What sanitize_history() found in this request (set by prepare()); only a Qwen-form reply can use the
+        # whole-call retry below.  The history sanitiser itself is family-independent.
+        guard = getattr(self._history_guard, "info", None) or {}
+        self._history_guard.info = None
+        guard_enabled = self.tool_loop_guard and bool(guard.get("tool_loop_detected")) and self.family in (None, "qwen4") \
+            and self.call_format == "function"
+        guard_seen = set(guard.get("executed_signatures") or ())
+        guard_retries = 0
+        restore_sampling_pending = False                # a recovery pass used anti-loop sampling; switch back on content
+        # With a history loop guard active, tool calls are emitted whole (not piece by piece) so an identical
+        # repeated call can be caught before any tool_calls delta reaches the client.
+        parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling),
+                                 stream_tools=not guard_enabled,
                                  recover=self.tool_call_recovery, declared_only=declared_only,
                                  deferred=deferred or self.undeclared_tool_calls == "call",   # #4622: opt-in, as for a deferred tool
                                  call_format=self.call_format, opened=opened, compact_think=self.compact_think)
@@ -7553,6 +7650,62 @@ class Service:
                     out.append(Event("content", held))
                 out.append(ev)
             return out
+
+        def guard_events(evs):
+            """Drop a tool_call identical to one already executed in this user turn (guard mode only).
+
+            Returns (safe_events_before_it, duplicate_call_or_None).  The repeated call itself is never part of the
+            returned list, so it cannot reach the client.  A call with different arguments is kept and recorded.
+            """
+            if not guard_enabled:
+                return evs, None
+            out = []
+            for ev in evs:
+                if ev.kind == "tool_call":
+                    sig = tool_call_signature(ev.call.name, ev.call.arguments)
+                    if sig in guard_seen:
+                        return out, ev.call
+                    guard_seen.add(sig)
+                out.append(ev)
+            return out, None
+
+        def guard_retry(seg):
+            """Close a reply that tried an already-executed tool call and continue once with a correction note.
+
+            The duplicate call itself is dropped; the model gets the same prompt plus the note as the next user turn
+            (a provider-side correction, never shown as the user's own words).  At most two tries per request.
+            """
+            nonlocal prompt, max_new, force, opened, parser, detok, tail, answered, finish, guard_retries, parser_done
+            if guard_retries >= 2 or max_new - n < 64:
+                return False
+            note = ("Tool-loop guard: the tool call just issued repeats an earlier call in this same user turn "
+                    "with identical arguments, and its result is already in this conversation. Do not call it "
+                    "again. Use the existing result and continue with the next different step, or give the final "
+                    "answer.")
+            if thinking:
+                think_open = "<think>" if self.compact_think else "<think>\n"
+            else:
+                think_open = "<think></think>" if self.compact_think else "<think>\n\n</think>\n\n"
+            extra = self.tok.encode(IM_END + "\n<|im_start|>user\n" + note + IM_END
+                                    + "\n<|im_start|>assistant\n" + think_open, parse_special=True)
+            if max_new - n - len(extra) < 1:
+                return False
+            guard_retries += 1
+            max_new -= len(extra)
+            prompt = prompt + seg + extra
+            force = None
+            opened = False
+            parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling),
+                                     stream_tools=False, recover=self.tool_call_recovery,
+                                     declared_only=declared_only,
+                                     deferred=deferred or self.undeclared_tool_calls == "call",
+                                     call_format=self.call_format, opened=opened,
+                                     compact_think=self.compact_think)
+            detok, tail = Detokenizer(self.tok), ""
+            answered, finish, parser_done = False, "length", False
+            print("[strata] repeated tool call suppressed; continuing once with a tool-loop guard note",
+                  flush=True)
+            return True
         forced_text = force                             # (a): the retry opens a forced call again (tool_choice)
         opening = []                                    # without thinking the prompt ends with the forced opening:
         if force and not thinking:                      # the parser reads it as if the model had written it
@@ -7563,6 +7716,9 @@ class Service:
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
+        plan_looped, plan_report, next_plan_check = False, None, LOOP_CHECK_EVERY   # opt-in: short planning loops
+        content_looped, content_report, next_content_check = False, None, LOOP_CHECK_EVERY  # opt-in: answer-side loop
+        content_text = ""                               # tail of the answer text while content_loop_recovery is on
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
@@ -7579,6 +7735,7 @@ class Service:
         hy4_images = getattr(self.embeddings, "hy4", None)                 # Hy4-Flash: the picture files of this request (kept until drop_embeddings)
         if hy4_images:
             sampling = {**(sampling or {}), "strata_hy4_images": list(hy4_images)}
+        base_sampling = sampling                        # the request's own sampler, before a recovery pass changes it
         # Only a DONE line replaces engine.last, so a request that died, errored or was disconnected must not have
         # the PREVIOUS request's decode figures recorded as its own: each pass keeps its own DONE (a segment) if
         # one arrived.  A reasoning-budget continuation is another native generation, not another API request,
@@ -7711,7 +7868,8 @@ class Service:
                         gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
                             else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
                         recover_prompt = None
-                        seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
+                        seg, wrap, leaving, wrap_plan = [], False, False, False   # this pass's tokens; the budget is reached; closed
+                        guard_dup = None                # a tool call equal to one already executed in this user turn
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         opens = False                   # the thinking is over: write the forced call's opening
                         try:
@@ -7762,6 +7920,9 @@ class Service:
                                 piece = detok.push(t)
                                 tail = (tail + piece)[-2:]
                                 evs = cut(parser.feed(piece))
+                                evs, guard_hit = guard_events(evs)
+                                if guard_hit is not None:
+                                    guard_dup = guard_hit
                                 if evs:
                                     pending_note_evs.extend(evs)
                                 now_pc = time.perf_counter()
@@ -7773,11 +7934,20 @@ class Service:
                                     last_print = self._progress(last_print, st=st)
                                     last_print_pc = now_pc
                                 for ev in evs:
-                                    if self.reasoning_loop_recovery and ev.kind == "reasoning":
+                                    if (self.reasoning_loop_recovery or self.reasoning_plan_loop_recovery) and ev.kind == "reasoning":
                                         reasoning_text += ev.text or ""
+                                    if self.content_loop_recovery and ev.kind == "content":
+                                        content_text = (content_text + (ev.text or ""))[-PLAN_LOOP_CHARS:]
                                     if ev.kind in ("content", "tool_start", "tool_call"):
                                         answered = True
                                     yield "event", ev
+                                if guard_dup is not None:
+                                    break                       # the pass's duplicate call is dropped; retry below
+                                if restore_sampling_pending and parser.state not in ("reasoning", "rcall"):
+                                    # Thinking has closed: a later pass (close retry / wrap / tool retry) must use the
+                                    # request's own sampler again, not the anti-loop values a recovery pass needed.
+                                    sampling = base_sampling
+                                    restore_sampling_pending = False
                                 if evs:
                                     last_out = now_pc
                                 elif now_pc - last_out >= KEEPALIVE_S:
@@ -7799,6 +7969,25 @@ class Service:
                                             recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
                                             if recover_prompt is not None:
                                                 break
+                                if (self.reasoning_plan_loop_recovery and not plan_looped
+                                        and parser.state == "reasoning" and n >= next_plan_check
+                                        and not parser.buf and not parser.pending and not detok.pending()):
+                                    next_plan_check = n + LOOP_CHECK_EVERY
+                                    plan_report = planning_loop_metrics(reasoning_text)
+                                    if plan_report is not None:
+                                        plan_looped = True
+                                        wrap = True
+                                        wrap_plan = True
+                                        break
+                                if (self.content_loop_recovery and not content_looped
+                                        and parser.state == "content" and n >= next_content_check
+                                        and not parser.buf and not parser.pending and not detok.pending()):
+                                    next_content_check = n + LOOP_CHECK_EVERY
+                                    content_report = content_loop_metrics(content_text)
+                                    if content_report is not None:
+                                        content_looped = True
+                                        finish = "length"
+                                        break
                                 if budget and parser.state == "reasoning":
                                     thought += 1
                                     # at a clean point: no tag held back, no character split across tokens
@@ -7866,16 +8055,27 @@ class Service:
                                   "reads its prompt from the start", flush=True)
                             finish = "length"
                             break
+                        if guard_dup is not None and not cancel.is_set():
+                            # The history sanitiser already removed old duplicate tool cycles; if the model still
+                            # repeats an already-executed call, close that reply and continue with a short note.
+                            if guard_retry(seg):
+                                continue
+                            print("[strata] repeated tool call still produced after the tool-loop guard retries; "
+                                  "ending the reply without sending it", flush=True)
+                            finish = "length"
+                            break
                         if recover_prompt is not None and not cancel.is_set() and n < max_new:
                             recovery_count += 1
                             # Only the two settings that keep the same words coming are raised (temperature to at
                             # least 1.0, presence penalty to at least 1.5): a client's top_p and top_k are never
                             # touched, and its own request dict is copied, not changed.
-                            want = (max(1.0, float((sampling or {}).get("temperature") or 0)),
-                                    max(1.5, float((sampling or {}).get("presence_penalty") or 0)))
+                            source = base_sampling or sampling or {}
+                            want = (max(1.0, float(source.get("temperature") or 0)),
+                                    max(1.5, float(source.get("presence_penalty") or 0)))
                             if want != tuple(float((sampling or {}).get(k) or 0)
                                              for k in ("temperature", "presence_penalty")):
                                 sampling = {**(sampling or {}), "temperature": want[0], "presence_penalty": want[1]}
+                            restore_sampling_pending = True
                             prompt = recover_prompt
                             with self.status_lock:
                                 st["reasoning_recoveries"] = recovery_count
@@ -7907,6 +8107,7 @@ class Service:
                                     for ev in evs:
                                         yield "event", ev
                                 prompt = prompt + seg + extra
+                                sampling, restore_sampling_pending = base_sampling, False
                                 finish = "length"
                                 continue
                         if (held and not (wrap or opens) and not cancel.is_set() and finish != "stop" and not repeated
@@ -7922,9 +8123,17 @@ class Service:
                             # (a): the model stopped (a request with tools).  Read the rest of its output here, as the
                             # end would: a call that is whole there goes out as one; when the reply ends in tool-call
                             # markup that is no call (held back, not sent), it is written again once
-                            for ev in cut(parser.finish("stop")):
+                            flush_evs, guard_hit = guard_events(cut(parser.finish("stop")))
+                            for ev in flush_evs:
                                 yield "event", ev
                             parser_done = True
+                            if guard_hit is not None:
+                                if not cancel.is_set() and guard_retry(seg):
+                                    continue                    # the note pass is now this request's next pass
+                                print("[strata] repeated tool call suppressed at the end of the reply; ending without "
+                                      "sending it", flush=True)
+                                finish = "length"
+                                break
                             dead = dead_markup_tail(hold.text) if hold.held and not hold.calls else None
                             if dead is not None:
                                 names = [x for x in markup_names(hold.text) if x not in declared]
@@ -7950,6 +8159,7 @@ class Service:
                                           flush=True)
                                     max_new -= len(extra)       # the note is prompt: the reply keeps inside the context
                                     prompt = prompt + seg + extra
+                                    sampling, restore_sampling_pending = base_sampling, False
                                     parser = self.parser_cls(thinking=False, tools=with_history_tools(tools, sampling),
                                                              stream_tools=True, recover=self.tool_call_recovery,
                                                              declared_only=declared_only,
@@ -7964,6 +8174,20 @@ class Service:
                                     continue
                             break
                         if not (wrap or opens) or cancel.is_set():
+                            if not parser_done and not cancel.is_set() and finish not in ("error", "timeout"):
+                                # parser.finish() is where an immediately completed <tool_call> (the usual shape
+                                # when the model stops after it) is released, so the duplicate-call guard has to
+                                # see this flush before the request returns.
+                                flush_evs, guard_hit = guard_events(cut(parser.finish(finish)))
+                                parser_done = True
+                                for ev in flush_evs:
+                                    yield "event", ev
+                                if guard_hit is not None:
+                                    if guard_retry(seg):
+                                        continue
+                                    print("[strata] repeated tool call suppressed at the end of the reply; ending "
+                                          "without sending it", flush=True)
+                                    finish = "length"
                             break
                         # #123: the thinking reached reasoning_budget_tokens.  Close it the way the model would (a
                         # short wrap-up and </think>) and let it answer: the next pass's prompt is this one plus what
@@ -7972,14 +8196,16 @@ class Service:
                         # thinking ended, after the blank line the template puts before a call.
                         if wrap:
                             budget = st["thinking_budget"] = None
+                            sampling, restore_sampling_pending = base_sampling, False
+                            wrap_text = PLANNING_WRAP_UP if wrap_plan else REASONING_WRAP_UP
                             if self.call_format == "inkling":
                                 # #273: Inkling 2's thinking is a block of its own.  End it as the model does and open
                                 # the next one, whose kind (text, or a call's tool name) the model writes; a forced
                                 # call's opening starts with that INK_MSG itself.
-                                text = (REASONING_WRAP_UP.partition("\n" + THINK_END)[0] + INK_END
+                                text = (wrap_text.partition("\n" + THINK_END)[0] + INK_END
                                         + (force or INK_MSG))
                             else:
-                                text = closed_with(REASONING_WRAP_UP, parser.think_end,
+                                text = closed_with(wrap_text, parser.think_end,
                                                    compact=self.compact_think) + (force or "")
                         elif self.call_format == "inkling":     # a block of its own: no blank line before it
                             text = force
@@ -7990,8 +8216,14 @@ class Service:
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
                         if wrap:
-                            print(f"[strata] thinking budget reached ({thought} tokens): wrapping up the thinking",
-                                  flush=True)
+                            if wrap_plan:
+                                cues, tokens, coverage = plan_report or (0, 0, 0.0)
+                                print(f"[strata] planning loop detected at {n} tokens ({cues} planning phrases, "
+                                      f"{tokens} tokens, repeated coverage={coverage:.3f}): closing the thinking "
+                                      "and asking for the next action (reasoning_plan_loop_recovery)", flush=True)
+                            else:
+                                print(f"[strata] thinking budget reached ({thought} tokens): wrapping up the thinking",
+                                      flush=True)
                         for t in extra:
                             n += 1
                             raw_ids.append(t)
@@ -8010,6 +8242,11 @@ class Service:
                         print(f"[strata] the thinking repeated the same passages (coverage={repeat_coverage:.3f}) at "
                               f"{n} tokens: ended as \"length\" (reasoning_loop_recovery: \"stop\" in "
                               "strata-<model>.json; remove it to turn this off)", flush=True)
+                    elif content_looped:
+                        cues, tokens, coverage = content_report or (0, 0, 0.0)
+                        print(f"[strata] the answer repeated a planning loop at {n} tokens ({cues} planning phrases, "
+                              f"{tokens} tokens, repeated coverage={coverage:.3f}): ended as \"length\" "
+                              "(content_loop_recovery in strata-<model>.json; remove it to turn this off)", flush=True)
                     elif repeated:
                         print(f"[strata] the reply repeated one token ({self.tok.decode([run_tok])!r}) "
                               f"{run_len} times in a row: ended as \"length\" (repeat_stop_tokens in "
@@ -8054,6 +8291,8 @@ class Service:
                                 "prompt_total": len(ids), "prompt_read": last.get("prompt_read"),
                                 "reasoning_recoveries": recovery_count,
                                 "reasoning_repeat_coverage": round(repeat_coverage, 3),
+                                "reasoning_plan_loop": plan_looped,
+                                "content_plan_loop": content_looped,
                                 "engine_generated": last.get("generated"),
                                 "prompt_ms": last.get("prompt_ms"), "decode_ms": last.get("decode_ms"),
                                 "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
@@ -8146,8 +8385,13 @@ class Service:
                 else:
                     Path(emb).unlink(missing_ok=True)
         if not parser_done:
-            for ev in cut(parser.finish(finish)):
+            flush_evs, guard_hit = guard_events(cut(parser.finish(finish)))
+            for ev in flush_evs:
                 yield "event", ev
+            if guard_hit is not None:
+                print("[strata] repeated tool call suppressed at the end of the reply; ending without sending it",
+                      flush=True)
+                finish = "length"
         for ev in hold.release():                   # no retry (or its reply): the held text goes out as it is
             yield "event", ev
         hold.armed = False
@@ -10707,6 +10951,53 @@ def apply_vision_defaults(cfg: dict) -> dict:
     return cfg
 
 
+def _self_warmup(port: int, model: str) -> None:
+    """STRATA_SELF_WARMUP=1: warm the decode graphs before the server says "ready: http".
+
+    A fresh engine pays a one-time CUDA graph capture on the first decode step (+190-220 ms on the
+    request that triggers it) and captures the R>1 batch graphs on the first multi-request turn.
+    The server runs the same two shapes the acceptance runner warms with (one 8-token request, then
+    four concurrent 8-token requests), so the first external request already finds the steady path.
+    Env-gated: the acceptance runner has its own warmup step and benches wait for the engine's own
+    ready line.  Never fatal: a failure is logged and startup goes on.
+    """
+    base = f"http://127.0.0.1:{port}"
+    msgs = [{"role": "user", "content": "Write one short sentence about the sea."}]
+
+    def post(body: dict) -> None:
+        req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            resp.read()
+
+    t0 = time.monotonic()
+    try:
+        post({"model": model, "messages": msgs, "max_tokens": 8, "stream": False})   # R=1 decode graph
+        barrier = threading.Barrier(5)
+        failed: list = []
+
+        def lane(i: int) -> None:
+            body = {"model": model,
+                    "messages": [{"role": "user", "content": f"[warmup {i} {uuid.uuid4().hex[:6]}]\n" + msgs[0]["content"]}],
+                    "max_tokens": 8, "stream": False}
+            barrier.wait(timeout=60)
+            try:
+                post(body)
+            except Exception as e:  # noqa: BLE001
+                failed.append(repr(e))
+
+        lanes = [threading.Thread(target=lane, args=(i,), daemon=True) for i in range(4)]
+        for t in lanes:
+            t.start()
+        barrier.wait(timeout=60)
+        for t in lanes:
+            t.join(timeout=300)
+        print(f"[strata] self-warmup done in {time.monotonic() - t0:.1f}s (single + 4-lane 8-token; decode graphs "
+              f"captured{'; lane errors: ' + ', '.join(failed) if failed else ''})", flush=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"[strata] self-warmup skipped ({type(e).__name__}: {e})", flush=True)
+
+
 def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> int:
     """Serve until stopped. For as long as it runs this server holds the shared activity lease of the runtime folder (the same one `strata serve` and
     a runtime host take), so `strata update` and a calibration run see an engine that was started by running this file directly - the desktop app's
@@ -10797,6 +11088,9 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         loops = "recover"
     if loops is not False and loops not in ("stop", "recover"):
         raise ValueError(f"\"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", not {loops!r}")
+    plan_loops = flag("reasoning_plan_loop_recovery")   # opt-in: short planning loops are wrapped up to ask for action
+    content_loops = flag("content_loop_recovery")       # opt-in: an answer that repeats a planning loop is stopped early
+    tool_loop_guard = flag("tool_loop_guard")           # opt-in: suppress/retry repeated identical tool calls
     try:
         timeout = float(cfg.get("before_load_timeout_s") or BEFORE_LOAD_TIMEOUT_S)
     except (TypeError, ValueError):
@@ -10825,6 +11119,9 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "repeat_stop_tokens": rs,
         "reasoning_budget_tokens": budget if budget is not None else 0,
         "reasoning_loop_recovery": loops,
+        "reasoning_plan_loop_recovery": plan_loops,
+        "content_loop_recovery": content_loops,
+        "tool_loop_guard": tool_loop_guard,
         "idle_unload_s": over["idle_unload_s"] if "idle_unload_s" in over else
         number("idle_unload_s", float, "a number of seconds"),
         "min_free_vram_mib": over["min_free_vram_mib"] if "min_free_vram_mib" in over else
@@ -11429,7 +11726,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     mmt = cfg.get("min_max_tokens")
     svc.min_max_tokens = int(mmt) if isinstance(mmt, int) and not isinstance(mmt, bool) and mmt > 0 else 0
     if svc.min_max_tokens > 0:
-        print(f"[strata] min_max_tokens: {svc.min_max_tokens} (client requests with max_tokens >= 256 are raised to at least this floor)", flush=True)
+        print(f"[strata] min_max_tokens: {svc.min_max_tokens} (client requests with max_tokens > 2048 are raised to at least this floor; <= 2048 untouched)", flush=True)
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
         icfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
@@ -11536,6 +11833,24 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", "
                          f"not {recovery!r}")
     svc.reasoning_loop_recovery = recovery
+    plan_loops = cfg.get("reasoning_plan_loop_recovery", False)   # opt-in: short planning loops are wrapped up to ask for action
+    if not isinstance(plan_loops, bool):
+        raise SystemExit(f"[strata] config \"reasoning_plan_loop_recovery\" must be true or false, not {plan_loops!r}")
+    svc.reasoning_plan_loop_recovery = plan_loops
+    if plan_loops:
+        print("[strata] planning-loop guard: on (a reasoning turn that only restates a plan is closed and asked to "
+              "take the next action; reasoning_plan_loop_recovery)", flush=True)
+    content_loops = cfg.get("content_loop_recovery", False)   # opt-in: an answer that repeats a planning loop is stopped early
+    if not isinstance(content_loops, bool):
+        raise SystemExit(f"[strata] config \"content_loop_recovery\" must be true or false, not {content_loops!r}")
+    svc.content_loop_recovery = content_loops
+    tool_loop_guard = cfg.get("tool_loop_guard", False)  # opt-in: suppress/retry repeated identical tool calls
+    if not isinstance(tool_loop_guard, bool):
+        raise SystemExit(f"[strata] config \"tool_loop_guard\" must be true or false, not {tool_loop_guard!r}")
+    svc.tool_loop_guard = tool_loop_guard
+    if content_loops:
+        print("[strata] content-loop guard: on (an answer that only repeats a plan is stopped early; "
+              "content_loop_recovery)", flush=True)
     svc.gpu_index = monitored_gpu(gpu_list(cfg), env if a.engine == "strata" else None, cfg.get("backend"))   # the card the engine runs on (#51, #4640)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
     if a.engine == "strata" and groups:                 # replicas: every card of every group
@@ -11598,6 +11913,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     bound_port = httpd.server_address[1]               # --port 0: report the port the OS actually assigned
     svc.start_idle_unload()
     svc.start_vision_idle()
+    if os.environ.get("STRATA_SELF_WARMUP", "").strip().lower() not in ("", "0", "false", "no", "off"):
+        _self_warmup(bound_port, getattr(svc, "model", "qwen4-35b-a3b"))
     here = "[::1]" if a.host == "::" else "127.0.0.1" if a.host in ("0.0.0.0", "") else f"[{a.host}]" if ":" in a.host else a.host
     print(f"ready: http://{here}:{bound_port}/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, "
           f"context {engine.max_context} tokens{', images on' if svc.has_vision() else ''}"
