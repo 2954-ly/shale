@@ -652,6 +652,7 @@ void gpu_sample_sm75_set_exec_params(GpuSampleState* st, const GpuSampleParams& 
     ep.min_p           = params.min_p;
     ep.top_k           = params.top_k;
     ep.n_draft_slots   = (params.n_draft_slots > 0 && params.draft_slots) ? params.n_draft_slots : 0;
+    st->draft_slot_base = params.draft_slot_base;
     ep.need_full_sum   = (params.top_k == 0 && params.top_p < 1.0f) ? 1 : 0;
     ep.penalty_repeat  = params.penalty_repeat;
     ep.penalty_freq    = params.penalty_freq;
@@ -716,7 +717,8 @@ bool gpu_sample_sm75_launch_graphed(GpuSampleState* st, float* d_logits, int n_v
         d_logits, n_vocab, st->d_blk_max, st->d_cand_val, st->d_cand_id, st->d_cand_cnt);
     gpu_sample_select_kernel<<<grid_row, 256, 0, cs>>>(
         st->d_cand_val, st->d_cand_id, st->d_cand_cnt, st->d_sum_exp,
-        n_vocab, st->d_exec_params, st->d_draft_slots, st->d_sampled);
+        n_vocab, st->d_exec_params,
+        st->d_draft_slots ? st->d_draft_slots + st->draft_slot_base : nullptr, st->d_sampled);
 
     if (cudaMemcpyAsync(st->h_sampled, st->d_sampled, size_t(n_rows) * sizeof(int32_t),
                         cudaMemcpyDeviceToHost, cs) != cudaSuccess) return false;

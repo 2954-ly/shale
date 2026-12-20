@@ -1128,7 +1128,7 @@ q4_qsa_topk_kernel(const float* __restrict__ score, int score_stride,
 
     const int qi = blockIdx.x;
     const int tid = threadIdx.x;
-    const long long p = (at ? at[0] : pos) + qi;
+    const long long p = at ? at[2 * qi] : pos + qi;
     const int n_kv = (int) (p + 1);
     const int nv = n_kv / idx_block;
     const int n_tail = n_kv - nv * idx_block;
@@ -1241,7 +1241,7 @@ q4_qsa_topk_coal_kernel(const float* __restrict__ score, int score_stride,
     const int qi = blockIdx.x;
     const int tid = threadIdx.x;
     const int lane = tid & 31, warp = tid >> 5;
-    const long long p = (at ? at[0] : pos) + qi;
+    const long long p = at ? at[2 * qi] : pos + qi;
     const int n_kv = (int) (p + 1);
     const int nv = n_kv / idx_block;
     const int n_tail = n_kv - nv * idx_block;
@@ -1450,6 +1450,52 @@ __device__ __forceinline__ int q4_warp_scan_inc_i32(int v, int lane) {
     return v;
 }
 
+// ---- Warp-cooperative descending pivot selection over a SMEM histogram (q4_qsa_topk_2pass_sm75) ----
+// Replaces the serial thread-0 bin scan (up to 256 dependent SMEM loads per call, taken 3x per
+// decode call: pass-1 pivot + 2 radix pivots).  The selected pivot bin d and `above` count are
+// identical to the old serial scan (highest bins first, first bin where cum + count >= target),
+// so sel_ids / sel_count are bitwise unchanged.
+// Stage 1 (all 8 warps): 32-bin chunk sums; lane l reads chunk_base + l -> conflict-free LDS.
+__device__ __forceinline__ void q4_hist_chunk_sums(const uint32_t* hist, int nb, int warp, int lane, int* s_chunk) {
+    const int nch = nb >> 5;
+    for (int c = warp; c < nch; c += 8) {
+        int v = (int) hist[c * 32 + lane];
+        v = q4_warp_sum_i32(v);
+        if (lane == 0) s_chunk[c] = v;
+    }
+}
+
+// Stage 2 (warp 0): two-level 32-lane scan (chunks descending, then the 32 bins of the chosen chunk).
+__device__ __forceinline__ void q4_hist_desc_select(const uint32_t* hist, const int* s_chunk, int nb,
+                                                    int cum0, int target, int lane,
+                                                    int& out_d, int& out_above) {
+    const int nch = nb >> 5;
+    const int a = (lane < nch) ? s_chunk[nch - 1 - lane] : 0;
+    const int b = (lane + 32 < nch) ? s_chunk[nch - 1 - (lane + 32)] : 0;
+    const int inc_a = q4_warp_scan_inc_i32(a, lane);
+    const int inc_b = q4_warp_scan_inc_i32(b, lane);
+    const int total_a = __shfl_sync(0xffffffffu, inc_a, 31);
+    int pos, cum_chunk;
+    if (cum0 + total_a >= target) {
+        const unsigned m = __ballot_sync(0xffffffffu, lane < nch && cum0 + inc_a >= target);
+        const int hl = __ffs(m) - 1;
+        pos = hl;
+        cum_chunk = cum0 + __shfl_sync(0xffffffffu, inc_a, hl) - __shfl_sync(0xffffffffu, a, hl);
+    } else {
+        const unsigned m = __ballot_sync(0xffffffffu, lane + 32 < nch && cum0 + total_a + inc_b >= target);
+        const int hl = __ffs(m) - 1;
+        pos = 32 + hl;
+        cum_chunk = cum0 + total_a + __shfl_sync(0xffffffffu, inc_b, hl) - __shfl_sync(0xffffffffu, b, hl);
+    }
+    const int c = nch - 1 - pos;
+    const int v = (int) hist[c * 32 + 31 - lane];
+    const int inc = q4_warp_scan_inc_i32(v, lane);
+    const unsigned m2 = __ballot_sync(0xffffffffu, cum_chunk + inc >= target);
+    const int hl2 = __ffs(m2) - 1;
+    out_d = c * 32 + 31 - hl2;
+    out_above = cum_chunk + __shfl_sync(0xffffffffu, inc, hl2) - __shfl_sync(0xffffffffu, v, hl2);
+}
+
 // Shale v0.6: Single-CTA 2-pass exact Top-K for prefill (rows >= 16), replacing 5-pass q4_qsa_topk_coal_kernel.
 //   Pass 1: vectorized float4 __ldg + Turing MATCH.ANY 11-bit coarse histogram -> finds pivot bin d0 & cand_cnt.
 //   Pass 2: vectorized float4 __ldg ascending scan -> stores strictly-ascending s_gt_b (<top_blocks) & s_cand_{k,b} in SMEM.
@@ -1475,6 +1521,7 @@ q4_qsa_topk_2pass_sm75_kernel(const float* __restrict__ score, int score_stride,
     __shared__ int      s_wsum[8];
     __shared__ int      s_wg[8];
     __shared__ int      s_we[8];
+    __shared__ int      s_chunk[64];
     __shared__ uint32_t s_d0, s_above0, s_cand_cnt;
     __shared__ int      s_digit, s_above;
 
@@ -1482,7 +1529,7 @@ q4_qsa_topk_2pass_sm75_kernel(const float* __restrict__ score, int score_stride,
     const int tid = (int) threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    const long long p = (at ? at[0] : pos) + qi;
+    const long long p = at ? at[2 * qi] : pos + qi;
     const int n_kv = (int) (p + 1);
     const int nv = n_kv / idx_block;
     const int n_tail = n_kv - nv * idx_block;
@@ -1516,30 +1563,18 @@ q4_qsa_topk_2pass_sm75_kernel(const float* __restrict__ score, int score_stride,
     if (b_al1 + tid < nv) atomicAdd(&u_sm.hist[order_key(__ldg(sc + b_al1 + tid)) >> 21], 1u);
     __syncthreads();
 
-    // 8-warp descending reduction over 2048 bins
+    // 8-warp descending reduction over 2048 bins -> warp-cooperative pivot selection
     {
-        const int w_hi = 2047 - warp * 256;
-        const int w_lo = w_hi - 255;
-        int wsum = 0;
-        for (int i = w_hi - lane; i >= w_lo; i -= 32) wsum += (int) u_sm.hist[i];
-        wsum = q4_warp_sum_i32(wsum);
-        if (lane == 0) s_wsum[warp] = wsum;
+        q4_hist_chunk_sums(u_sm.hist, 2048, warp, lane, s_chunk);
         __syncthreads();
-        if (tid == 0) {
-            int cum = 0, target_w = 7;
-            for (int w = 0; w < 8; ++w) {
-                if (cum + s_wsum[w] >= top_blocks) { target_w = w; break; }
-                cum += s_wsum[w];
+        if (warp == 0) {
+            int d, ab;
+            q4_hist_desc_select(u_sm.hist, s_chunk, 2048, 0, top_blocks, lane, d, ab);
+            if (lane == 0) {
+                s_d0 = (uint32_t) d;
+                s_above0 = (uint32_t) ab;
+                s_cand_cnt = u_sm.hist[d];
             }
-            int d = 2047 - target_w * 256;
-            const int d_lo = d - 255;
-            for (; d > d_lo; --d) {
-                if (cum + (int) u_sm.hist[d] >= top_blocks) break;
-                cum += (int) u_sm.hist[d];
-            }
-            s_d0 = (uint32_t) d;
-            s_above0 = (uint32_t) cum;
-            s_cand_cnt = u_sm.hist[d];
         }
         __syncthreads();
     }
@@ -1647,28 +1682,12 @@ q4_qsa_topk_2pass_sm75_kernel(const float* __restrict__ score, int score_stride,
                 if ((k & hi_mask) == prefix) atomicAdd(&u_sm.hist[(k >> shift) & bmask], 1u);
             }
             __syncthreads();
-            const int ch = nb >> 3;
-            const int w_hi = nb - 1 - warp * ch;
-            const int w_lo = w_hi - ch + 1;
-            int wsum = 0;
-            for (int i = w_hi - lane; i >= w_lo; i -= 32) wsum += (int) u_sm.hist[i];
-            wsum = q4_warp_sum_i32(wsum);
-            if (lane == 0) s_wsum[warp] = wsum;
+            q4_hist_chunk_sums(u_sm.hist, nb, warp, lane, s_chunk);
             __syncthreads();
-            if (tid == 0) {
-                int cum = above, target_w = 7;
-                for (int w = 0; w < 8; ++w) {
-                    if (cum + s_wsum[w] >= top_blocks) { target_w = w; break; }
-                    cum += s_wsum[w];
-                }
-                int d = nb - 1 - target_w * ch;
-                const int d_lo = d - ch + 1;
-                for (; d > d_lo; --d) {
-                    if (cum + (int) u_sm.hist[d] >= top_blocks) break;
-                    cum += (int) u_sm.hist[d];
-                }
-                s_digit = d;
-                s_above = cum;
+            if (warp == 0) {
+                int dig, ab;
+                q4_hist_desc_select(u_sm.hist, s_chunk, nb, above, top_blocks, lane, dig, ab);
+                if (lane == 0) { s_digit = dig; s_above = ab; }
             }
             __syncthreads();
             prefix |= (uint32_t) s_digit << shift;
@@ -1853,7 +1872,7 @@ q4_qsa_topk_p12_kernel(const float* __restrict__ score, int score_stride,
 
     const int c = blockIdx.x, qi = blockIdx.y;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const long long p = (at ? at[0] : pos) + qi;
+    const long long p = at ? at[2 * qi] : pos + qi;
     const int nv = (int) ((p + 1) / idx_block);
     if (nv <= top_blocks) return;
 
@@ -1952,7 +1971,7 @@ q4_qsa_topk_p34_kernel(const float* __restrict__ score, int score_stride,
 
     const int c = blockIdx.x, qi = blockIdx.y;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const long long p = (at ? at[0] : pos) + qi;
+    const long long p = at ? at[2 * qi] : pos + qi;
     const int nv = (int) ((p + 1) / idx_block);
     if (nv <= top_blocks) return;
 
@@ -2104,7 +2123,7 @@ q4_qsa_topk_p5_fast_kernel(const float* __restrict__ score, int score_stride,
     __shared__ int s_wg[8], s_we[8];
     const int c = blockIdx.x, qi = blockIdx.y;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const long long p = (at ? at[0] : pos) + qi;
+    const long long p = at ? at[2 * qi] : pos + qi;
     const int n_kv = (int) (p + 1), nv = n_kv / idx_block, n_tail = n_kv - nv * idx_block;
     int32_t* out = sel_ids + (size_t) qi * sel_cap;
 
@@ -2182,7 +2201,7 @@ q4_qsa_topk_fallback_kernel(const float* __restrict__ score, int score_stride,
     __shared__ int s_wg[8], s_we[8];
 
     const int qi = blockIdx.x;
-    const long long p = (at ? at[0] : pos) + qi;
+    const long long p = at ? at[2 * qi] : pos + qi;
     const int n_kv = (int) (p + 1), nv = n_kv / idx_block;
     if (nv <= top_blocks || __ldcg(&ws[qi].fast_mode) != 0u) return;
 

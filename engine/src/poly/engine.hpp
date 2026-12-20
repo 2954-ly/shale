@@ -37,6 +37,7 @@
 #include <vector>
 
 namespace strata {
+class GgufFile;
 struct TensorInfo;
 struct MetaValue;
 }
@@ -138,6 +139,9 @@ struct Options {
     std::string draft_vocab_file; ///< --draft-vocab-file FILE: int32 ids, a frequency-selected draft head (not first N)
     std::string draft_model;      ///< a file of the same model to take that block from, when the model's has none;
                                   ///< for an architecture that guesses with a model of its own, that model's file
+    std::string ple_gguf;         ///< a GGUF that holds only the per-layer token table, for a model file whose own
+                                  ///< files have none (--ple-gguf PATH; a split model keeps the table in its second
+                                  ///< file, and a re-quantized one may keep it out)
     int tail_skip = 0;            ///< a routed expert outside VRAM that every token of a call ranks this far down or
                                   ///< further (the router's first choice is 0) is left out (--tail-skip,
                                   ///< STRATA_ROUTE_TAIL_SKIP); 0: none is
@@ -333,6 +337,10 @@ public:
 
     /// Forget the sequence.
     void reset();
+    /// Self-warmup (main.cpp's serve()): bind sequence `seq` and put it at position `pos`, for steps that only
+    /// record the decode graphs before the engine says it is ready.  The sequence's state is stale afterwards:
+    /// reset() it.  Not for requests.
+    void warm_decode_pos(int seq, int64_t pos);
     /// STRATA_FREEZE_EXPERTS: lift the freeze for the caller's own cache change (the serve VRAM
     /// resize); refreeze_experts() puts it back, and the resized cache is what every request reads.
     void unfreeze_experts();
@@ -366,14 +374,17 @@ public:
     ///
     /// `co`: prompts of other sequences read in the same pass (Strata's BCO), each from its sequence's row 0 (reset
     /// it first): their calls go through each layer beside the read's own, so the experts a layer copies through
-    /// VRAM serve them all, and through the routed experts together (layer_pack()).  Text only, one card, and a
-    /// read longer than a call (co_reads()).  Their sequences are at their n after it.
+    /// VRAM serve them all, and through the routed experts together (layer_pack()).  Text only, and a read longer
+    /// than a call (co_reads()).  On a layer split the prompts' calls still go through the cards together, one
+    /// prompt at a time (the cards bound to it); all are read before the caller decodes any of them.
+    /// Their sequences are at their n after it.
     struct CoRead {
         int seq;
         const int32_t* tokens;
         int n;
     };
-    bool co_reads() const { return !next_ && !split_ && read_rows_ > rows_ && reads_by_layer(); }
+    // Co-reads: one card (layer-major passes), or the first card of a layer split (ADMIT-LAYER-SPLIT).
+    bool co_reads() const { return (!split_ || lo_ == 0) && read_rows_ > rows_ && reads_by_layer(); }
     bool read(const int32_t* tokens, int n, const Mark* marks = nullptr, int n_marks = 0,
               const std::function<bool(int, int)>* turn = nullptr, const CoRead* co = nullptr, int n_co = 0);
     /// The prompt's reads are done: the expert cache takes back what Options::stage_read_mib lent the staging
@@ -404,7 +415,10 @@ public:
     /// The next step() leaves its rows' most likely tokens (picked()) on the host in place of their scores, which
     /// stay on the card: the scores of 8 rows of Qwen3.6 are 7.9 MB to copy and to search on the host.  On one card;
     /// a step() takes it back.  picked() is the token either way.
-    void step_picks() { step_picks_ = !next_; }
+    void step_picks() {
+        if (next_) next_->step_picks();   // a layer split: the last card picks
+        else step_picks_ = true;
+    }
     int32_t picked(int i) const;
     /// DFlash2 at run time: off skips its hidden-tap capture, tap flush/upload and drafter setup, so a forward is
     /// the plain one -- the same launches as --no-dflash2.  The drafter's memory stays; on re-arms it.
@@ -449,6 +463,24 @@ public:
             eval_sample_ = true;
             eval_sample_params_ = params;
         }
+    }
+    /// Batch GPU sampling for the next step(): the last card samples each row of the step on the card (params.u[r]
+    /// is row r's draw), so its logits stay on the card and sampled(r) is the token.  Rows with top-k/top-p/min-p/
+    /// temperature as the caller set them; no penalties.
+    void step_sample(const kernels::GpuSampleParams& params) {
+        if (next_) {
+            next_->step_sample(params);
+        } else {
+            step_sample_ = true;
+            step_sample_params_ = params;
+        }
+    }
+    /// The host copy of a step() row's logits the card did not copy (a row of step_sample() that fell back to the
+    /// host): called once the step has settled.
+    const float* logits_host_row(int i);
+    void clear_step_sample() {
+        if (next_) next_->clear_step_sample();
+        else step_sample_ = false;
     }
     bool has_sampled(int i) const {
         if (next_) return next_->has_sampled(i);
@@ -576,12 +608,41 @@ public:
     /// sequence's model output rows are left for its draft block.  The positions stay where they were until
     /// keep_step().
     void step(const int* seqs, const int32_t* tokens, int n, const int32_t* guesses);
+    /// A layer split's step in two, for a pipeline of two lanes over the cards: step_launch() runs the first card's
+    /// part for `lane` (0 or 1) and leaves the pass in the lane's pinned buffer; step_finish() waits for it, runs the
+    /// last card's part (its step()) and the post-step bookkeeping; keep_step() then settles the rows.
+    bool split_layers() const { return next_ != nullptr; }
+    void step_launch(int lane, const int* seqs, const int32_t* tokens, int n, const int32_t* guesses);
+    void step_finish(int lane, const int* seqs, const int32_t* tokens, int n, const int32_t* guesses);
+    /// The second half of a lane's step, for a pipeline of two lanes over the cards: step_last_launch() waits for
+    /// `lane`'s handoff and leaves the last card's step (its layers and its logits on their way) in flight on that
+    /// lane; step_last_wait() waits for it.  keep_step(kept, lane) then settles the lane's rows on both cards.
+    void step_last_launch(int lane);
+    void step_last_wait(int lane);
+    /// Whether a lane's step_launch()/step_last_launch() round is in flight (root), or the last card's step is done
+    /// (lane_ready(), wait_lane()): polling/one-side access for a host that interleaves two lanes.
+    bool lane_in_flight(int lane) const { return lane_round_[lane & 1].busy; }
+    bool pass_ready(int lane) const;
+    bool lane_ready(int lane) const;
+    /// The last card: wait for the lane's step left in flight by step_last_launch().
+    void wait_lane(int lane);
+    /// The last card: the lane of the step left in flight by step_last_launch(), or -1.
+    int last_in_flight() const { return last_inflight_; }
     /// After step() with guesses: sequence seqs[i] of that step keeps kept[i] of its rows (1, or 2 with its guess),
-    /// as keep() keeps a window's, and its draft block's rows for them are written.
-    void keep_step(const int* kept);
+    /// as keep() keeps a window's, and its draft block's rows for them are written.  `lane` >= 0: the rows of that
+    /// step_launch() lane (in flight on both cards).
+    void keep_step(const int* kept, int lane = -1);
     /// draft(tokens[i], 0, &p) for each sequence seqs[i] at its position, in one pass of the draft block: the
     /// guesses for step() with guesses.
-    void draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* guesses);
+    void draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* guesses,
+                    const kernels::DraftSpecParams* specs = nullptr, int spec_slot_base = 0);
+    /// A pipeline's draft block in two: draft_many_launch() leaves the rows in flight on the last card's stream
+    /// (its rows, tokens and specs stay for draft_many_pick()), draft_many_pick() waits for them and writes the
+    /// guesses as draft_many() does.  The host is free between the two: the other lane's last-card step can go
+    /// behind the draft rows while they run.
+    void draft_many_launch(const int* seqs, const int32_t* tokens, int n,
+                           const kernels::DraftSpecParams* specs = nullptr, int spec_slot_base = 0);
+    void draft_many_pick(const int32_t* tokens, int n, int32_t* guesses);
     /// Whether step() takes guesses: Options::batch_mtp, a draft block, one card, and an architecture whose
     /// step() rows can leave the recurrent state after a row (rows_snaps()).
     bool steps_guesses() const;
@@ -627,6 +688,9 @@ protected:
     virtual int draft_h_floats() const { return n_embd_; }
     /// True when the draft block reads the raw trunk residual r_ (before output_rows) instead of output_rows().
     virtual bool draft_h_from_residual() const { return false; }
+    /// True when draft_rows_of() (a batch of sequences with one guess each) works for this model: the base
+    /// implementation handles any draft block whose hidden rows are n_embd_ wide; Qwen4 overrides both.
+    virtual bool supports_batch_mtp() const { return !draft_h_from_residual(); }
     /// One guess (draft()): the token through what guesses ahead, its scores into logits_.  hn_'s first row is the
     /// model's output for the token before pos(); the second is this step's to leave and the next step's to read.
     /// The engine's own runs the draft block.
@@ -682,6 +746,12 @@ protected:
     virtual void on_before_capture() {}
     virtual void on_end_capture() {}
     virtual void on_graph_launch() {}
+    /// Optional hook called after load() finishes sizing expert caches, RAM expert budgets, cold LUTs and mirrors.
+    virtual void on_loaded() {}
+    /// Available physical host RAM in bytes (cgroup-aware on Linux; 0 if unavailable).
+    size_t host_ram_available() const;
+    /// Estimated bytes of cold routed experts still to be faulted into RAM after load() (summed across split cards).
+    size_t pending_cold_expert_ram_bytes() const;
     /// A layer from its input to its router's copy (a layer without routed experts: to its end).
     virtual void layer_head(Layer& L, int il, int n) = 0;
     /// The routed experts' sum (fo_) into the layer's output.
@@ -898,7 +968,9 @@ protected:
     }
     /// The rows a call of n tokens leaves in r_, to h (pinned) for the next card's engine, which goes on from them.
     void hand_on(int64_t pos, int n, float* h);
+    void hand_on_p2p(int64_t pos, int n, int half = 0);   ///< STRATA_P2P_PASS: peer copy of n rows to the next card's r_
     float* pass_rows(int n);
+    float* pass_rows_lane(int lane, int n);
     /// The carried rows (carry_rows()) of a call's n tokens to h, behind their rows of r_ there, for the next card;
     /// and on that card, the ones of its call of n tokens from row `from` of what the card before handed on.
     void carry_out(float* h, int n);
@@ -955,8 +1027,8 @@ protected:
     void clear_mq_i8m() { mq_i8m_x_ = nullptr; mq_i8m_n_ = 0; mq_i8m_k_ = 0; clear_xh_f16(); }
     /// Top-aligned FP16 activation cache inside existing wf_ (64 MiB): w_f16 sits at [0, w_bytes), x_f16 at [total - x_aligned, total).
     void* xh_f16_buf(size_t need_bytes, size_t w_bytes = 0, size_t* out_off = nullptr) const {
-        if (!wf_ || bf16_max_ == 0 || need_bytes == 0) return nullptr;
-        const size_t total     = bf16_max_ * sizeof(float);
+        if (!wf_ || wf_elems_ == 0 || need_bytes == 0) return nullptr;
+        const size_t total     = wf_elems_ * sizeof(float);
         const size_t x_aligned = (need_bytes + 255u) & ~size_t(255);
         const size_t w_aligned = (w_bytes + 255u) & ~size_t(255);
         if (w_aligned + x_aligned > total) return nullptr;
@@ -1180,6 +1252,7 @@ protected:
     Options opt_;
     std::unique_ptr<Shards> gg_;
     std::unique_ptr<Shards> dg_;      ///< Options::draft_model, while the draft block is read from it
+    std::unique_ptr<GgufFile> ple_f_; ///< Options::ple_gguf, while the PLE table is read from it
     const Shards* block_ = nullptr;   ///< the file the draft block is in: gg_ or dg_
     std::shared_ptr<Workers> workers_;   ///< on several cards, one for all of them: they take turns
     std::unique_ptr<Aside> aside_;       ///< hands the card a call's cached experts while the workers do the CPU's
@@ -1201,6 +1274,35 @@ protected:
     int pass_n_ = 0;                      ///< the rows the card before handed on at pass_ (carry_in())
     float* h_pass_ = nullptr;             ///< pinned; h_pass_rows_ tokens' rows
     int h_pass_rows_ = 0;
+    // STRATA_P2P_PASS: a split's prompt read hands its rows from one card's r_ to the next card's r_ by a peer
+    // copy (NVLink/PCIe P2P), with no pinned staging and no CPU copy.  Events are named p2p_ev_* so they do not
+    // collide with the decode pipeline's per-lane ev_done_[2].
+    Engine* prev_ = nullptr;              ///< the card before this one in a split, if any
+    float* r_base_ = nullptr;             ///< r_ as shared_scratch() leaves it (a call's row 0)
+    bool p2p_ = false;                    ///< this card and the next can peer-copy (open() set it)
+    bool p2p_recv_ = false;               ///< this run() takes its rows from the peer copy the card before made
+    bool p2p_done_ = false;               ///< this run()'s end signals p2p_ev_done_ for the card before's next copy
+    bool p2p_busy_ = false;               ///< the next card has been handed rows once (its p2p_ev_done_ is live)
+    void* p2p_ev_ready_ = nullptr;        ///< on this card: recorded after its peer copy to the next card is done
+    void* p2p_ev_done_ = nullptr;         ///< on this card: recorded when a peer-received chunk is done
+    // STRATA_P2P_ASYNC: the peer copy runs on p2p_stream_, after the call that made its rows (p2p_ev_chunk_) and
+    // before the stream that fills that half of r_ again (p2p_ev_buf_); read() gives a call half (c & 1) of r_.
+    void* p2p_stream_ = nullptr;          ///< on this card: the stream its peer copies run on
+    void* p2p_ev_buf_[2] = {nullptr, nullptr};    ///< on this card: a half's peer copy is done (p2p_stream_)
+    void* p2p_ev_chunk_[2] = {nullptr, nullptr};  ///< on this card: a call's rows in a half are ready for the copy
+    bool p2p_async_ = false;              ///< this card's peer copies run on p2p_stream_ (open() set it)
+    bool p2p_async_now_ = false;          ///< read() gave this read's calls the two halves of r_ (runs the copies async)
+    float* h_pass_lane_[2] = {nullptr, nullptr};   ///< pinned; step_launch()/step_finish() lanes' rows
+    int h_pass_lane_rows_[2] = {0, 0};
+    void* ev_pass_[2] = {nullptr, nullptr};         ///< one lane's pass D2H is done
+    float* h_r_lane_[2] = {nullptr, nullptr};       ///< pinned; each lane's step input rows (overlapping launches)
+    long long* h_at_lane_[2] = {nullptr, nullptr};  ///< pinned; each lane's step input positions
+    double lane_t0_ms_[2] = {0.0, 0.0};             ///< step_launch()'s clock (STRATA_POLY_STEP_TIME)
+    double lane_launch_ms_[2] = {0.0, 0.0};
+    int lane_R_[2] = {0, 0};
+    bool lane_timed_[2] = {false, false};
+    int lane_launch_ = -1;                          ///< step(): a step_launch()'s lane, which stops at the handoff
+    std::vector<int64_t> lane_at_[2];               ///< the rows' positions of the lane's step in flight
     mutable Stats all_stats_;             ///< stats() of every card's engine together
     double node_share_ = 0;
     std::thread mapper_;                  ///< reads the experts' pages once after load, so they are mapped
@@ -1399,7 +1501,9 @@ protected:
     bool sampled_ok_ = false;
     bool sampled_penalized_ = false;
     int sampled_n_ = 0;
+    bool step_sample_ = false;
     kernels::GpuSampleParams eval_sample_params_{};
+    kernels::GpuSampleParams step_sample_params_{};
     void* dense_soa_scratch_ = nullptr;            ///< transient <= 24 MiB GPU scratch for load-time in-place SoA repack
     size_t dense_soa_scratch_bytes_ = 0;
     int dense_soa_repacked_ = 0;
@@ -1522,12 +1626,43 @@ protected:
     float* step_snap_ = nullptr;
     float* step_h_ = nullptr;           ///< draft_many() and keep_step(): the rows' model outputs, gathered
     Likeliest* h_guesses_ = nullptr;    ///< draft_many()'s guesses, pinned
+    // draft_many_launch()'s rows until draft_many_pick(): they stay here, as the copy of the specs does, because
+    // the card reads them after the launch returns.
+    std::vector<Row> draft_rows_;
+    std::vector<int32_t> draft_toks_;
+    std::vector<int> draft_of_;
+    std::vector<kernels::DraftSpecParams> draft_specs_;
+    int draft_home_ = -1, draft_spec_base_ = 0, draft_n_ = 0;
+    bool draft_want_spec_ = false;
+    double draft_t0_ms_ = 0.0;
+    void* ev_draft_ = nullptr;          ///< last card: the draft block's rows are done
+    kernels::DraftSpecParams* d_batch_spec_ = nullptr;   ///< batch spec-reject: the rows' draft specs, on the card
     Likeliest *d_picks_ = nullptr, *h_picks_ = nullptr;   ///< step_picks()'s, on the card and pinned
     bool step_picks_ = false, picks_ = false;            ///< asked for the next step(); what the last one left
     bool eval_picks_ = false;                            ///< asked for the next eval()
-    void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out);
+    /// `d_specs`: per-row draft specs on the card (batch spec-reject), or nullptr for plain guesses.
+    virtual void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out,
+                               const kernels::DraftSpecParams* d_specs = nullptr);
     std::vector<int> step_seqs_, step_rows_;   ///< the sequences of the step, and how many rows each had
     std::vector<int32_t> step_tok_;            ///< each sequence's token and guess, two places a sequence
+    // step_launch()'s lanes, one round in flight each: the rows the first card left in its lane's pass buffer
+    struct LaneRound {
+        bool busy = false;                 ///< this lane's round is in flight (until keep_step())
+        std::vector<int> seqs, rows;       ///< the sequences and how many rows each had
+        std::vector<int32_t> feed, guess;  ///< each sequence's token and guess (-1: none)
+        std::vector<int32_t> tok;          ///< each sequence's token and guess, two places a sequence
+        std::vector<int64_t> at;           ///< the rows' positions
+        int R = 0;
+        double t0_ms = 0.0;                ///< step_launch()'s clock (STRATA_POLY_STEP_TIME)
+        double launch_ms = 0.0;            ///< root: step_launch() returned
+        double handoff_ms = 0.0;           ///< root: the pass was taken (step_last_launch())
+        double last_ms = 0.0;              ///< root: the last card's step was launched
+    };
+    LaneRound lane_round_[2];
+    int last_lane_ = -1;                   ///< step(): the lane of a last card's step run only to its handoff (async)
+    int last_inflight_ = -1;               ///< last card: the lane of the step left in flight by step_last_launch()
+    void* ev_done_[2] = {nullptr, nullptr};   ///< last card: a lane's step's logits D2H and copies are done
+
     int win_ = 0;                ///< the tokens of the window that keep() has not settled yet
     // A window with experts on the CPU goes through the layers whole, or in two halves one behind the other
     // (run()).  Which takes less time depends on the card, on the CPU and on how many of the experts the cache
@@ -1564,6 +1699,7 @@ protected:
     float *r_ = nullptr, *cur_ = nullptr, *xn_ = nullptr, *ao_ = nullptr, *fo_ = nullptr;
     float* wf_ = nullptr;      ///< the largest BF16 matrix as floats: lin() multiplies a prompt batch by cuBLAS
     size_t bf16_max_ = 0;      ///< that matrix's values
+    size_t wf_elems_ = 0;      ///< floats wf_ holds: max(bf16_max_, STRATA_PF_WF_MB) for the fp16tc dense path
     std::vector<Dev> mats_;    ///< the quantized matrices upload() put in VRAM, lin()'s (alloc() makes room for them)
     float *g_ = nullptr, *u_ = nullptr, *h_ = nullptr, *d_ = nullptr, *rl_ = nullptr,
           *logits_ = nullptr;

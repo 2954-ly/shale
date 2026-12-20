@@ -67,6 +67,7 @@ using strata::poly::Options;
 using Clock = std::chrono::steady_clock;
 
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+double now_ms() { return std::chrono::duration<double, std::milli>(Clock::now().time_since_epoch()).count(); }
 
 // serve() saves the experts' use after its first answer and then after an answer when the last save is this long
 // ago, and not only when it is told to quit: a server that is ended on Windows takes its engine with it at once.
@@ -715,14 +716,20 @@ struct Session {
                 };
                 // the prompts co_read holds go in the same pass as this request's first read (Strata's BCO)
                 const bool with_co = !co_read.empty();
+                const bool dbg_g = std::getenv("STRATA_DEBUG_READ") != nullptr;
+                if (dbg_g) std::fprintf(stderr, "DBG gen: read start n=%lld m=%lld at %.0f\n", (long long) n, (long long) m, ms_since(t0));
                 if (!engine.read(ids.data() + i, (int) m, marks.data(), (int) marks.size(), &turn,
                                  with_co ? co_read.data() : nullptr, (int) co_read.size())) {
                     co_read.clear();
+                    co_done = false;      // (stopped mid-read: the BCO prompts' last tokens were not stepped)
                     kept.rewind();
                     r.finish = "cancel";
                     break;
                 }
-                co_done = with_co;
+                if (dbg_g) std::fprintf(stderr, "DBG gen: read done at %.0f\n", ms_since(t0));
+                // A read split in pieces takes the BCO prompts with its first piece; the later pieces must not
+                // clear that, or the BADM prints no BCOK and the waiting prompts are read again from scratch.
+                if (with_co) co_done = true;
                 co_read.clear();
             } else {
                 // A request with nothing to read but its last token (the server's: one that wrote alone and goes on
@@ -733,6 +740,8 @@ struct Session {
                 }
                 if (last) engine.end_read();   // the last token, as the answer's, with the whole expert cache
                 engine.eval(ids.data() + i, (int) m, last && !prefill_only);
+                if (std::getenv("STRATA_DEBUG_READ"))
+                    std::fprintf(stderr, "DBG gen: last eval n=%d at %.0f\n", (int) m, ms_since(t0));
             }
             kept.read(ids.data() + i, m);
             i += m;
@@ -749,6 +758,7 @@ struct Session {
             }
         }
         engine.end_read();
+        if (std::getenv("STRATA_DEBUG_READ")) std::fprintf(stderr, "DBG gen: end_read done at %.0f\n", ms_since(t0));
         kept.prompt_was(n);
         r.prompt_ms = ms_since(t0);
         if (std::strcmp(r.finish, "cancel") == 0) return r;
@@ -1149,6 +1159,7 @@ struct Slot {
     bool active = false, stop = false;
     int32_t next = 0;               // picked and not fed yet
     long long produced = 0, max_new = 0;
+    long long guessed = 0, guessed_right = 0;   // --batch-mtp drafts checked and kept for this slot
     Sampling s;
     std::mt19937_64 rng{std::random_device{}()};
     std::vector<int32_t> held;      // what its sequence has read: the prompt and the tokens fed since
@@ -1506,12 +1517,7 @@ int serve(Session& ss) {
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 engine.reserve_mib(), (long long) engine.vram_free_mib(), (int) slots.size(),
                 !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count());
-    std::printf("READY %d stop\n", engine.max_context());
-    std::fflush(stdout);
-    // READY goes to the server alone: without this line the log of an engine that waits for its first request ends
-    // where the log of one that hangs before READY does (#195)
-    std::fprintf(stderr, "strata-poly: ready for requests (context %d); an engine that waits for one uses no CPU\n",
-                 engine.max_context());
+    // READY is printed below, after the decode self-warmup: a server that sees it has the steady decode graphs.
 
 #ifdef _WIN32
     _setmode(_fileno(stdin), _O_BINARY);
@@ -1529,7 +1535,415 @@ int serve(Session& ss) {
     std::vector<int> seqs, kept, row_of;
     std::vector<int32_t> feed, guess, picked;
     std::vector<size_t> which;
+    // A two-lane pipeline of a layer split (--layer-split with --batch-mtp and 4 or more slots): two groups of
+    // slots, each a step() of its own; the first card's part of one group's step overlaps the last card's part of
+    // the other's (Engine::step_launch()/step_last_launch()).  One last-card step is in flight at a time (the
+    // last card's stream runs them in turn); when it is done the host picks, settles it with keep_step(kept, lane),
+    // drafts the group's next guesses and launches its next first-card part.
+    static const bool pipe_off = [] {
+        const char* v = std::getenv("STRATA_PIPE_GROUPS");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) == 0;
+    }();
+    const bool pipe_on = !pipe_off && engine.split_layers() && engine.steps_guesses() && slots.size() >= 4 &&
+                         slots.size() <= 8;
+    struct PipeGroup {
+        bool in_flight = false, last_launched = false;
+        bool gpu_sample = false, has_rows = false;
+        std::vector<int> seqs;
+        std::vector<int32_t> feed, guess;
+        std::vector<size_t> slot;
+        int rows = 0;
+        strata::kernels::GpuSampleParams gp{};
+        double order = 0;
+        bool want_spec = false;   ///< the draft block's rows carry spec-reject distributions
+        int spec_base = 0;        ///< this lane's region of d_draft_slots
+        double draft_t0 = 0.0;    ///< pipe_draft_enq()'s clock
+    };
+    std::vector<PipeGroup> pgroups((slots.size() + 1) / 2);
+    double pipe_order = 0;
+    static const bool pipe_time = [] {
+        const char* v = std::getenv("STRATA_POLY_PIPE_TIME");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    static const bool pipe_gpu_sample = [] {
+        const char* v = std::getenv("STRATA_BATCH_GPU_SAMPLE");
+        return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
+    }();
+    // Exact batch speculative rejection in the pipelined groups: the draft block's top-k/top-p distribution q is
+    // kept per slot, the last card's sampler accepts the draft with min(1, p/q) and otherwise draws from the
+    // residual max(0, p - q), so each row is a sample of the official target distribution (Leviathan/Chen).
+    static const bool batch_spec_on = [] {
+        const char* v = std::getenv("STRATA_BATCH_SPEC_REJECT");
+        return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
+    }();
+    // draft proposal distribution q for batch spec-reject: alpha scales the draft temperature, and the q top-k /
+    // top-p can be overridden independently of the target's.  q is only the proposal; Leviathan/Chen stays exact
+    // for any q (the residual max(0, p - q) is drawn when the proposal is rejected).
+    static const float spec_alpha = [] {
+        const char* v = std::getenv("STRATA_SPEC_ALPHA");
+        if (v && v[0] != '\0') {
+            const float a = std::strtof(v, nullptr);
+            if (a > 0.0f && a <= 2.0f) return a;
+        }
+        return 1.00f;
+    }();
+    static const int spec_q_topk = [] {
+        const char* v = std::getenv("STRATA_SPEC_Q_TOPK");
+        return v && v[0] != '\0' ? std::atoi(v) : -1;
+    }();
+    static const float spec_q_topp = [] {
+        const char* v = std::getenv("STRATA_SPEC_Q_TOPP");
+        if (v && v[0] != '\0') {
+            const float a = std::strtof(v, nullptr);
+            if (a > 0.0f && a <= 1.0f) return a;
+        }
+        return -1.0f;
+    }();
+    const auto bdone_extra = [&](const Slot& sl) {
+        return sl.guessed > 0 ? " drafts=" + std::to_string(sl.guessed) + ":" + std::to_string(sl.guessed_right) : std::string();
+    };
+    // The group's slots as rows: each follows its next token with a guess when it has one.  The batch GPU sampler
+    // (step_sample()) takes the rows of a group whose slots sample alike (official sampling: no penalties); a group
+    // whose slots differ, or with penalties, is picked on the host as before.
+    const auto pipe_draft_enq = [&](size_t g) -> bool {
+        PipeGroup& pg = pgroups[g];
+        pg.seqs.clear();
+        pg.feed.clear();
+        pg.slot.clear();
+        pg.guess.clear();
+        pg.gpu_sample = false;
+        pg.has_rows = false;
+        pg.rows = 0;
+        for (size_t b = g * 2; b < std::min(slots.size(), g * 2 + 2); ++b)
+            if (slots[b].active) {
+                pg.seqs.push_back((int) b + 1);
+                pg.feed.push_back(slots[b].next);
+                pg.slot.push_back(b);
+            }
+        if (pg.seqs.empty()) return false;
+        const int n = (int) pg.seqs.size();
+        pg.guess.assign((size_t) n, -1);
+        // spec-reject: every slot must have room for a token and a guess after it (else the row layout differs and
+        // the group falls back to plain guesses for this round); slot i's draft distribution lives in
+        // d_draft_slots[2*i] and the slot's rows are [2*i, 2*i+1]
+        bool want_spec = batch_spec_on && pipe_gpu_sample && engine.supports_spec_reject() &&
+                         engine.gpu_sample_ready() && engine.draft_slots() != nullptr;
+        for (size_t i = 0; want_spec && i < pg.slot.size(); ++i)
+            if ((long long) slots[pg.slot[i]].held.size() + 2 > engine.max_context()) want_spec = false;
+        for (size_t i = 0; want_spec && i < pg.slot.size(); ++i) {
+            const Sampling& s = slots[pg.slot[i]].s;
+            if (s.temperature <= 0.f || s.penalty_last_n != 0) want_spec = false;
+        }
+        std::vector<strata::kernels::DraftSpecParams> specs;
+        std::vector<float> spec_u;
+        if (want_spec) {
+            specs.resize((size_t) n);
+            for (int i = 0; i < n; ++i) {
+                Slot& sl = slots[pg.slot[(size_t) i]];
+                std::uniform_real_distribution<float> udist(0.0f, 1.0f);
+                auto next_u = [&]() {
+                    const float v = udist(sl.rng);
+                    return v >= 0.99999994f ? 0.99999994f : v;
+                };
+                strata::kernels::DraftSpecParams dsp{};
+                dsp.temperature = sl.s.temperature * spec_alpha;
+                dsp.top_p = spec_q_topp > 0.0f ? spec_q_topp : sl.s.top_p;
+                dsp.min_p = sl.s.min_p;
+                dsp.top_k = spec_q_topk >= 0 ? spec_q_topk : sl.s.top_k;
+                dsp.u = next_u();
+                dsp.slot = 2 * i;   // plus this lane's region base (spec_slot_base) below
+                specs[(size_t) i] = dsp;
+            }
+        }
+        const double dt0 = pipe_time ? now_ms() : 0.0;
+        const int spec_base = (int) (g * 8);   // lane g's region of d_draft_slots: kSpecMaxSlots = 16
+        if (want_spec)
+            for (int i = 0; i < n; ++i) specs[(size_t) i].slot += spec_base;
+        pg.want_spec = want_spec;
+        pg.spec_base = spec_base;
+        pg.draft_t0 = dt0;
+        engine.draft_many_launch(pg.seqs.data(), pg.feed.data(), n, want_spec ? specs.data() : nullptr, spec_base);
+        if (pipe_time) std::fprintf(stderr, "PIPE_ENQ lane=%zu t=%.2f enq=%.2f\n", g, now_ms(), now_ms() - dt0);
+        return true;
+    };
+    // The picks of the group's draft block, once its rows are done on the last card: the guesses, the rows each
+    // slot has, and the batch GPU sampler's parameters.  Between pipe_draft_enq() and this, the host hands the other
+    // group's last-card step to the card behind the draft rows, so that step starts as soon as they are done.
+    const auto pipe_draft_fin = [&](size_t g) -> bool {
+        PipeGroup& pg = pgroups[g];
+        const int n = (int) pg.seqs.size();
+        bool want_spec = pg.want_spec;
+        const int spec_base = pg.spec_base;
+        engine.draft_many_pick(pg.feed.data(), n, pg.guess.data());
+        if (pipe_time)
+            std::fprintf(stderr, "PIPE_LAUNCH lane=%zu t=%.2f draft=%.2f\n", g, now_ms(), now_ms() - pg.draft_t0);
+        for (int i = 0, rows = n; i < n; ++i)
+            if (pg.guess[(size_t) i] >= 0 && ++rows > engine.step_rows_alone()) pg.guess[(size_t) i] = -1;
+        pg.has_rows = true;
+        // rows: each slot's token, then its guess when it has one
+        int R = 0;
+        for (int i = 0; i < n; ++i) R += pg.guess[(size_t) i] >= 0 ? 2 : 1;
+        pg.rows = R;
+        // spec-reject needs the row of slot i to be 2*i for its draft distribution at d_draft_slots[2*i] and its
+        // row-1 sample p(. | draft); with every slot having a guess that holds.  Any slot without a guess (steps
+        // over the row limit, or no room) falls back to plain guesses: all rows then sample from the target.
+        int row0 = 0;
+        for (int i = 0; i < n; ++i) {
+            if ((pg.guess[(size_t) i] >= 0 ? 2 : 1) == 2 && row0 != 2 * i) want_spec = false;
+            row0 += pg.guess[(size_t) i] >= 0 ? 2 : 1;
+        }
+        if (want_spec) {
+            for (int i = 0; i < n; ++i)
+                if (pg.guess[(size_t) i] < 0) want_spec = false;
+        }
+        static const bool spec_dbg = std::getenv("STRATA_PIPE_SPEC_DEBUG") != nullptr;
+        if (spec_dbg)
+            std::fprintf(stderr, "PIPE_SPEC lane=%zu n=%d R=%d want=%d slots=%p support=%d ready=%d\n", g, n, R,
+                         (int) want_spec, (const void*) engine.draft_slots(), (int) engine.supports_spec_reject(),
+                         (int) engine.gpu_sample_ready());
+        // GPU sampling of the rows: all slots of the group must sample alike, without penalties, and the last
+        // card must ready its sampler.
+        bool ok = pipe_gpu_sample && engine.gpu_sample_ready() && R >= 1 && R <= 8;
+        const Sampling& s0 = slots[pg.slot[0]].s;
+        const bool penal = s0.penalty_last_n != 0 && (s0.penalty_repeat != 1.f || s0.penalty_freq != 0.f || s0.penalty_present != 0.f);
+        ok = ok && !penal && s0.temperature > 0.f && s0.penalty_last_n == 0;
+        for (size_t i = 1; ok && i < pg.slot.size(); ++i) {
+            const Sampling& s = slots[pg.slot[i]].s;
+            ok = s.temperature == s0.temperature && s.top_p == s0.top_p && s.top_k == s0.top_k && s.min_p == s0.min_p &&
+                 s.penalty_last_n == 0;
+        }
+        pg.gpu_sample = ok;
+        if (ok) {
+            pg.gp = strata::kernels::GpuSampleParams{};
+            pg.gp.temperature = s0.temperature;
+            pg.gp.top_p = s0.top_p;
+            pg.gp.min_p = s0.min_p;
+            pg.gp.top_k = s0.top_k;
+            std::uniform_real_distribution<float> udist(0.0f, 1.0f);
+            std::vector<float> acc_u;
+            if (want_spec) acc_u.resize((size_t) n);
+            for (int i = 0, row = 0; i < n; ++i) {
+                auto next_u = [&]() {
+                    const float v = udist(slots[pg.slot[(size_t) i]].rng);
+                    return v >= 0.99999994f ? 0.99999994f : v;
+                };
+                pg.gp.u[row] = next_u();
+                if (want_spec) acc_u[(size_t) i] = next_u();
+                ++row;
+                if (pg.guess[(size_t) i] >= 0) pg.gp.u[row++] = next_u();
+            }
+            if (want_spec) {
+                // rows 2*i: acceptance draw u_acc[2*i] and the slot's draft distribution at d_draft_slots[2*i];
+                // rows 2*i+1: no draft distribution (count 0 was memset), an exact sample of p(. | draft)
+                for (int i = 0; i < n; ++i) pg.gp.u_acc[2 * i] = acc_u[(size_t) i];
+                pg.gp.draft_slots = engine.draft_slots();
+                pg.gp.n_draft_slots = R;
+                pg.gp.draft_slot_base = spec_base;
+            }
+        }
+        return true;
+    };
+    // The group's next round on the first card: its draft rows were left by pipe_draft(), its last-card part runs
+    // in step_last_launch() when the previous last-card step is done.
+    const auto pipe_root = [&](size_t g) {
+        PipeGroup& pg = pgroups[g];
+        if (!pg.has_rows) {
+            pg.in_flight = pg.last_launched = false;
+            return;
+        }
+        const double rt0 = pipe_time ? now_ms() : 0.0;
+        engine.step_launch((int) g, pg.seqs.data(), pg.feed.data(), (int) pg.seqs.size(), pg.guess.data());
+        if (pipe_time)
+            std::fprintf(stderr, "PIPE_ROOT lane=%zu t=%.2f root=%.2f\n", g, now_ms(), now_ms() - rt0);
+        pg.in_flight = true;
+        pg.last_launched = false;
+        pg.order = ++pipe_order;
+    };
+    const auto pipe_launch = [&](size_t g) {
+        if (!pipe_draft_enq(g)) return;
+        if (pipe_draft_fin(g)) pipe_root(g);
+    };
+    const auto pipe_finish = [&](size_t g) {
+        PipeGroup& pg = pgroups[g];
+        const double ft0 = pipe_time ? now_ms() : 0.0;
+        try {
+            engine.step_last_wait((int) g);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
+            std::printf("ERR %s\n", e.what());
+            std::fflush(stdout);
+            return false;
+        }
+        const double ft1 = pipe_time ? now_ms() : 0.0;
+        std::vector<int> kept(pg.slot.size(), 1);
+        std::vector<int> row_of(pg.slot.size(), 0);
+        for (size_t i = 0, row = 0; i < pg.slot.size(); ++i) {
+            Slot& sl = slots[pg.slot[i]];
+            sl.held.push_back(pg.feed[i]);
+            row_of[i] = (int) row;
+            row += pg.guess[i] >= 0 ? 2 : 1;
+        }
+        const auto ends = [&](const Slot& sl, int32_t t) {
+            return ss.is_eos(t) || sl.stop || sl.produced + 1 >= sl.max_new ||
+                   (long long) sl.held.size() + 2 > engine.max_context();
+        };
+        // a row of a GPU-sampled group that fell back to the host (a degenerate distribution): its logits come back
+        // to the host now, before the picks read them
+        if (pg.gpu_sample)
+            for (size_t i = 0; i < pg.slot.size(); ++i) {
+                const int r0 = row_of[i];
+                if (!engine.has_sampled(r0)) (void) engine.logits_host_row(r0);
+                if (pg.guess[i] >= 0 && !engine.has_sampled(r0 + 1)) (void) engine.logits_host_row(r0 + 1);
+            }
+        std::vector<int32_t> picked(2 * pg.slot.size(), -1);
+        engine.on_threads((int) pg.slot.size(), [&](int i) {
+            Slot& sl = slots[pg.slot[(size_t) i]];
+            Sampler& sp = samplers[pg.slot[(size_t) i]];
+            const auto pick = [&](int row) -> int32_t {
+                if (engine.has_sampled(row)) return engine.sampled(row);
+                return (int32_t) sp.pick(engine.logits_of(row), engine.n_vocab(), sl.s, sl.held, sl.rng);
+            };
+            const int32_t t = pick(row_of[(size_t) i]);
+            picked[2 * (size_t) i] = t;
+            if (pg.guess[(size_t) i] != t || ends(sl, t)) return;
+            sl.held.push_back(t);
+            picked[2 * (size_t) i + 1] = pick(row_of[(size_t) i] + 1);
+            sl.held.pop_back();
+        });
+        for (size_t i = 0; i < pg.slot.size(); ++i) {
+            Slot& sl = slots[pg.slot[i]];
+            const auto emit = [&](int32_t t) {
+                ++sl.produced;
+                std::printf("BT %zu %d\n", pg.slot[i], (int) t);
+                const char* fin = ss.is_eos(t) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
+                                : (long long) sl.held.size() + 2 > engine.max_context() ? "length" : nullptr;
+                if (fin) {
+                    std::printf("BDONE %zu %lld %s %.1f%s\n", pg.slot[i], sl.produced, fin, ms_since(sl.t0),
+                                bdone_extra(sl).c_str());
+                    sl.active = false;
+                }
+                return fin == nullptr;
+            };
+            if (pg.guess[i] >= 0) {
+                ++sl.guessed;
+                if (picked[2 * i] == pg.guess[i]) ++sl.guessed_right;
+            }
+            int32_t t = picked[2 * i];
+            if (emit(t) && picked[2 * i + 1] >= 0) {
+                sl.held.push_back(t);
+                kept[i] = 2;
+                t = picked[2 * i + 1];
+                emit(t);
+            }
+            sl.next = t;
+        }
+        const double ft2 = pipe_time ? now_ms() : 0.0;
+        try {
+            engine.keep_step(kept.data(), (int) g);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
+            std::printf("ERR %s\n", e.what());
+            std::fflush(stdout);
+            return false;
+        }
+        const double ft3 = pipe_time ? now_ms() : 0.0;
+        // The other group's root may be waiting for its last-card part: its pass is ready (or nearly), and its last
+        // card's turn comes before this group's next root launch.  Draft this group's next guesses first: the last
+        // card is idle, and the other's last-card step can run behind them.
+        try {
+            if (!pipe_draft_enq(g)) {
+                pg.in_flight = pg.last_launched = false;
+                if (pipe_time)
+                    std::fprintf(stderr, "PIPE_TIME lane=%zu t=%.2f wait=%.2f sample=%.2f keep=%.2f\n", g, ft1,
+                                 ft1 - ft0, ft2 - ft1, ft3 - ft2);
+                return true;
+            }
+            // The other group's last-card part goes behind this group's draft rows while they run: its pass is
+            // ready (or nearly), and it would run right after the draft rows anyway.
+            const size_t h = 1 - g;
+            if (h < pgroups.size() && pgroups[h].in_flight && !pgroups[h].last_launched) {
+                PipeGroup& ph = pgroups[h];
+                if (ph.gpu_sample) engine.step_sample(ph.gp);
+                else engine.clear_step_sample();
+                engine.step_last_launch((int) h);
+                ph.last_launched = true;
+            }
+            if (!pipe_draft_fin(g)) {
+                pg.in_flight = pg.last_launched = false;
+                if (pipe_time)
+                    std::fprintf(stderr, "PIPE_TIME lane=%zu t=%.2f wait=%.2f sample=%.2f keep=%.2f\n", g, ft1,
+                                 ft1 - ft0, ft2 - ft1, ft3 - ft2);
+                return true;
+            }
+            if (pg.gpu_sample) engine.step_sample(pg.gp);
+            else engine.clear_step_sample();
+            pipe_root(g);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
+            std::printf("ERR %s\n", e.what());
+            std::fflush(stdout);
+            return false;
+        }
+        if (pipe_time)
+            std::fprintf(stderr, "PIPE_TIME lane=%zu t=%.2f wait=%.2f sample=%.2f keep=%.2f\n", g, ft1,
+                         ft1 - ft0, ft2 - ft1, ft3 - ft2);
+        return true;
+    };
+    const auto pipe_step = [&] {
+        const size_t ng = pgroups.size();
+        std::vector<char> want(ng, 0), done(ng, 0);
+        for (size_t g = 0; g < ng; ++g) {
+            for (size_t b = g * 2; b < std::min(slots.size(), g * 2 + 2); ++b) want[g] |= slots[b].active;
+            if (want[g] && !pgroups[g].in_flight) {
+                try {
+                    pipe_launch(g);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
+                    std::printf("ERR %s\n", e.what());
+                    std::fflush(stdout);
+                    return false;
+                }
+            }
+        }
+        size_t left = 0;
+        for (size_t g = 0; g < ng; ++g) left += want[g] ? 1 : 0;
+        while (left > 0) {
+            // a group whose last-card part is in flight: wait for it, settle it (pipe_finish() drafts the group's
+            // next guesses behind the other group's last-card part and launches the next first-card part)
+            bool acted = false;
+            for (size_t g = 0; g < ng; ++g)
+                if (pgroups[g].in_flight && pgroups[g].last_launched && !done[g]) {
+                    if (!pipe_finish(g)) return false;
+                    done[g] = 1;
+                    --left;
+                    acted = true;
+                    break;
+                }
+            if (acted) continue;
+            // no last-card part in flight: launch one group's last-card part (the oldest first-card launch first)
+            size_t pick = ng;
+            for (size_t g = 0; g < ng; ++g)
+                if (pgroups[g].in_flight && !pgroups[g].last_launched && !done[g] &&
+                    (pick == ng || pgroups[g].order < pgroups[pick].order))
+                    pick = g;
+            if (pick == ng) break;
+            try {
+                if (pgroups[pick].gpu_sample) engine.step_sample(pgroups[pick].gp);
+                else engine.clear_step_sample();
+                engine.step_last_launch((int) pick);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
+                std::printf("ERR %s\n", e.what());
+                std::fflush(stdout);
+                return false;
+            }
+            pgroups[pick].last_launched = true;
+        }
+        std::fflush(stdout);
+        return true;
+    };
     const auto step = [&] {
+        if (pipe_on) return pipe_step();
         seqs.clear();
         feed.clear();
         which.clear();
@@ -1621,11 +2035,16 @@ int serve(Session& ss) {
                 const char* fin = ss.is_eos(t) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                 : (long long) sl.held.size() + 2 > engine.max_context() ? "length" : nullptr;
                 if (fin) {
-                    std::printf("BDONE %zu %lld %s %.1f\n", which[i], sl.produced, fin, ms_since(sl.t0));
+                    std::printf("BDONE %zu %lld %s %.1f%s\n", which[i], sl.produced, fin, ms_since(sl.t0),
+                                bdone_extra(sl).c_str());
                     sl.active = false;
                 }
                 return fin == nullptr;
             };
+            if (guessing && guess[i] >= 0) {
+                ++sl.guessed;
+                if (picked[2 * i] == guess[i]) ++sl.guessed_right;
+            }
             int32_t t = picked[2 * i];
             if (emit(t) && picked[2 * i + 1] >= 0) {
                 sl.held.push_back(t);
@@ -1711,6 +2130,132 @@ int serve(Session& ss) {
         piece_t0 = Clock::now();
         return true;
     };
+    // Self-warmup: the steady 4-lane pipeline's decode recordings are keyed by their rows (the sequence ids, the
+    // guess rows, the attention room bucket of the position) and are made the first time rows like them run.  A
+    // 16K prompt's first decode rounds are 4 rows in room bucket 3 (16384) and from 16384 tokens on bucket 4
+    // (32768); a 28K prompt's are in bucket 4 throughout; and a group whose slots end one by one runs one-slot
+    // rows (the token and its guess).  Recording them here, before READY, moves the captures (about 85 ms) and
+    // the first use of the steady kernels out of the first request's decode window.  The rows are the steady
+    // rounds': the group's sequences and guesses, the batch GPU sampler's and spec-reject's parameters, with one
+    // and then two rows kept; the sequences are reset afterwards and nothing is printed on stdout.
+    // STRATA_DECODE_WARMUP=0 turns it off.
+    static const bool warm_on = [] {
+        const char* v = std::getenv("STRATA_DECODE_WARMUP");
+        return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N' || v[0] == 'f' || v[0] == 'F'));
+    }();
+    if (warm_on && pipe_on && !pgroups.empty() && slots.size() >= 4 &&
+        std::none_of(slots.begin(), slots.end(), [](const Slot& sl) { return sl.active; })) {
+        const Clock::time_point wt0 = Clock::now();
+        bool warm_ok = false;
+        try {
+            std::mt19937_64 wrng(0x5eed5eed1234ull);
+            const auto wu = [&]() {
+                std::uniform_real_distribution<float> d(0.0f, 1.0f);
+                const float v = d(wrng);
+                return v >= 0.99999994f ? 0.99999994f : v;
+            };
+            const auto warm_round = [&](int lane, const std::vector<int>& seqs, int64_t pos, int kept) {
+                const int n = (int) seqs.size();
+                std::vector<int32_t> feed((size_t) n);
+                for (int i = 0; i < n; ++i) feed[(size_t) i] = 1000 + (int32_t) seqs[(size_t) i] + i;
+                for (int s : seqs) engine.warm_decode_pos(s, pos);
+                const int spec_base = lane * 8;
+                const bool want_spec = batch_spec_on && pipe_gpu_sample && engine.supports_spec_reject() &&
+                                       engine.gpu_sample_ready() && engine.draft_slots() != nullptr;
+                std::vector<strata::kernels::DraftSpecParams> specs;
+                if (want_spec) {
+                    specs.resize((size_t) n);
+                    for (int i = 0; i < n; ++i) {
+                        strata::kernels::DraftSpecParams dsp{};
+                        dsp.temperature = 1.0f * spec_alpha;
+                        dsp.top_p = spec_q_topp > 0.0f ? spec_q_topp : 0.95f;
+                        dsp.min_p = 0.0f;
+                        dsp.top_k = spec_q_topk >= 0 ? spec_q_topk : 20;
+                        dsp.u = wu();
+                        dsp.slot = 2 * i + spec_base;
+                        specs[(size_t) i] = dsp;
+                    }
+                }
+                std::vector<int32_t> guess((size_t) n, -1);
+                engine.draft_many_launch(seqs.data(), feed.data(), n, want_spec ? specs.data() : nullptr, spec_base);
+                engine.draft_many_pick(feed.data(), n, guess.data());
+                for (int i = 0; i < n; ++i)
+                    if (guess[(size_t) i] < 0) guess[(size_t) i] = 7;   // (no room: not at these positions; keep 2 rows)
+                strata::kernels::GpuSampleParams gp{};
+                gp.temperature = 1.0f;
+                gp.top_p = 0.95f;
+                gp.min_p = 0.0f;
+                gp.top_k = 20;
+                float acc_u[4] = {0.f, 0.f, 0.f, 0.f};
+                int row = 0;
+                for (int i = 0; i < n; ++i) {
+                    gp.u[row++] = wu();
+                    if (want_spec) acc_u[i] = wu();
+                    if (guess[(size_t) i] >= 0) gp.u[row++] = wu();
+                }
+                if (want_spec) {
+                    for (int i = 0; i < n; ++i) gp.u_acc[2 * i] = acc_u[i];
+                    gp.draft_slots = engine.draft_slots();
+                    gp.n_draft_slots = row;
+                    gp.draft_slot_base = spec_base;
+                }
+                engine.step_sample(gp);
+                engine.step_launch(lane, seqs.data(), feed.data(), n, guess.data());
+                engine.step_last_launch(lane);
+                engine.step_last_wait(lane);
+                std::vector<int> k((size_t) n, kept);
+                engine.keep_step(k.data(), lane);
+            };
+            const int64_t p16 = 16349, p28 = 28016;
+            const std::vector<int> g0{1, 2}, g1{3, 4};
+            for (int kept : {1, 2}) {
+                const int64_t off = kept == 2 ? 1 : 0;
+                warm_round(0, g0, p16 + off, kept);
+                warm_round(1, g1, p16 + off, kept);
+                warm_round(0, g0, p28 + off, kept);
+                warm_round(1, g1, p28 + off, kept);
+            }
+            // The read path's co-read step of a cached prompt: the three other streams' last tokens as one
+            // sync R=3 step (no guesses, one row a stream), right after the first prompt's read.  Its root and
+            // last-card recordings at both rooms (the first prompt's own read steps its last token alone).
+            for (const int64_t p : {p16 + 1, p28 + 1}) {
+                const std::vector<int> rs{2, 3, 4};
+                const std::vector<int32_t> rf{1000, 1001, 1002};
+                for (int s : rs) engine.warm_decode_pos(s, p);
+                engine.step(rs.data(), rf.data(), (int) rs.size());
+            }
+            for (int s = 1; s <= 4; ++s) {
+                const std::vector<int> one{s};
+                warm_round((s - 1) / 2, one, p28, 1);
+            }
+            for (int s = 1; s <= engine.sequences() - 1; ++s) {
+                engine.bind(s);
+                engine.reset();
+            }
+            engine.bind(0);
+            warm_ok = true;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "strata-poly: decode self-warmup failed (%s); starting without it\n", e.what());
+            try {
+                for (int s = 1; s <= engine.sequences() - 1; ++s) {
+                    engine.bind(s);
+                    engine.reset();
+                }
+                engine.bind(0);
+            } catch (const std::exception& e2) {
+                std::fprintf(stderr, "strata-poly: decode self-warmup cleanup failed (%s)\n", e2.what());
+            }
+        }
+        if (warm_ok)
+            std::fprintf(stderr, "strata-poly: decode self-warmup: steady rows at 16K/28K recorded in %.0f ms\n",
+                         ms_since(wt0));
+    }
+    std::printf("READY %d stop\n", engine.max_context());
+    std::fflush(stdout);
+    // READY goes to the server alone: without this line the log of an engine that waits for its first request ends
+    // where the log of one that hangs before READY does (#195)
+    std::fprintf(stderr, "strata-poly: ready for requests (context %d); an engine that waits for one uses no CPU\n",
+                 engine.max_context());
     for (;;) {
         std::string line;
         if (!writing()) {
@@ -2458,6 +3003,8 @@ void usage() {
                  "  --draft-model PATH     external draft block (.gguf), Gemma 4 assistant (.gguf), or Qwen4 DFlash2\n"
                  "                         drafter (directory with config.json + model.safetensors, or .safetensors)\n"
                  "  --dflash2 PATH         alias for --draft-model PATH (Qwen4 DFlash2 speculative drafter)\n"
+                 "  --ple-gguf PATH        a GGUF that holds only the PLE table (per_layer_token_embd.weight), for a\n"
+                 "                         model file whose own files leave it out\n"
                  "  --draft-vocab N        the block guesses among the vocabulary's first N tokens (default:\n"
                  "  --draft-vocab-file F   int32 token ids for a frequency-selected compact draft head (not first N)\n"
                  "                         131072 for Qwen3.6, Ornith and Tiel, all of it for the others; 0 = all)\n"
@@ -2732,6 +3279,7 @@ int main(int argc, char** argv) {
         else if (a == "--lookup") lookup = std::atoi(val());
         else if (a == "--no-draft") o.draft = false;
         else if (a == "--draft-model" || a == "--dflash2") o.draft_model = val();
+        else if (a == "--ple-gguf") o.ple_gguf = val();
         else if (a == "--expert-swaps") o.expert_swaps = std::atoi(val());
         else if (a == "--ram-experts-mib") o.ram_experts_mib = std::atoll(val());
         else if (a == "--tail-skip") o.tail_skip = std::atoi(val());

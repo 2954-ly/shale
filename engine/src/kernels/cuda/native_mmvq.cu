@@ -2085,9 +2085,65 @@ __global__ void native_mmvq_slots_warp_kernel(S slots, int n_in, int n_out) {
     }
 }
 
+// Expert gate/up projections for the batch rows=4 decode shape (n_in = 8 * F::DIV, i.e. 2048 for a 2048-wide model):
+// one warp per output row, every lane busy, no shared memory and no barrier.
+//
+// The stock slots launch spreads 128 threads over (row, K-block) as tid / T: with 8 blocks/row the IQ4_XS ROWS=2 path
+// leaves warps 2 and 3 with no block at all (their partials are zeros merged after a barrier), and the Q5_K ROWS=1 path
+// spends one CTA per row, merging three shared-memory partials.  Here lane l owns the blocks kbx = n * (WARP / T) + l / T
+// for n < NBLK.  Those are the stock warp's own terms in the stock merge order - warp 0's term, then the partials of
+// warps 1..WARPS-1 (each the next block of the same lane), with the unassigned partials added as +0.0f - so summing them
+// in that order with __fadd_rn (no FMA contraction) and the same warp_sum gives each row the very same bits as
+// native_mmvq_slots_kernel.  grid.x = ceil(n_out / WARPS) is 2x (IQ4_XS: NBLK=2, two warps per row in stock) or 4x
+// (Q5_K: NBLK=4, one row per stock CTA) the stock launch; measured 10-12% less GPU time on the 2080 Ti.
+template<typename F, typename S, int NBLK>
+__launch_bounds__(WARPS * WARP)
+__global__ void native_mmvq_slots_row_kernel(S slots, int n_in, int n_out) {
+    constexpr int BK = WARP / F::T;
+    const SlotPtrs at = slot_ptrs(slots, int(blockIdx.y));
+    const auto* __restrict__ w = static_cast<const typename F::Block*>(at.w);
+    const auto* __restrict__ x = static_cast<const Q81Block*>(at.x);
+    float* __restrict__ y = at.y;
+    const int lane = int(threadIdx.x) & 31;
+    const int row = int(blockIdx.x) * WARPS + int(threadIdx.y);
+    if (row >= n_out) return;   // whole warps: no barrier below
+    const int blocks_per_row = n_in / F::DIV;
+    const int kqs = F::kqs(lane);
+    float term[NBLK];
+#pragma unroll
+    for (int n = 0; n < NBLK; ++n) {
+        const int kbx = n * BK + lane / F::T;
+        if (kbx < blocks_per_row) {
+            term[n] = F::apply(F::load(w + std::size_t(row) * blocks_per_row + kbx, kqs), x + kbx * F::KBY, kqs);
+        } else {
+            term[n] = 0.0f;
+        }
+    }
+    float t = term[0];
+#pragma unroll
+    for (int n = 1; n < NBLK; ++n) t = __fadd_rn(t, term[n]);
+#pragma unroll
+    for (int z = 0; z < WARPS - NBLK; ++z) t = __fadd_rn(t, 0.0f);
+    t = warp_sum(t);
+    if (lane == 0) y[row] = t;
+}
+
 template<typename F, typename S>
 void launch_slots(const S& slots, int count, int n_in, int n_out, cudaStream_t s) {
     const dim3 threads(WARP, WARPS);
+#if !defined(__HIPCC__)
+    // Expert gate/up of a 2048-wide model: 8 blocks/row.  native_mmvq_slots_row_kernel is bitwise equal to the stock
+    // launch below and faster on both shapes (IQ4_XS: NBLK=2 over 4 warps, the stock ROWS=2 path has 2 idle warps;
+    // Q5_K: NBLK=4, the stock ROWS=1 path uses 4x the CTAs and barrier-merged partials).
+    if constexpr (std::is_same_v<F, IQ4XSTraits> || std::is_same_v<F, Q5KTraits>) {
+        constexpr int NBLK = 8 * F::T / WARP;   // blocks per row / (WARP / T): 2 for IQ4_XS, 4 for Q5_K
+        if (n_in == 8 * F::DIV && n_out > 0 && count > 0) {
+            const dim3 blocks(unsigned((std::size_t(n_out) + WARPS - 1) / WARPS), unsigned(count));
+            native_mmvq_slots_row_kernel<F, S, NBLK><<<blocks, threads, 0, s>>>(slots, n_in, n_out);
+            return;
+        }
+    }
+#endif
     if (native_mmvq_slots_wide() && n_in / F::DIV * F::T <= WARP && n_in % F::DIV == 0) {
         constexpr int ROWS = 2;
         if (n_in / F::DIV * F::T <= WARP / 2) {   // a row in half a warp: two rows' groups a warp

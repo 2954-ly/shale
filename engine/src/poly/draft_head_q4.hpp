@@ -152,8 +152,8 @@ bool q4_draft_head_opt_enabled();
 /// Bytes required for Split-2/2 planar Q4_0 draft head (`hi2 + scales + lo2`) of `n_rows` rows (`n_in % 32 == 0`).
 size_t q4_draft_head_split22_bytes(int n_in, int64_t n_rows);
 
-/// Bytes required for Split-2/2 activation quantization and 2-stage reduction control scratch.
-size_t q4_draft_head_split22_act_bytes(int n_in);
+/// Bytes required for Split-2/2 activation quantization and 2-stage reduction control scratch (`max_cols` rows).
+size_t q4_draft_head_split22_act_bytes(int n_in, int max_cols = 1);
 
 /// Packs `out_rows` rows from `head_src` into Split-2/2 planar layout (`hi2`, `scales`, `lo2`) at `dst_split22`.
 void q4_draft_head_split22_pack(const void* head_src, uint32_t src_type, int n_in, int64_t src_rows,
@@ -168,6 +168,20 @@ void q4_draft_head_split22_pick(const void* split22_head, const float* x, void* 
                                 const kernels::DraftSpecParams* d_spec = nullptr,
                                 const int32_t* vocab_dev = nullptr,
                                 kernels::DraftDistSlot* d_slots = nullptr);
+
+/// Multi-row Split-2/2 pick for `n_xrows` (2..4) rows at once: stage 1 reads the planar head (`hi2` + `scales`) once
+/// for all rows and each row's stage 2 / spec finalize runs with the single-row arithmetic and merge order, so row r's
+/// logits (`y[r * y_stride + 0..n_rows)`), guess (`out_guess[r]`) and draft distribution (`d_slots[spec->slot]`) are
+/// bitwise identical to `n_xrows` separate single-row picks.  Row r's input is `x + r * x_stride`, its activation
+/// scratch `act_buf + r * act_stride` (allocated with `q4_draft_head_split22_act_bytes(n_in, n_xrows)`), its spec
+/// `d_specs + r * spec_stride`; `d_slots` is shared (the slot id is in the spec).  Requires `n_xrows * kDhq4Split22Ctas`
+/// stage-2 CTAs; the caller needs no extra synchronization.
+void q4_draft_head_split22_pick_rows(const void* split22_head, const float* x, int x_stride, void* act_buf,
+                                     size_t act_stride, float* y_scratch, int64_t y_stride, int n_in,
+                                     int64_t n_rows, float scale, Likeliest* out_guess, int n_xrows, void* stream,
+                                     const kernels::DraftSpecParams* d_specs = nullptr, int spec_stride = 0,
+                                     const int32_t* vocab_dev = nullptr,
+                                     kernels::DraftDistSlot* d_slots = nullptr);
 
 #endif  // !STRATA_GPU_METAL && !STRATA_GPU_SYCL
 

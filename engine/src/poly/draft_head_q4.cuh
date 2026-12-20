@@ -938,10 +938,354 @@ __device__ __forceinline__ bool dhq4_cand_better(float va, int32_t ia, float vb,
 //   - Non-1-hot steps (`top_k <= 64 || top_p >= 1.0f`) replace the 2048-element Bitonic Sort + serial FP64 exp loop
 //     with exact 4-pass Turing MATCH.ANY radix Top-64 selection + 2-barrier warp-shuffle 64-element Bitonic Sort +
 //     parallel FP64 exp reduction. Setting `STRATA_DHQ4_FINALIZE_FAST=0` strictly reverts to the original full sort.
+// ====================================================================================================================
+// Multi-row Split-2/2 pick: `M` (2..4) activation rows share every read of the 144 MiB draft head (`hi2` + `scales`)
+// in stage 1, so the head is read once per round instead of once per row.  Stage 2 and the spec finalize run per row
+// with the same arithmetic and the same partition/merge order as the single-row kernels, and each row's scratch,
+// logits and output are strided copies of the single-row layout, so every row's y, guess and draft distribution are
+// bitwise identical to `M` separate single-row picks.  Row r uses `act_base + r * act_stride`, `y_base + r * y_stride`,
+// `out_base + r * out_stride`; `d_specs` row r is `d_specs + r * spec_stride`; `d_slots` is shared (the slot id is in
+// the spec), exactly as the single-row path uses it.
+// ====================================================================================================================
+__global__ void __launch_bounds__(256) dhq4_quant_act_split22_rows_kernel(
+    const float* __restrict__ x, int n_in, int x_stride, int blocks_per_row, char* __restrict__ act_base,
+    size_t act_stride, int n_rows) {
+    const int nb = n_in >> 5;
+    const int local = blockIdx.x % blocks_per_row;
+    const int row = blockIdx.x / blocks_per_row;
+    const int blk = local * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= n_rows) return;
+    const size_t xq_bytes = ((size_t) n_in + 255u) & ~size_t(255u);
+    const size_t nbf = ((size_t) nb * sizeof(float) + 255u) & ~size_t(255u);
+    char* ar = act_base + (size_t) row * act_stride;
+    int8_t* xq = reinterpret_cast<int8_t*>(ar);
+    float* xd = reinterpret_cast<float*>(ar + xq_bytes);
+    int32_t* xsum_raw = reinterpret_cast<int32_t*>(ar + xq_bytes + nbf);
+    Dhq4Split22Ctrl* ctrl = reinterpret_cast<Dhq4Split22Ctrl*>(ar + xq_bytes + 2 * nbf);
+    if (local == 0 && threadIdx.x == 0) {
+        ctrl->max_ord = 0x007FFFFFu;   // -INFINITY in monotonic ordered u32
+        ctrl->done_cnt = 0u;
+        ctrl->cand_cnt = 0u;
+    }
+    if (blk >= nb) return;
+
+    const float* xr = x + (size_t) row * x_stride;
+    const float v = xr[(size_t) blk * 32u + lane];
+    const float amax = dhq4_warp_max_f32(fabsf(v));
+    const float d = amax / 127.0f;
+    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(v * inv);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+    xq[(size_t) blk * 32u + lane] = (int8_t) q;
+    const int qsum = dhq4_warp_sum_i32(q);
+    if (lane == 0) {
+        xd[blk] = d;
+        xsum_raw[blk] = qsum;
+    }
+}
+
+// Stage 1 over M rows at once: same row strip per warp as dhq4_split22_stage1_kernel, but each warp keeps M
+// accumulators per row and loads each head row's hi2/scales tile once for all M activations.
+template <int M>
+__global__ void __launch_bounds__(256) dhq4_split22_stage1_rows_kernel(
+    const uint2* __restrict__ hi2, const uint16_t* __restrict__ scales, char* __restrict__ act_base,
+    size_t act_stride, int n_in, int64_t n_rows, float scale, float* __restrict__ y_base, int64_t y_stride) {
+    constexpr int kTileBlks = 64;
+    constexpr int kRowsPerWarp = 4;
+    __shared__ int32_t s_xq[M][32][17];
+    __shared__ float s_xd[M][32][3];    // [pair][0]=xd0, [1]=xd1
+    __shared__ int32_t s_xs[M][32][3];  // [pair][0]=xs0, [1]=xs1
+    __shared__ float s_wmax[M][8];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nb = n_in >> 5;
+    const int64_t row0 = ((int64_t) blockIdx.x * 8 + warp) * kRowsPerWarp;
+    const size_t xq_bytes = ((size_t) n_in + 255u) & ~size_t(255u);
+    const size_t nbf = ((size_t) nb * sizeof(float) + 255u) & ~size_t(255u);
+    const int32_t* xq_r[M];
+    const float* xd_r[M];
+    const int32_t* xs_r[M];
+#pragma unroll
+    for (int r = 0; r < M; ++r) {
+        const char* ar = act_base + (size_t) r * act_stride;
+        xq_r[r] = reinterpret_cast<const int32_t*>(ar);
+        xd_r[r] = reinterpret_cast<const float*>(ar + xq_bytes);
+        xs_r[r] = reinterpret_cast<const int32_t*>(ar + xq_bytes + nbf);
+    }
+
+    float acc[kRowsPerWarp][M];
+#pragma unroll
+    for (int u = 0; u < kRowsPerWarp; ++u)
+#pragma unroll
+        for (int r = 0; r < M; ++r) acc[u][r] = 0.0f;
+
+    for (int b0 = 0; b0 < nb; b0 += kTileBlks) {
+        const int tile_nb = min(kTileBlks, nb - b0);
+        // Load tile of up to 64 blocks = 32 pairs into bank-conflict-free SMEM, for every row
+        for (int i = tid; i < 32 * 16; i += 256) {
+            const int p = i >> 4;
+            const int w = i & 15;   // 0..7 -> block 2*p, 8..15 -> block 2*p+1
+            const int b = b0 + (p * 2 + (w >> 3));
+#pragma unroll
+            for (int r = 0; r < M; ++r)
+                s_xq[r][p][w] = (b < nb) ? xq_r[r][(size_t) b * 8u + (w & 7)] : 0;
+        }
+        if (tid < 64) {
+            const int p = tid >> 1;
+            const int q = tid & 1;
+            const int b = b0 + tid;
+#pragma unroll
+            for (int r = 0; r < M; ++r) {
+                s_xd[r][p][q] = (b < nb) ? xd_r[r][b] : 0.0f;
+                s_xs[r][p][q] = (b < nb) ? xs_r[r][b] : 0;
+            }
+        }
+        __syncthreads();
+
+        if (row0 < n_rows) {
+            if ((nb & 1) == 0 && (tile_nb == 64 || ((tile_nb & 1) == 0))) {
+                const int n_pairs = tile_nb >> 1;
+                if (lane < n_pairs) {
+                    const uint4* w_ptr[kRowsPerWarp];
+                    const uint32_t* s_ptr[kRowsPerWarp];
+#pragma unroll
+                    for (int u = 0; u < kRowsPerWarp; ++u) {
+                        const int64_t r = min(row0 + u, n_rows - 1);
+                        const size_t base = (size_t) r * nb + (size_t) b0;
+                        w_ptr[u] = reinterpret_cast<const uint4*>(hi2 + base);
+                        s_ptr[u] = reinterpret_cast<const uint32_t*>(scales + base);
+                    }
+                    // The head rows are read once for all M activation rows.
+                    uint4 wv[kRowsPerWarp];
+                    uint32_t sv[kRowsPerWarp];
+#pragma unroll
+                    for (int u = 0; u < kRowsPerWarp; ++u) {
+                        wv[u] = dhq4_ldg(w_ptr[u] + lane);
+                        sv[u] = dhq4_ldg(s_ptr[u] + lane);
+                    }
+#pragma unroll
+                    for (int r = 0; r < M; ++r) {
+                        int32_t x0[8], x1[8];
+#pragma unroll
+                        for (int k = 0; k < 8; ++k) {
+                            x0[k] = s_xq[r][lane][k];
+                            x1[k] = s_xq[r][lane][8 + k];
+                        }
+                        const float xd0 = s_xd[r][lane][0], xd1 = s_xd[r][lane][1];
+                        const float xs0 = -6.5f * (float) s_xs[r][lane][0];
+                        const float xs1 = -6.5f * (float) s_xs[r][lane][1];
+#pragma unroll
+                        for (int u = 0; u < kRowsPerWarp; ++u) {
+                            if (row0 + u >= n_rows) break;
+                            const int dhi0 = dhq4_split22_dp4a_block(make_uint2(wv[u].x, wv[u].y), x0);
+                            const int dhi1 = dhq4_split22_dp4a_block(make_uint2(wv[u].z, wv[u].w), x1);
+                            const float dw0 = __half2float(__ushort_as_half((uint16_t) (sv[u] & 0xFFFFu))) * xd0;
+                            const float dw1 = __half2float(__ushort_as_half((uint16_t) (sv[u] >> 16))) * xd1;
+                            acc[u][r] = fmaf(dw0, fmaf(4.0f, (float) dhi0, xs0),
+                                             fmaf(dw1, fmaf(4.0f, (float) dhi1, xs1), acc[u][r]));
+                        }
+                    }
+                }
+            } else {
+                for (int tb = lane; tb < tile_nb; tb += 32) {
+                    const int p = tb >> 1, q = tb & 1, woff = q * 8;
+#pragma unroll
+                    for (int r = 0; r < M; ++r) {
+                        int32_t x[8];
+#pragma unroll
+                        for (int k = 0; k < 8; ++k) x[k] = s_xq[r][p][woff + k];
+                        const float xd_b = s_xd[r][p][q];
+                        const float xs_b = -6.5f * (float) s_xs[r][p][q];
+#pragma unroll
+                        for (int u = 0; u < kRowsPerWarp; ++u) {
+                            const int64_t rr = row0 + u;
+                            if (rr >= n_rows) break;
+                            const size_t idx = (size_t) rr * nb + (size_t) (b0 + tb);
+                            const uint2 w = dhq4_ldg(hi2 + idx);
+                            const float dw = __half2float(__ushort_as_half(dhq4_ldg(scales + idx))) * xd_b;
+                            const int dhi = dhq4_split22_dp4a_block(w, x);
+                            acc[u][r] = fmaf(dw, fmaf(4.0f, (float) dhi, xs_b), acc[u][r]);
+                        }
+                    }
+                }
+            }
+        }
+        if (b0 + kTileBlks < nb) __syncthreads();
+    }
+
+    float wmax[M];
+#pragma unroll
+    for (int r = 0; r < M; ++r) wmax[r] = -INFINITY;
+    if (row0 < n_rows) {
+#pragma unroll
+        for (int r = 0; r < M; ++r) {
+#pragma unroll
+            for (int u = 0; u < kRowsPerWarp; ++u) {
+                const int64_t rr = row0 + u;
+                if (rr >= n_rows) break;
+                const float sum = dhq4_warp_sum_f32(acc[u][r]) * scale;
+                if (lane == 0) {
+                    y_base[(size_t) r * y_stride + rr] = sum;
+                    wmax[r] = fmaxf(wmax[r], sum);
+                }
+            }
+        }
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int r = 0; r < M; ++r) s_wmax[r][warp] = wmax[r];
+    }
+    __syncthreads();
+    if (tid == 0) {
+#pragma unroll
+        for (int r = 0; r < M; ++r) {
+            float cmax = s_wmax[r][0];
+#pragma unroll
+            for (int w = 1; w < 8; ++w) cmax = fmaxf(cmax, s_wmax[r][w]);
+            if (cmax > -1e37f) {
+                Dhq4Split22Ctrl* ctrl = reinterpret_cast<Dhq4Split22Ctrl*>(
+                    act_base + (size_t) r * act_stride + xq_bytes + 2 * nbf);
+                atomicMax(&ctrl->max_ord, dhq4_f32_to_ordered_u32(cmax));
+            }
+        }
+    }
+}
+
+// Stage 2 over M rows: grid = M * 68.  Blocks of row r are [r*68, (r+1)*68); per-row partitions, candidates and
+// merge order are identical to dhq4_split22_stage2_likeliest_kernel, so the LSE result is bitwise the same.
+__global__ void __launch_bounds__(256) dhq4_split22_stage2_rows_kernel(
+    const uint2* __restrict__ lo2, const uint16_t* __restrict__ scales, char* __restrict__ act_base,
+    size_t act_stride, const float* __restrict__ y_base, int64_t y_stride, int n_in, int64_t n_rows, float scale,
+    Likeliest* __restrict__ out_base, const kernels::DraftSpecParams* __restrict__ d_specs, int spec_stride) {
+    constexpr float kExactMargin = 14.0f;
+    constexpr float kTailMargin = 26.0f;
+    constexpr float kSpecMargin = 12.0f;
+
+    __shared__ float s_m[8];
+    __shared__ float s_s[8];
+    __shared__ int32_t s_idx[8];
+
+    const int row = int(blockIdx.x / kDhq4Split22Ctas);
+    const int bid = int(blockIdx.x % kDhq4Split22Ctas);
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nb = n_in >> 5;
+    const size_t xq_bytes = ((size_t) n_in + 255u) & ~size_t(255u);
+    const size_t nbf = ((size_t) nb * sizeof(float) + 255u) & ~size_t(255u);
+    char* ar = act_base + (size_t) row * act_stride;
+    const int32_t* xq_i32 = reinterpret_cast<const int32_t*>(ar);
+    const float* xd = reinterpret_cast<const float*>(ar + xq_bytes);
+    const int32_t* xsum_raw = reinterpret_cast<const int32_t*>(ar + xq_bytes + nbf);
+    Dhq4Split22Ctrl* ctrl = reinterpret_cast<Dhq4Split22Ctrl*>(ar + xq_bytes + 2 * nbf);
+    const float* y_scratch = y_base + (size_t) row * y_stride;
+    Likeliest* out_guess = out_base + (size_t) row;
+    const kernels::DraftSpecParams* d_spec = d_specs ? (d_specs + (size_t) row * (size_t) spec_stride) : nullptr;
+
+    const float g_max_a = dhq4_ordered_u32_to_f32(ctrl->max_ord);
+    const float exact_thr = g_max_a - kExactMargin;
+    const float tail_thr = g_max_a - kTailMargin;
+    const float spec_thr = g_max_a - kSpecMargin;
+    const bool collect_spec = (d_spec != nullptr && d_spec->temperature > 0.0f);
+
+    float loc_m = -INFINITY, loc_s = 0.0f;
+    int32_t loc_idx = 0;
+
+    const int64_t warp_stride = (int64_t) kDhq4Split22Ctas * 8 * 32;
+    for (int64_t base = ((int64_t) bid * 8 + warp) * 32; base < n_rows; base += warp_stride) {
+        const int64_t r = base + lane;
+        const float ya = (r < n_rows) ? y_scratch[r] : -INFINITY;
+        const bool is_exact = (r < n_rows) && (ya >= exact_thr);
+        if ((r < n_rows) && !is_exact && (ya >= tail_thr)) {
+            dhq4_lse_merge(loc_m, loc_idx, loc_s, ya, (int32_t) r, 1.0f);
+        }
+        uint32_t mask = __ballot_sync(0xffffffffu, is_exact);
+        while (mask) {
+            const int bit = __ffs(mask) - 1;
+            mask &= mask - 1u;
+            const int64_t rr = base + bit;
+            float sum_b = 0.0f;
+            for (int b = lane; b < nb; b += 32) {
+                const size_t idx = (size_t) rr * nb + (size_t) b;
+                const uint2 w = dhq4_ldg(lo2 + idx);
+                const float dw = __half2float(__ushort_as_half(dhq4_ldg(scales + idx)));
+                int32_t x[8];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) x[k] = dhq4_ldg(xq_i32 + (size_t) b * 8u + k);
+                const int dlo = dhq4_split22_dp4a_block(w, x);
+                const float diff = (float) dlo - 1.5f * (float) dhq4_ldg(xsum_raw + b);
+                sum_b = fmaf(dw * dhq4_ldg(xd + b), diff, sum_b);
+            }
+            sum_b = dhq4_warp_sum_f32(sum_b);
+            if (lane == bit) {
+                const float y_exact = ya + sum_b * scale;
+                dhq4_lse_merge(loc_m, loc_idx, loc_s, y_exact, (int32_t) rr, 1.0f);
+                if (collect_spec && y_exact >= spec_thr) {
+                    const uint32_t cpos = atomicAdd(&ctrl->cand_cnt, 1u);
+                    if (cpos < (uint32_t) kDhq4SpecBuf) {
+                        ctrl->cand_val[cpos] = y_exact;
+                        ctrl->cand_id[cpos] = (int32_t) rr;
+                    }
+                }
+            }
+        }
+    }
+
+    // Intra-warp merge across 32 lanes
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float pm = __shfl_xor_sync(0xffffffffu, loc_m, off, 32);
+        const float ps = __shfl_xor_sync(0xffffffffu, loc_s, off, 32);
+        const int32_t pi = __shfl_xor_sync(0xffffffffu, loc_idx, off, 32);
+        if ((lane & off) == 0) dhq4_lse_merge(loc_m, loc_idx, loc_s, pm, pi, ps);
+    }
+    if (lane == 0) {
+        s_m[warp] = loc_m;
+        s_s[warp] = loc_s;
+        s_idx[warp] = loc_idx;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float cm = s_m[0], cs = s_s[0];
+        int32_t ci = s_idx[0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) dhq4_lse_merge(cm, ci, cs, s_m[w], s_idx[w], s_s[w]);
+        ctrl->part_max[bid] = cm;
+        ctrl->part_sum[bid] = cs;
+        ctrl->part_idx[bid] = ci;
+        __threadfence();
+        const uint32_t prev = atomicAdd(&ctrl->done_cnt, 1u);
+        if (prev == (uint32_t) (kDhq4Split22Ctas - 1)) {
+            float gm = ctrl->part_max[0], gs = ctrl->part_sum[0];
+            int32_t gi = ctrl->part_idx[0];
+            for (int k = 1; k < kDhq4Split22Ctas; ++k) {
+                dhq4_lse_merge(gm, gi, gs, ctrl->part_max[k], ctrl->part_idx[k], ctrl->part_sum[k]);
+            }
+            ctrl->exact_max = gm;
+            ctrl->exact_idx = gi;
+            ctrl->exact_sum = gs;
+            out_guess->token = gi;
+            out_guess->prob = gs > 0.0f ? (1.0f / gs) : 0.0f;
+        }
+    }
+}
+
 __global__ void __launch_bounds__(256) dhq4_split22_spec_finalize_kernel(
-    const Dhq4Split22Ctrl* __restrict__ ctrl, const kernels::DraftSpecParams* __restrict__ d_spec,
-    const int32_t* __restrict__ vocab_dev, kernels::DraftDistSlot* __restrict__ d_slots,
-    Likeliest* __restrict__ out_guess, int fast_early) {
+    const char* __restrict__ ctrl_base, int ctrl_stride, const kernels::DraftSpecParams* __restrict__ d_specs,
+    int spec_stride, const int32_t* __restrict__ vocab_dev, kernels::DraftDistSlot* __restrict__ d_slots,
+    Likeliest* __restrict__ out_base, int out_stride, int fast_early) {
+    // Row-indexed: the single-row path launches one block with strides 0; the multi-row path launches one block per
+    // row with its own control block, spec and output row (the body below is unchanged and runs once per block).
+    const int row = int(blockIdx.x);
+    const Dhq4Split22Ctrl* ctrl =
+        reinterpret_cast<const Dhq4Split22Ctrl*>(ctrl_base + (size_t) row * (size_t) ctrl_stride);
+    const kernels::DraftSpecParams* d_spec = d_specs ? (d_specs + (size_t) row * (size_t) spec_stride) : nullptr;
+    Likeliest* out_guess = out_base + (size_t) row * (size_t) out_stride;
     if (!d_spec || d_spec->temperature <= 0.0f || !d_slots) return;
     const int slot = d_spec->slot;
     if (slot < 0 || slot >= kernels::kSpecMaxSlots) return;
@@ -1670,15 +2014,17 @@ size_t q4_draft_head_split22_bytes(int n_in, int64_t n_rows) {
     return plane_bytes + scales_bytes + plane_bytes;
 }
 
-size_t q4_draft_head_split22_act_bytes(int n_in) {
+size_t q4_draft_head_split22_act_bytes(int n_in, int max_cols) {
     if (n_in <= 0 || (n_in % 32) != 0)
         throw std::invalid_argument("q4_draft_head_split22_act_bytes: n_in must be a positive multiple of 32");
+    if (max_cols < 1)
+        throw std::invalid_argument("q4_draft_head_split22_act_bytes: max_cols must be >= 1");
     const size_t nb = (size_t) (n_in / 32);
     const size_t xq_bytes = dhq4_align256((size_t) n_in);
     const size_t xd_bytes = dhq4_align256(nb * sizeof(float));
     const size_t xs_bytes = dhq4_align256(nb * sizeof(int32_t));
     const size_t ctrl_bytes = dhq4_align256(sizeof(Dhq4Split22Ctrl));
-    return xq_bytes + xd_bytes + xs_bytes + ctrl_bytes;
+    return (size_t) max_cols * (xq_bytes + xd_bytes + xs_bytes + ctrl_bytes);
 }
 
 void q4_draft_head_split22_pack(const void* head_src, uint32_t src_type, int n_in, int64_t src_rows,
@@ -1749,8 +2095,70 @@ void q4_draft_head_split22_pick(const void* split22_head, const float* x, void* 
             return (v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N')) ? 0 : 1;
         }();
         dhq4_split22_spec_finalize_kernel<<<1, 256, 0, dhq4_cs(stream)>>>(
-            ctrl, d_spec, vocab_dev, d_slots, out_guess, finalize_fast);
+            reinterpret_cast<const char*>(ctrl), 0, d_spec, 0, vocab_dev, d_slots, out_guess, 0, finalize_fast);
         dhq4_launched("q4_draft_head_split22_spec_finalize");
+    }
+}
+
+void q4_draft_head_split22_pick_rows(const void* split22_head, const float* x, int x_stride, void* act_buf,
+                                     size_t act_stride, float* y_scratch, int64_t y_stride, int n_in,
+                                     int64_t n_rows, float scale, Likeliest* out_guess, int n_xrows, void* stream,
+                                     const kernels::DraftSpecParams* d_specs, int spec_stride,
+                                     const int32_t* vocab_dev, kernels::DraftDistSlot* d_slots) {
+    if (!split22_head || !x || !act_buf || !y_scratch || !out_guess || n_in <= 0 || (n_in % 32) != 0 || n_rows <= 0 ||
+        n_xrows < 2 || n_xrows > 4)
+        throw std::invalid_argument("q4_draft_head_split22_pick_rows: invalid pointer, shape or row count");
+
+    const int nb = n_in / 32;
+    const size_t plane_bytes = dhq4_align256((size_t) n_rows * (size_t) (n_in / 4));
+    const size_t scales_bytes = dhq4_align256((size_t) n_rows * (size_t) nb * sizeof(uint16_t));
+    const uint8_t* wbase = static_cast<const uint8_t*>(split22_head);
+    const uint2* hi2 = reinterpret_cast<const uint2*>(wbase);
+    const uint16_t* scales = reinterpret_cast<const uint16_t*>(wbase + plane_bytes);
+    const uint2* lo2 = reinterpret_cast<const uint2*>(wbase + plane_bytes + scales_bytes);
+
+    const size_t xq_bytes = dhq4_align256((size_t) n_in);
+    const size_t nbf = dhq4_align256((size_t) nb * sizeof(float));
+    const size_t ctrl_off = xq_bytes + 2 * nbf;
+    const size_t one_act = ctrl_off + dhq4_align256(sizeof(Dhq4Split22Ctrl));
+    if (n_xrows > 1 && (act_stride < one_act || x_stride < n_in || y_stride < n_rows))
+        throw std::invalid_argument("q4_draft_head_split22_pick_rows: scratch stride too small for rows");
+
+    char* ab = static_cast<char*>(act_buf);
+    const int blocks_per_row = (nb + 7) / 8;
+    dhq4_quant_act_split22_rows_kernel<<<(unsigned) (n_xrows * blocks_per_row), 256, 0, dhq4_cs(stream)>>>(
+        x, n_in, x_stride, blocks_per_row, ab, act_stride, n_xrows);
+    dhq4_launched("q4_draft_head_split22_quant_rows");
+
+    const unsigned grid = (unsigned) ((n_rows + 31) / 32);
+    switch (n_xrows) {
+        case 2:
+            dhq4_split22_stage1_rows_kernel<2><<<grid, 256, 0, dhq4_cs(stream)>>>(
+                hi2, scales, ab, act_stride, n_in, n_rows, scale, y_scratch, y_stride);
+            break;
+        case 3:
+            dhq4_split22_stage1_rows_kernel<3><<<grid, 256, 0, dhq4_cs(stream)>>>(
+                hi2, scales, ab, act_stride, n_in, n_rows, scale, y_scratch, y_stride);
+            break;
+        default:
+            dhq4_split22_stage1_rows_kernel<4><<<grid, 256, 0, dhq4_cs(stream)>>>(
+                hi2, scales, ab, act_stride, n_in, n_rows, scale, y_scratch, y_stride);
+            break;
+    }
+    dhq4_launched("q4_draft_head_split22_stage1_rows");
+
+    dhq4_split22_stage2_rows_kernel<<<(unsigned) (n_xrows * kDhq4Split22Ctas), 256, 0, dhq4_cs(stream)>>>(
+        lo2, scales, ab, act_stride, y_scratch, y_stride, n_in, n_rows, scale, out_guess, d_specs, spec_stride);
+    dhq4_launched("q4_draft_head_split22_stage2_rows");
+
+    if (d_specs && d_slots) {
+        static const int finalize_fast = [] {
+            const char* v = std::getenv("STRATA_DHQ4_FINALIZE_FAST");
+            return (v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N')) ? 0 : 1;
+        }();
+        dhq4_split22_spec_finalize_kernel<<<(unsigned) n_xrows, 256, 0, dhq4_cs(stream)>>>(
+            ab + ctrl_off, (int) act_stride, d_specs, spec_stride, vocab_dev, d_slots, out_guess, 1, finalize_fast);
+        dhq4_launched("q4_draft_head_split22_pick_rows: spec_finalize");
     }
 }
 

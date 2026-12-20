@@ -12,6 +12,7 @@
 #include "draft_head_q4.hpp"
 #include "runtime.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/poly/cold_budget.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -283,14 +284,22 @@ void Qwen4::load_geometry() {
             need(ple_vocab_sizes_[(size_t) i] > 0, "zero ple.head_vocab_sizes entry");
         }
 
-        // Keep the 11+ GB PLE table mmap'd on host; never upload to VRAM.
-        const TensorInfo* pt = gg_->find("per_layer_token_embd.weight");
+        // Keep the 11+ GB PLE table mmap'd on host; never upload to VRAM.  A model file that keeps the table out
+        // of its own files (a re-quantized one) has it in the --ple-gguf file: the same tensor, mapped there.
+        const GgufFile* ple_file = ple_f_ ? ple_f_.get() : nullptr;
+        const TensorInfo* pt = ple_file ? ple_file->find("per_layer_token_embd.weight")
+                                        : gg_->find("per_layer_token_embd.weight");
         need(pt != nullptr && pt->shape.size() == 2 && (int) pt->shape[0] == ple_head_dim_,
              "missing or bad per_layer_token_embd.weight");
         ple_type_ = pt->type;
         ple_table_rows_ = pt->shape[1];
-        ple_table_ = gg_->data(*pt);
-        const size_t payload = gg_->payload(*pt);
+        ple_table_ = ple_file ? ple_file->tensor_data(*pt) : gg_->data(*pt);
+        const size_t payload = ple_file ? (size_t) tensor_payload_bytes(*pt) : gg_->payload(*pt);
+        if (ple_file) {
+            const uint64_t room = ple_file->file_size() - ple_file->data_start();
+            if ((uint64_t) payload == 0 || pt->offset > room || (uint64_t) payload > room - pt->offset)
+                throw std::runtime_error("per_layer_token_embd.weight does not fit " + ple_file->path());
+        }
         need(ple_table_rows_ > 0 && payload % ple_table_rows_ == 0, "bad per_layer_token_embd payload");
         ple_row_bytes_ = payload / (size_t) ple_table_rows_;
         need(ple_type_ == kTypeF32 || type_converts(ple_type_), "unsupported per_layer_token_embd type");
@@ -461,8 +470,9 @@ void Qwen4::load_drafter() {
             mtp_head_split22_ = q4_draft_head_opt_enabled();
             const size_t q4_bytes =
                 mtp_head_split22_ ? q4_draft_head_split22_bytes(n_embd_, n_rows) : q4_draft_head_bytes(n_embd_, n_rows);
-            const size_t act_bytes =
-                mtp_head_split22_ ? q4_draft_head_split22_act_bytes(n_embd_) : q4_draft_head_act_bytes(n_embd_, 1);
+            mtp_head_act_stride_ = mtp_head_split22_ ? q4_draft_head_split22_act_bytes(n_embd_, 1) : 0;
+            const size_t act_bytes = mtp_head_split22_ ? q4_draft_head_split22_act_bytes(n_embd_, kDraftHeadMaxRows)
+                                                       : q4_draft_head_act_bytes(n_embd_, 1);
             mtp_head_q4_ = dmalloc(q4_bytes, "Q4 draft head");
             mtp_head_q4_act_ = dmalloc(act_bytes, "Q4 draft head scratch");
             if (mtp_head_split22_) {
@@ -798,6 +808,17 @@ void Qwen4::alloc_caches() {
         qsa_topk_ws_ = dmalloc(ws_bytes, "QSA parallel top-k workspace");
         ck(cudaMemset(qsa_topk_ws_, 0, ws_bytes), "QSA top-k workspace zero");
     }
+    // Batched decode QSA scores (attn_rows): one row per step row at a uniform stride, so every pair of a step
+    // can read its scores from one buffer while the top-k runs once for all rows.  8 rows at the widest block
+    // count any row can have (one index block per token, smallest compress ratio in the model).
+    if (qsa_sel_cap_ > 0 && !basinkv_on()) {
+        int min_ratio = 0;
+        for (const int r : compress_ratios_)
+            if (r > 0 && (min_ratio == 0 || r < min_ratio)) min_ratio = r;
+        const size_t dec_blocks = min_ratio > 0 ? (size_t) ((opt_.max_context + 8) / min_ratio + 8) : 0;
+        if (dec_blocks > 0)
+            qsa_dec_score_ = (float*) dmalloc((size_t) 8 * dec_blocks * sizeof(float), "QSA decode batch scores");
+    }
 #endif
 
     if (has_ple_ && runs(ple_layer_)) {
@@ -814,7 +835,6 @@ void Qwen4::alloc_caches() {
         cudaEvent_t puev = nullptr;
         ck(cudaEventCreateWithFlags(&puev, cudaEventDisableTiming), "ev_ple_used");
         ev_ple_used_ = puev;
-        start_ple_warmer();
     }
 
     if (ring > 0) {
@@ -1399,7 +1419,7 @@ void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, voi
                             w.up.p && (int) w.up.type == 8 && w.up.soa == 2 && w.up.scale == 1.0f &&
                             w.up.n_in == hc_lr_ && w.up.n_out == hc_dim_ &&
                             (pf_m6_opt_mask() & 1) && blas_ && wf_ &&
-                            (size_t) hc_lr_ * (size_t) hc_dim_ * 2u <= bf16_max_ * sizeof(float) &&
+                            (size_t) hc_lr_ * (size_t) hc_dim_ * 2u <= wf_elems_ * sizeof(float) &&
                             can_i8m_prompt(w.up, n) && mqx_ && Mmq::q8_bytes(n, hc_lr_) <= mqx_bytes_ &&
                             q4_gr_up_gate_mean_i8m_sm75_supported();
     if (can_gr_f16) {
@@ -1437,7 +1457,7 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
                             w.up.p && (int) w.up.type == 8 && w.up.soa == 2 && w.up.scale == 1.0f &&
                             w.up.n_in == hc_lr_ && w.up.n_out == hc_dim_ &&
                             (pf_m6_opt_mask() & 1) && blas_ && wf_ &&
-                            (size_t) hc_lr_ * (size_t) hc_dim_ * 2u <= bf16_max_ * sizeof(float) &&
+                            (size_t) hc_lr_ * (size_t) hc_dim_ * 2u <= wf_elems_ * sizeof(float) &&
                             can_i8m_prompt(w.up, n) && mqx_ && Mmq::q8_bytes(n, hc_lr_) <= mqx_bytes_ &&
                             q4_gr_up_gate_mean_i8m_sm75_supported();
     if (can_gr_f16) {
@@ -1636,26 +1656,27 @@ void Qwen4::ple(Block& B, int n) {
 
 // ---- PLE Background Page Warmup & Mixed-Type Projection Helper ----
 
+void Qwen4::on_loaded() {
+    if (has_ple_ && runs(ple_layer_)) start_ple_warmer();
+}
+
 void Qwen4::start_ple_warmer() {
-    if (!has_ple_ || !ple_table_ || ple_table_rows_ == 0 || ple_row_bytes_ == 0 || ple_warmer_.joinable()) return;
-    const size_t total = (size_t) ple_table_rows_ * ple_row_bytes_;
-    size_t avail = 0;
 #if defined(_WIN32)
-    MEMORYSTATUSEX st{};
-    st.dwLength = sizeof(st);
-    if (GlobalMemoryStatusEx(&st)) avail = (size_t) st.ullAvailPhys;
-#elif defined(__linux__)
-    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
-        char line[128];
-        size_t kb = 0;
-        while (std::fgets(line, sizeof(line), f))
-            if (std::sscanf(line, "MemAvailable: %zu kB", &kb) == 1) break;
-        std::fclose(f);
-        avail = kb << 10;
+    return;   // Windows: prepare_ple()'s PrefetchVirtualMemory overlaps the faults; no background warmer
+#else
+    if (!has_ple_ || !ple_table_ || ple_table_rows_ == 0 || ple_row_bytes_ == 0 || ple_warmer_.joinable()) return;
+    const size_t total = saturating_mul_sz((size_t) ple_table_rows_, ple_row_bytes_);
+    const size_t avail = host_ram_available();
+    const size_t pending_cold = pending_cold_expert_ram_bytes();
+    // Only warm once load() has finished sizing VRAM/RAM experts, and only when the host comfortably holds the
+    // entire PLE table alongside the cold routed experts still to be faulted in, plus >= 4 GiB of headroom.
+    if (!should_warm_ple_table(avail, total, pending_cold)) {
+        std::fprintf(stderr, "strata-poly: PLE warmer skipped: %.1f GiB table, host RAM %.1f GiB free, %.1f GiB cold experts pending\n",
+                     (double) total / (1u << 30), (double) avail / (1u << 30), (double) pending_cold / (1u << 30));
+        return;
     }
-#endif
-    // Only warm when the host comfortably holds the entire PLE table plus >= 4 GiB headroom.
-    if (avail <= total + (size_t(4) << 30)) return;
+    std::fprintf(stderr, "strata-poly: warming %.1f GiB PLE table in the background (host RAM %.1f GiB free, %.1f GiB cold experts pending)\n",
+                 (double) total / (1u << 30), (double) avail / (1u << 30), (double) pending_cold / (1u << 30));
     ple_warm_stop_.store(false, std::memory_order_relaxed);
     const uint8_t* base = ple_table_;
     ple_warmer_ = std::thread([this, base, total] {
@@ -1673,6 +1694,7 @@ void Qwen4::start_ple_warmer() {
         }
         (void) sink;
     });
+#endif
 }
 
 void Qwen4::stop_ple_warmer() {
@@ -2396,7 +2418,10 @@ void Qwen4::prefetch_layer(int il, int n) {
 
 void Qwen4::attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
                        bool whole, float* out, float* ml_out, bool fd) {
-    const bool q8 = codes_read();
+    // Same family as the router guard (#6/#8): a KV format of q8_0/q4_0 does not mean this call's piece has q8
+    // codes; a streamed piece may carry f16 rows only. Read `codes_read()` alone and a null kq8/vq8.codes goes
+    // into the q8 kernels (illegal access / garbage attention -> NaN logits -> out-of-range expert id).
+    const bool q8 = codes_read() && kq8.codes != nullptr && vq8.codes != nullptr;
     if (n >= kStageRows) {
         if (q8 && fattn_q8_dense_sm75(q, kq8, vq8, pos, n, out, head_dim_, n_head_, n_kv_, attn_scale_,
                                       st_, whole, ml_out, 0))
@@ -3301,7 +3326,7 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
     }
 }
 
-void Qwen4::attn_rows(Block& B, int il, int n) {
+void Qwen4::attn_rows(Block& B, int il, int n, bool store_only) {
     const long long* at = at_;
     const bool q8 = opt_.kv_format == KvFmt::kQ8_0;
     const bool q4 = opt_.kv_format == KvFmt::kQ4_0;
@@ -3311,7 +3336,8 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
     const size_t iq = (size_t) idx_heads_ * idx_dim_;
 
     if (B.idx_block > 0) {
-        lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, nullptr);
+        if (store_only) lin(B.idx_k_proj, xn_, idx_kraw_, n, xq_);
+        else lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, nullptr);
         if (n <= Q4IdxSeqs::kMax) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
             if (idx_pool_f16_) {
@@ -3357,19 +3383,19 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
 
     // Batch q/k/v of one layer into one native_mmvq_many launch (each matrix keeps its own call's bits).
     bool qkv_done = false;
-    {
+    if (!store_only) {
         const Dev* ws3[3] = {&B.wq, &B.wk, &B.wv};
         float* ys3[3] = {qg_, kraw_, v_};
         qkv_done = lin_mixed(ws3, ys3, 3, n);
     }
     if (!qkv_done) {
-        lin(B.wq, xn_, qg_, n, xq_);
+        if (!store_only) lin(B.wq, xn_, qg_, n, xq_);
         lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
     }
 
     // Check if any sequence exceeds idx_top_k_ (requiring QSA sparse path).
     bool any_sparse = false;
-    if (B.idx_block > 0) {
+    if (!store_only && B.idx_block > 0) {
         for (int i = 0, m; i < n; i += m) {
             const Row& r = rows_of_[i];
             m = i + 1 < n && rows_of_[i + 1].seq == r.seq ? 2 : 1;
@@ -3397,16 +3423,55 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
         }
     }
 
+    // ---- Batched sparse QSA (decode) ---------------------------------------------------------------------
+    // The pairs of a step run their own score and sparse-attention launches (two rows of a pair share one
+    // sequence's KV), but the top-k is a per-row single-CTA selection with no state shared between rows:
+    // launching it once for every row of the step (one CTA per row, grid = rows) replaces one launch per pair
+    // and selects exactly the same cells per row.  Rows are laid out at a uniform score stride in
+    // qsa_dec_score_, and a row's position comes from at[2 * qi] (the step's at table).  STRATA_QSA_BATCH
+    // bits: 1 top-k batching, 8 tightened score block bound; default 15, 0 disables both for A/B.
+    static const bool topk_ws_on = [] {
+        const char* v = std::getenv("STRATA_QSA_TOPK_WS");
+        return v != nullptr && (v[0] == '1' || v[0] == 'y' || v[0] == 'Y');
+    }();
+    static const int qsa_batch_mask = [] {
+        const char* v = std::getenv("STRATA_QSA_BATCH");
+        return v != nullptr ? (int) std::strtol(v, nullptr, 10) : 15;
+    }();
+    bool qsa_all_sparse = !store_only && ring == 0 && B.idx_block > 0 && n >= 2 && n <= 8 && !topk_ws_on &&
+                          qsa_dec_score_ != nullptr && (qsa_batch_mask & 1) != 0;
+    int qsa_M = 0;
+    if (qsa_all_sparse) {
+        for (int i = 0, m; i < n; i += m) {
+            const Row& r = rows_of_[i];
+            m = i + 1 < n && rows_of_[i + 1].seq == r.seq ? 2 : 1;
+            const int64_t keep = pos_;
+            pos_ = r.pos;
+            const int sized = room(m);
+            pos_ = keep;
+            if (sized <= idx_top_k_) {
+                qsa_all_sparse = false;
+                break;
+            }
+            const int mb = (int) (std::min<int64_t>(r.pos + m, (int64_t) opt_.max_context) / B.idx_block);
+            if (mb > qsa_M) qsa_M = mb;
+        }
+    }
+    const bool qsa_batch_topk = qsa_all_sparse && qsa_M > 0;
+    (void) topk_ws_on;
+
     for (int i = 0, m; i < n; i += m) {
         const Row& r = rows_of_[i];
         const long long* ai = at + 2 * i;
         m = i + 1 < n && rows_of_[i + 1].seq == r.seq ? 2 : 1;
-        head_norm_rope(qg_ + 2 * (size_t) i * hq, 2 * head_dim_, fp(B.q_norm), q_ + (size_t) i * hq, head_dim_,
-                       n_head_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
+        if (!store_only)
+            head_norm_rope(qg_ + 2 * (size_t) i * hq, 2 * head_dim_, fp(B.q_norm), q_ + (size_t) i * hq, head_dim_,
+                           n_head_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
         head_norm_rope(kraw_ + (size_t) i * kv, head_dim_, fp(B.k_norm), k_ + (size_t) i * kv, head_dim_,
                        n_kv_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
         if (ring > 0) {
             store_ring(B, r.pos, m, k_ + (size_t) i * kv, v_ + (size_t) i * kv);
+            if (store_only) continue;
             if (B.idx_block > 0 && r.pos + m > qsa_dense_limit(B.idx_block))
                 attn_stream_qsa(B, il, r.pos, m, q_ + (size_t) i * hq, att_ + (size_t) i * hq,
                                 idx_q_ + (size_t) i * iq, seq_buf(r.seq, B.idx_pool));
@@ -3436,25 +3501,40 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
             store_f16_at(k_ + (size_t) i * kv, kc, (int) kv, ai, m, 0, st_);
             store_f16_at(v_ + (size_t) i * kv, vc, (int) kv, ai, m, 0, st_);
         }
+        if (store_only) continue;
         const int64_t keep = pos_;
         pos_ = r.pos;
         const int sized = room(m);
         pos_ = keep;
         if (B.idx_block > 0 && sized > idx_top_k_) {
-            const int max_blocks = sized / B.idx_block;
+            int max_blocks = sized / B.idx_block;
+            if (qsa_batch_mask & 8) {
+                // Only the index blocks this pair's rows can reach: room() doubles at its 2^k watermark, so
+                // sized/B.idx_block can be twice the blocks actually read (16K after the crossing, 28K for the
+                // whole run).  The score cells written are the same; the top-k reads nv = (p+1)/idx_block <=
+                // max_blocks blocks wherever the bound sits.
+                const int need = (int) (std::min<int64_t>(r.pos + m, (int64_t) opt_.max_context) / B.idx_block);
+                if (need < max_blocks) max_blocks = need;
+            }
             const void* pool = seq_buf(r.seq, B.idx_pool);
+            const int sc_stride = qsa_batch_topk ? qsa_M : max_blocks;
+            float* const sc = qsa_batch_topk ? (qsa_dec_score_ + (size_t) i * (size_t) qsa_M) : score_;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
             if (idx_pool_f16_) {
-                q4_qsa_score_f16(idx_q_ + (size_t) i * iq, (const uint16_t*) pool, score_, max_blocks, max_blocks,
+                q4_qsa_score_f16(idx_q_ + (size_t) i * iq, (const uint16_t*) pool, sc, sc_stride, max_blocks,
                                  idx_heads_, idx_dim_, B.idx_block, r.pos, m, st_, ai);
             } else
 #endif
             {
-                q4_qsa_score(idx_q_ + (size_t) i * iq, (const float*) pool, score_, max_blocks, max_blocks,
+                q4_qsa_score(idx_q_ + (size_t) i * iq, (const float*) pool, sc, sc_stride, max_blocks,
                              idx_heads_, idx_dim_, B.idx_block, r.pos, m, st_, ai);
             }
+            if (qsa_batch_topk) continue;  // top-k and sparse attention run once after the loop
+            // Decode: warp-cooperative 2-pass top-k is now the default (3 extra graph nodes of the row-parallel
+            // p12/p34/p5 path cost more than they save at 16K); STRATA_QSA_TOPK_WS=1 selects the row-parallel path.
             q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
-                        qsa_top_blocks(B.idx_block), B.idx_block, r.pos, m, st_, ai);
+                        qsa_top_blocks(B.idx_block), B.idx_block, r.pos, m, st_, ai,
+                        topk_ws_on ? qsa_topk_ws_ : nullptr);
             q4_qsa_attend(q_ + (size_t) i * hq, kc, vc, kq, vq, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                           att_ + (size_t) i * hq, score_, score_floats_, head_dim_, n_head_, n_kv_, m,
                           attn_scale_, 0, st_);
@@ -3470,6 +3550,33 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
                    n_kv_, attn_scale_, st_, 0, 0, false, ai, sized, 0, kq, vq);
         }
     }
+    if (qsa_batch_topk) {
+        // One top-k launch for every row of the step (one CTA per row, all rows in parallel): the per-row
+        // selection is the same kernel on the same scores and emits the same cells, read from at[2 * qi].
+        q4_qsa_topk(qsa_dec_score_, qsa_M, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                    qsa_top_blocks(B.idx_block), B.idx_block, 0, n, st_, at, nullptr);
+        for (int i = 0, m; i < n; i += m) {
+            const Row& r = rows_of_[i];
+            m = i + 1 < n && rows_of_[i + 1].seq == r.seq ? 2 : 1;
+            Kvq8 kq{}, vq{};
+            uint16_t *kc = nullptr, *vc = nullptr;
+            if (q4) {
+                kq = {(int8_t*) seq_buf(r.seq, B.k_codes), (uint16_t*) seq_buf(r.seq, B.k_scales), 0};
+                vq = {(int8_t*) seq_buf(r.seq, B.v_codes), (uint16_t*) seq_buf(r.seq, B.v_scales), 0};
+            } else if (q8) {
+                kq = {(int8_t*) seq_buf(r.seq, B.k_codes), (uint16_t*) seq_buf(r.seq, B.k_scales), kv_rs_};
+                vq = {(int8_t*) seq_buf(r.seq, B.v_codes), (uint16_t*) seq_buf(r.seq, B.v_scales), kv_rs_};
+            } else {
+                kc = (uint16_t*) seq_buf(r.seq, B.keys);
+                vc = (uint16_t*) seq_buf(r.seq, B.vals);
+            }
+            q4_qsa_attend(q_ + (size_t) i * hq, kc, vc, kq, vq,
+                          qsa_sel_ids_ + (size_t) i * (size_t) qsa_sel_cap_, qsa_sel_cap_, qsa_sel_count_ + i,
+                          att_ + (size_t) i * hq, score_, score_floats_, head_dim_, n_head_, n_kv_, m,
+                          attn_scale_, 0, st_);
+        }
+    }
+    if (store_only) return;
 #if !defined(STRATA_GPU_METAL)
     const bool q_wo = B.wo.p && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
                       !(mmq_ && n >= kStageRows && Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in)) &&
@@ -3575,7 +3682,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
         B.hc_ffn.up.p && (int) B.hc_ffn.up.type == 8 && B.hc_ffn.up.soa == 2 && B.hc_ffn.up.scale == 1.0f &&
         B.hc_ffn.up.n_in == hc_lr_ && B.hc_ffn.up.n_out == hc_dim_ &&
         (pf_m6_opt_mask() & 1) && blas_ && wf_ &&
-        (size_t) hc_lr_ * (size_t) hc_dim_ * 2u <= bf16_max_ * sizeof(float) &&
+        (size_t) hc_lr_ * (size_t) hc_dim_ * 2u <= wf_elems_ * sizeof(float) &&
         can_i8m_prompt(B.hc_ffn.up, n) && mqx_ && Mmq::q8_bytes(n, hc_lr_) <= mqx_bytes_ &&
         q4_gr_up_gate_mean_i8m_sm75_supported()) {
         const Dev& wf_ffn = B.hc_ffn.down_inject;
@@ -4109,6 +4216,148 @@ bool Qwen4::draft_rows_graph_ok(int first, int n) {
         if (pos < prefetched_m_) prefetched_il_ = -1;   // attn_store()'s host bookkeeping for the hot ring
     }
     return true;
+}
+
+// The draft block over rows of different sequences (--batch-mtp): row i takes tokens[i] at rows[i].pos with
+// step_h_'s row i (the model's output for the token before it, hc_dim_ floats), storing the block's attention
+// rows in each row's own sequence.  With `out` the rows go through the rest of the block too and out[i] gets
+// the guess (a compact draft-head index; draft_many() maps it to a real token id).
+void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out,
+                          const kernels::DraftSpecParams* d_specs) {
+    Layer& L = layers_[(size_t) n_layer_];
+    Block& B = blocks_[(size_t) n_layer_];
+    const size_t e = (size_t) n_embd_;
+    const size_t dh = (size_t) hc_dim_;
+    const int step_cap = std::max(1, std::min({8, buf_rows_ / 2, kStageRows - 1, rows_ / hc_, rows_}));
+    for (int off = 0; off < n;) {
+        int m = std::min(step_cap, n - off);
+        // the two rows of one sequence stay in one chunk (one launch's K/V store and attention order)
+        if (m > 1 && off + m < n && rows[off + m - 1].seq == rows[off + m].seq) --m;
+        for (int i = 0; i < m; ++i) {
+            h_at_[2 * i] = rows[off + i].pos;
+            h_at_[2 * i + 1] = turn(rows[off + i].pos);
+        }
+        copy2(h_at_, at_, m * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
+        if (!ev_hr_) {
+            cudaEvent_t ev = nullptr;
+            ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+            ev_hr_ = ev;
+        } else {
+            ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), "embed");
+        }
+        for (int i = 0; i < m; ++i) {
+            hold(rows[off + i].seq);
+            input(tokens[off + i], rows[off + i].pos, h_r_ + (size_t) i * e);
+        }
+        copy2(h_r_, cur_, m * n_embd_, nullptr, nullptr, 0, st_);
+        ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
+        q4_mtp_eh_concat(cur_, step_h_ + (size_t) off * dh, fp(d_enorm_), fp(d_hnorm_), gr_xn_, n_embd_, hc_, m,
+                         rms_eps_, st_);
+        const int total_s = m * hc_;
+        if (total_s <= rows_ && !(prompt_lent_ || work_lent_)) {
+            lin(d_proj_, gr_xn_, r_, total_s);
+        } else {
+            const int chunk = std::max(1, std::min({8, kStageRows - 1, rows_}));
+            for (int s = 0; s < total_s; s += chunk) {
+                const int ms = std::min(chunk, total_s - s);
+                lin(d_proj_, gr_xn_ + (size_t) s * (size_t) (2 * n_embd_), r_ + (size_t) s * e, ms);
+            }
+        }
+        gr_read(B.hc_attn, r_, xn_, xq_, gr_inj_attn_, m);
+        {
+            struct Clear {
+                const Row*& p;
+                ~Clear() { p = nullptr; }
+            } clear{rows_of_};
+            rows_of_ = rows + off;
+            n_rows_of_ = m;
+            if (out) block_attend(rows[off].pos, m);
+            else attn_rows(B, n_layer_, m, /*store_only=*/true);
+        }
+        if (!out) {
+            off += m;
+            continue;
+        }
+        gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, xq_, gr_inj_ffn_, m);
+        moe_router(L, m);
+#if defined(STRATA_GPU_METAL)
+        const bool draft_card = all_cached() && card_moe(m) && L.card != 0 &&
+                                kernels::native_mmvq_ids_supported((int) L.gu_type) &&
+                                kernels::native_mmvq_ids_supported((int) L.u_type) &&
+                                kernels::native_mmvq_ids_supported((int) L.d_type);
+#else
+        const bool draft_card = decode_graph_sm75() && all_cached() && card_moe(m) && L.card != 0 &&
+                                kernels::native_mmvq_ids_supported((int) L.gu_type) &&
+                                kernels::native_mmvq_ids_supported((int) L.u_type) &&
+                                kernels::native_mmvq_ids_supported((int) L.d_type);
+#endif
+        if (!draft_card) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+        moe_shared(L, n_layer_, m);
+        tok_ = nullptr;   // a guess's row has no token of the sequence
+        if (!(draft_card && moe_card(L, n_layer_, m))) {
+            if (moe_sum_later(m)) mul_sigmoid(fo_, sg_, n_embd_, m, 1, true, st_);
+            if (draft_card) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+            if (moe(L, n_layer_, m)) moe_add(m);
+        }
+#if !defined(STRATA_GPU_METAL)
+        if (std::exchange(moe_left_, false)) {
+            if (std::exchange(moe_left_persistent_, false)) {
+                q4_moe_persistent_gr_write(r_, fo_, sg_, d_, gr_inj_ffn_, nullptr, 0, n_embd_, hc_, m,
+                                           moe_left_det_, st_);
+            } else {
+                q4_moe_combine_gr_write(r_, fo_, sg_, d_, d_wts_, moe_left_scale_, d_ids_, gr_inj_ffn_, nullptr,
+                                        0, n_embd_, n_used_, hc_, m, st_);
+            }
+        } else
+#endif
+        {
+            q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, m, st_);
+        }
+        gr_read(d_hc_head_, r_, xn_, xq_, nullptr, m);
+        if (mtp_head_q4_) {
+            // A chunk of 2..4 rows (the two rows of each sequence of a 2-slot group) reads the draft head once for
+            // all rows: stage 1 over M rows, per-row stage 2 / finalize, bitwise the same per-row results as the
+            // one-row loop below.  The rows' logits scratch is `wlogits_` (idle on the last card: the finished
+            // group's logits are consumed and the other group's last-card step has not launched yet).
+            static const bool multi_row_on = [] {
+                const char* v = std::getenv("STRATA_DRAFT_MULTIROW");
+                return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
+            }();
+            if (multi_row_on && mtp_head_split22_ && m >= 2 && m <= kDraftHeadMaxRows && mtp_head_act_stride_ > 0 &&
+                wlogits_ != nullptr && wlogits_rows_ >= m) {
+                const bool spec_pass = d_specs != nullptr;
+                q4_draft_head_split22_pick_rows(
+                    mtp_head_q4_, xn_, (int) e, mtp_head_q4_act_, mtp_head_act_stride_, wlogits_, (int64_t) n_vocab_,
+                    n_embd_, mtp_head_rows_, output_.scale, out + off, m, st_,
+                    spec_pass ? d_specs + off : nullptr, 1, spec_pass ? mtp_dvocab_ : nullptr,
+                    spec_pass ? gpu_sample_.d_draft_slots : nullptr);
+            } else {
+                for (int r = 0; r < m; ++r) {
+                    if (mtp_head_split22_) {
+                        // d_specs: batch spec-reject, row r's draft spec and distribution slot in d_draft_slots[r]
+                        q4_draft_head_split22_pick(mtp_head_q4_, xn_ + (size_t) r * e, mtp_head_q4_act_, logits_,
+                                                   n_embd_, mtp_head_rows_, output_.scale, out + off + r, st_,
+                                                   d_specs ? d_specs + off + r : nullptr,
+                                                   d_specs ? mtp_dvocab_ : nullptr,
+                                                   d_specs ? gpu_sample_.d_draft_slots : nullptr);
+                    } else {
+                        q4_draft_head_gemv(mtp_head_q4_, xn_ + (size_t) r * e, mtp_head_q4_act_, logits_, n_embd_,
+                                           mtp_head_rows_, 1, output_.scale, st_);
+                        finish_logits(logits_, 1);
+                        likeliest(logits_, mtp_head_rows_, out + off + r, st_);
+                    }
+                }
+            }
+        } else {
+            Dev head = draft_head_dev();
+            for (int r = 0; r < m; ++r) {
+                lin(head, xn_ + (size_t) r * e, logits_, 1);
+                finish_logits(logits_, 1);
+                likeliest(logits_, head.n_out, out + off + r, st_);
+            }
+        }
+        off += m;
+    }
 }
 
 void Qwen4::draft_step(int32_t token, int i) { (void) draft_step_picks(token, i, nullptr); }

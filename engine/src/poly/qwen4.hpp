@@ -55,6 +55,9 @@ protected:
     void set_df2_active(bool on) override;
     bool has_dflash2() const override { return df2_ != nullptr; }
     bool supports_spec_reject() const override {
+        // a layer split: the last card has the draft head and the sampler; the first card asks it (the pipeline's
+        // groups look at the first card's engine for whether batch spec-reject can run)
+        if (next_) return next_->supports_spec_reject();
         return mtp_head_q4_ != nullptr && mtp_head_split22_ && gpu_sample_.ready && kernels::spec_reject_enabled();
     }
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
@@ -69,6 +72,9 @@ protected:
     bool has_output_norm() const override { return false; }
     int draft_h_floats() const override { return hc_dim_; }
     bool draft_h_from_residual() const override { return true; }
+    bool supports_batch_mtp() const override { return true; }
+    void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out,
+                       const kernels::DraftSpecParams* d_specs = nullptr) override;
     void draft_rows(const int32_t* tokens, int first, int n) override;
     bool draft_rows_graph_ok(int first, int n) override;
     void draft_step(int32_t token, int i) override;
@@ -96,6 +102,7 @@ protected:
     void begin_step(const int32_t* tokens, int n) override;
     bool defer_begin_step_after_first(int n) const override;
     void on_after_first_part(const int32_t* tokens, int n) override;
+    void on_loaded() override;
     void on_after_whole_pass() override;
     void on_copy_seq(int from, int to) override;
     void layer_head(Layer& L, int il, int n) override;
@@ -239,7 +246,7 @@ private:
     void ple(Block& B, int n);
     void gdn(Block& B, int n);
     void attn(Block& B, int il, int64_t pos, int n);
-    void attn_rows(Block& B, int il, int n);
+    void attn_rows(Block& B, int il, int n, bool store_only = false);
     void attn_store(Block& B, int64_t pos, int n, bool kv_proj_done = false);
     void idx_store_pool(Block& B, int64_t pos, int n);
     bool lin_mixed(const Dev* const* ws, float* const* ys, int count, int n);
@@ -284,6 +291,8 @@ private:
     void* mtp_head_q4_act_ = nullptr;
     int32_t* mtp_dvocab_ = nullptr;
     int mtp_head_rows_ = 0;
+    size_t mtp_head_act_stride_ = 0;   // bytes of activation scratch per row (multi-row Split-2/2 pick)
+    static constexpr int kDraftHeadMaxRows = 8;   // rows the scratch is sized for (step_cap is at most 8)
     bool draft_head_q4_ = false;
     bool mtp_head_split22_ = false;
     float theta_scale_ = 0.f, attn_scale_ = 0.f;
@@ -353,6 +362,7 @@ private:
     int32_t *qsa_pa_page_ = nullptr, *qsa_pa_steps_ = nullptr;
     int qsa_pa_cells_ = 0;
     float *score_ = nullptr, *awork_ = nullptr, *q8w_ = nullptr, *sg_ = nullptr;
+    float* qsa_dec_score_ = nullptr;  ///< batched decode QSA scores: 8 rows at a uniform stride (attn_rows).
     size_t score_floats_ = 0, work_halves_ = 0;
     bool fattn_ = false, fdec_ = false;
     bool want_ao_f16_ = false, ao_is_f16_ = false;

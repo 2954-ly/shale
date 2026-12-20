@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -2055,6 +2056,17 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
             pick[k] = e < n_expert ? p[k] + (bias ? bias[e] : 0.0f) : -INFINITY;
         }
     }
+    // Guard against non-finite or -inf router scores: keep every valid expert strictly above -INFINITY so the
+    // selection loop below always picks distinct valid expert IDs in [0, n_expert) instead of leaving `at == n_expert`.
+    // Finite scores (> -INFINITY) are untouched, keeping the normal path bit-identical.
+#pragma unroll
+    for (int k = 0; k < PER; ++k) {
+        const int e = lane + k * WARP;
+        if (e < n_expert && !(pick[k] > -INFINITY)) {
+            pick[k] = -FLT_MAX;
+            p[k] = 0.0f;
+        }
+    }
     float sum = 0.0f, mine = 0.0f;
     int my_id = 0;
     for (int j = 0; j < n_used; ++j) {
@@ -2069,11 +2081,13 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
             const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
             if (b > best || (b == best && a < at)) best = b, at = a;
         }
+        if (at >= n_expert) at = j < n_expert ? j : 0;
         float pw = 0.0f;
 #pragma unroll
         for (int k = 0; k < PER; ++k)
             if (lane + k * WARP == at) pw = p[k], pick[k] = -INFINITY;
         pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+        if (!isfinite(pw)) pw = 0.0f;
         sum += pw;
         if (lane == j) mine = pw, my_id = at;
     }
@@ -4078,7 +4092,7 @@ gdn_state_seqs_kernel(const float* __restrict__ qkv, const float* __restrict__ d
 // One block a token and value head: the output's norm, its weights and the gate.
 // When QUANT_I8M == true (requires dim % 32 == 0), fuses 0-ULP planar i8m quantization directly into out_i8m
 // (matching gemm_iq_i8_quantize / i8m_quantize4_kernel bit-for-bit) and optionally skips dead FP32 writeback.
-template <bool SIGMOID = false, bool QUANT_I8M = false, bool WRITE_F16 = false>
+template <bool SIGMOID = false, bool QUANT_I8M = false, bool WRITE_F16 = false, bool Z_F16 = false>
 __global__ void gdn_out_kernel(float* __restrict__ out, const float* __restrict__ z,
                                const float* __restrict__ o_norm, int dim, float norm_eps,
                                void* __restrict__ out_i8m = nullptr, bool write_fp32 = true,
@@ -4094,7 +4108,12 @@ __global__ void gdn_out_kernel(float* __restrict__ out, const float* __restrict_
         const int h = blockIdx.x - tok * n_head;
         z_at = size_t(tok) * size_t(z_row_stride) + size_t(h) * size_t(dim) + tid;
     }
-    const float gate = z[z_at];
+    // M10 bit3/fp16tc: when the GDN projection wrote qkv_gate as FP16 (qkv_gate_is_f16), the gate z is half
+    // at the same element offsets; a float read would decode half bits as a float and corrupt the gate.  A
+    // template parameter (not a runtime flag) so the float path keeps its register count: 65,536 blocks a layer.
+    float gate;
+    if constexpr (Z_F16) gate = __half2float(reinterpret_cast<const __half*>(z)[z_at]);
+    else gate = z[z_at];
     const float g = SIGMOID ? sigmoid(gate) : (gate * sigmoid(gate));
     const float y = o / sqrtf(os / float(dim) + norm_eps) * o_norm[tid] * g;
     if ((!QUANT_I8M && !WRITE_F16) || write_fp32) out[at] = y;
@@ -5264,6 +5283,16 @@ route_and_group_sm75_kernel(const float* __restrict__ logits, int n_expert, int 
             p[k] *= inv;
             pick[k] = lane + k * WARP < n_expert ? p[k] : -INFINITY;
         }
+        // Guard non-finite router scores (issue #6/#8): keep every valid expert above -INFINITY so the pick never
+        // ends with at == n_expert (an out-of-range id corrupts the host expert table -> CUDA context loss).
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int e = lane + k * WARP;
+            if (e < n_expert && !(pick[k] > -INFINITY)) {
+                pick[k] = -FLT_MAX;
+                p[k] = 0.0f;
+            }
+        }
         float wsum = 0.0f, mine = 0.0f;
         int my_id = 0;
         for (int j = 0; j < n_used; ++j) {
@@ -5278,11 +5307,13 @@ route_and_group_sm75_kernel(const float* __restrict__ logits, int n_expert, int 
                 const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
                 if (b > best || (b == best && a < at)) best = b, at = a;
             }
+            if (at >= n_expert) at = j < n_expert ? j : 0;
             float pw = 0.0f;
 #pragma unroll
             for (int k = 0; k < 8; ++k)
                 if (lane + k * WARP == at) pw = p[k], pick[k] = -INFINITY;
             pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+            if (!isfinite(pw)) pw = 0.0f;
             wsum += pw;
             if (lane == j) mine = pw, my_id = at;
         }
@@ -5400,6 +5431,16 @@ route_and_group_lpt_sm75_kernel(const float* __restrict__ logits, int n_expert, 
             p[k] *= inv;
             pick[k] = lane + k * WARP < n_expert ? p[k] : -INFINITY;
         }
+        // Guard non-finite router scores (issue #6/#8): keep every valid expert above -INFINITY so the pick never
+        // ends with at == n_expert (an out-of-range id corrupts the host expert table -> CUDA context loss).
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int e = lane + k * WARP;
+            if (e < n_expert && !(pick[k] > -INFINITY)) {
+                pick[k] = -FLT_MAX;
+                p[k] = 0.0f;
+            }
+        }
         float wsum = 0.0f, mine = 0.0f;
         int my_id = 0;
         for (int j = 0; j < n_used; ++j) {
@@ -5414,11 +5455,13 @@ route_and_group_lpt_sm75_kernel(const float* __restrict__ logits, int n_expert, 
                 const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
                 if (b > best || (b == best && a < at)) best = b, at = a;
             }
+            if (at >= n_expert) at = j < n_expert ? j : 0;
             float pw = 0.0f;
 #pragma unroll
             for (int k = 0; k < 8; ++k)
                 if (lane + k * WARP == at) pw = p[k], pick[k] = -INFINITY;
             pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+            if (!isfinite(pw)) pw = 0.0f;
             wsum += pw;
             if (lane == j) mine = pw, my_id = at;
         }
@@ -5552,6 +5595,16 @@ route_and_group_lpt_v05_sm75_kernel(const float* __restrict__ logits, int n_expe
             p[k] *= inv;
             pick[k] = lane + k * WARP < n_expert ? p[k] : -INFINITY;
         }
+        // Guard non-finite router scores (issue #6/#8): keep every valid expert above -INFINITY so the pick never
+        // ends with at == n_expert (an out-of-range id corrupts the host expert table -> CUDA context loss).
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int e = lane + k * WARP;
+            if (e < n_expert && !(pick[k] > -INFINITY)) {
+                pick[k] = -FLT_MAX;
+                p[k] = 0.0f;
+            }
+        }
         float wsum = 0.0f, mine = 0.0f;
         int my_id = 0;
         for (int j = 0; j < n_used; ++j) {
@@ -5566,11 +5619,13 @@ route_and_group_lpt_v05_sm75_kernel(const float* __restrict__ logits, int n_expe
                 const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
                 if (b > best || (b == best && a < at)) best = b, at = a;
             }
+            if (at >= n_expert) at = j < n_expert ? j : 0;
             float pw = 0.0f;
 #pragma unroll
             for (int k = 0; k < 8; ++k)
                 if (lane + k * WARP == at) pw = p[k], pick[k] = -INFINITY;
             pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+            if (!isfinite(pw)) pw = 0.0f;
             wsum += pw;
             if (lane == j) mine = pw, my_id = at;
         }
@@ -7032,15 +7087,28 @@ static bool gdn_mma_step_impl(float* qkv, float* alpha, float* beta, const float
                 out, z, o_norm, reinterpret_cast<__half*>(out_f16), norm_eps, z_row_stride, n_head, total_heads);
         }
     } else if (out_f16 && (dim % 2) == 0) {
-        gdn_out_kernel<SIGMOID, false, true><<<rows * n_head, dim, 0, cs(stream)>>>(
-            out, z, o_norm, dim, norm_eps, nullptr, write_fp32_out, z_row_stride, n_head,
-            reinterpret_cast<__half*>(out_f16));
+        if (qkv_gate_is_f16)
+            gdn_out_kernel<SIGMOID, false, true, true><<<rows * n_head, dim, 0, cs(stream)>>>(
+                out, z, o_norm, dim, norm_eps, nullptr, write_fp32_out, z_row_stride, n_head,
+                reinterpret_cast<__half*>(out_f16));
+        else
+            gdn_out_kernel<SIGMOID, false, true, false><<<rows * n_head, dim, 0, cs(stream)>>>(
+                out, z, o_norm, dim, norm_eps, nullptr, write_fp32_out, z_row_stride, n_head,
+                reinterpret_cast<__half*>(out_f16));
     } else if (out_i8m && (dim % 32) == 0) {
-        gdn_out_kernel<SIGMOID, true, false><<<rows * n_head, dim, 0, cs(stream)>>>(
-            out, z, o_norm, dim, norm_eps, out_i8m, write_fp32_out, z_row_stride, n_head, nullptr);
+        if (qkv_gate_is_f16)
+            gdn_out_kernel<SIGMOID, true, false, true><<<rows * n_head, dim, 0, cs(stream)>>>(
+                out, z, o_norm, dim, norm_eps, out_i8m, write_fp32_out, z_row_stride, n_head, nullptr);
+        else
+            gdn_out_kernel<SIGMOID, true, false, false><<<rows * n_head, dim, 0, cs(stream)>>>(
+                out, z, o_norm, dim, norm_eps, out_i8m, write_fp32_out, z_row_stride, n_head, nullptr);
     } else {
-        gdn_out_kernel<SIGMOID, false, false><<<rows * n_head, dim, 0, cs(stream)>>>(
-            out, z, o_norm, dim, norm_eps, nullptr, true, z_row_stride, n_head, nullptr);
+        if (qkv_gate_is_f16)
+            gdn_out_kernel<SIGMOID, false, false, true><<<rows * n_head, dim, 0, cs(stream)>>>(
+                out, z, o_norm, dim, norm_eps, nullptr, true, z_row_stride, n_head, nullptr);
+        else
+            gdn_out_kernel<SIGMOID, false, false, false><<<rows * n_head, dim, 0, cs(stream)>>>(
+                out, z, o_norm, dim, norm_eps, nullptr, true, z_row_stride, n_head, nullptr);
     }
     return true;
 }

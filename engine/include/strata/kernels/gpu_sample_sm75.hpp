@@ -12,7 +12,7 @@ namespace strata::kernels {
 /// Stores top-S (S <= 64) real target vocabulary IDs and normalized probabilities q(x) summing to 1.0,
 /// plus the sampled draft token `draft_id` and its probability `draft_prob = q(draft_id)`.
 constexpr int kSpecMaxCand      = 64;
-constexpr int kSpecMaxSlots     = 8;
+constexpr int kSpecMaxSlots     = 16;  // 2 pipeline lanes x 8 rows
 constexpr int kGpuSampleMaxPen  = 4096;
 
 struct DraftDistSlot {
@@ -67,7 +67,8 @@ struct GpuSampleState {
     int32_t*             d_pen_cnt     = nullptr;  // [2048] legacy non-graph path
     int32_t*             h_pen_ids     = nullptr;  // mapped pinned [kGpuSampleMaxPen] (0 B VRAM)
     int32_t*             h_pen_cnt     = nullptr;  // mapped pinned [kGpuSampleMaxPen] (0 B VRAM)
-    DraftDistSlot*       d_draft_slots = nullptr;  // [kSpecMaxSlots] (~4.3 KiB)
+    DraftDistSlot*       d_draft_slots = nullptr;  // [kSpecMaxSlots] (~8.6 KiB)
+    int                  draft_slot_base = 0;     // select kernel reads d_draft_slots[draft_slot_base + row]
     DraftSpecParams*     d_draft_spec  = nullptr;  // [1] (24 B)
     DraftSpecParams*     h_draft_spec  = nullptr;  // pinned [1] (24 B)
     GpuSampleExecParams* d_exec_params = nullptr;  // [1] (160 B)
@@ -88,6 +89,7 @@ struct GpuSampleParams {
     int32_t win_drop[7]   = {-1, -1, -1, -1, -1, -1, -1};
     const DraftDistSlot* draft_slots = nullptr;
     int   n_draft_slots   = 0;
+    int   draft_slot_base = 0;   // pipeline lane's region in d_draft_slots (0 or 8)
     const int32_t* pen_ids = nullptr;
     const int32_t* pen_cnt = nullptr;
     int   n_pen           = 0;

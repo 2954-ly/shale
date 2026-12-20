@@ -35,7 +35,7 @@ constexpr int kStageRows = 32;
 // of more than two calls keeps those rows in pinned host memory, 64 KiB a token for GLM and DeepSeek V4 Flash and 8
 // for Qwen3.6: this much is 32,768 tokens of GLM's and DeepSeek's.  At 512 MiB DeepSeek V4 Flash UD-IQ2_XXS on a
 // 5090 (7,900 of its 11,008 experts outside VRAM, 56 GiB) copied them three times for 18,000 tokens.
-constexpr size_t kReadBytes = size_t(2048) << 20;
+constexpr size_t kReadBytes = size_t(4096) << 20;
 constexpr size_t kChunkBytes = size_t(64) << 20;   // one upload, and each of the two pinned buffers
 // Zero bytes behind every matrix the batched kernels may multiply (Mmq::fits): they read up to a step of 256
 // columns past a row that ends inside one, which is at most 7 blocks of 34 bytes.

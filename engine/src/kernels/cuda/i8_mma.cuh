@@ -194,6 +194,29 @@ struct I8mSmem {
 // Turing (sm_75) has the int8 MMA only as m8n8k16: an m16n8k32 is four of them and an m16n8k16 two, on the same
 // operand registers (a0 / a1 the fragment's rows g and g + 8, a2 / a3 its next 16 values; b0 / b1 likewise).  The
 // sums are integers, so they are the same as Ampere's to the bit.
+// int -> float for the k128 multiply loop.  Turing's I2F is a quarter-rate instruction (16.7 lane-ops/cycle/SM
+// against 80.5 for FFMA, measured), and every IMMA result of the loop needs one: the loop was issue-bound on I2F.
+// An IMMA result of a k32 step is at most 32 * 127 * 127 = 516,128 (under 2^22), so the magic-number form
+// __int_as_float(v + 0x4B400000) - 12582912.0f is exact (the add lands v in the mantissa of 1.5 * 2^23, the
+// subtraction is exact by Sterbenz: the difference is v, an integer below 2^22).  IADD3 + FADD run on the
+// full-rate ALU/FP pipes instead of the quarter-rate I2F pipe.
+__device__ __forceinline__ float i8m_i2f(int v) {
+    return __int_as_float(v + 0x4B400000) - 12582912.0f;
+}
+// The same conversion when the accumulator already holds v + 0x4B400000: the bias is folded into the MMA's C
+// operand, where it is free, so the integer add disappears.  Bitwise identical to i8m_i2f(v) (the MMA adds the
+// bias in int32, exactly as the add did; +-32K cannot carry out of the mantissa's low bit).
+__device__ __forceinline__ float i8m_i2f_bias(int v) {
+    return __int_as_float(v) - 12582912.0f;
+}
+__device__ __forceinline__ void i8m_mma8_bias(int& c0, int& c1, uint32_t a, uint32_t b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    const int M = 0x4B400000;
+    asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
+        : "=r"(c0), "=r"(c1)
+        : "r"(a), "r"(b), "r"(M), "r"(M));
+#endif
+}
 __device__ __forceinline__ void i8m_mma8(int& c0, int& c1, uint32_t a, uint32_t b) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
@@ -211,6 +234,17 @@ __device__ __forceinline__ void i8m_mma32(int (&c)[4], uint32_t a0, uint32_t a1,
     i8m_mma8(c[0], c[1], a2, b1);
     i8m_mma8(c[2], c[3], a1, b0);
     i8m_mma8(c[2], c[3], a3, b1);
+#endif
+}
+__device__ __forceinline__ void i8m_mma32_bias(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800
+    i8m_mma8_bias(c[0], c[1], a0, b0);
+    i8m_mma8(c[0], c[1], a2, b1);
+    i8m_mma8_bias(c[2], c[3], a1, b0);
+    i8m_mma8(c[2], c[3], a3, b1);
+#else
+    c[0] = c[1] = c[2] = c[3] = 0x4B400000;
+    i8m_mma32(c, a0, a1, a2, a3, b0, b1);
 #endif
 }
 __device__ __forceinline__ void i8m_mma16(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t b0) {
@@ -410,6 +444,41 @@ __device__ __forceinline__ void i8m_iq4xs_load(I8P row, int S, int ib, uint32_t 
     for (int k = 0; k < 4; ++k) r[k] = i8_ldw(b + 8 + 16 * ib + 4 * k);
     r[4] = i8_ldw(b);
     r[5] = i8_ldw(b + 4);
+}
+
+// Vector forms of the loaders above for the k128 kernel: the same words, read with the widest load the block layout
+// allows.  Q4_K (144 B: 9 x 16 B) and Q5_K (176 B: 11 x 16 B) have a 16-byte scale header, a 32-byte qh run and 32-byte
+// code runs at 16-byte offsets, so a sub-block is 5 (Q5_K) or 3 (Q4_K) 16-byte loads instead of 20 / 12 4-byte ones;
+// IQ4_XS (136 B) has 8-byte code and header runs, 3 8-byte loads instead of 6.  The callers check the alignment first
+// (blob 16-byte and row_bytes a multiple of 16 for the K-quants; blob 8-byte for IQ4_XS) and fall back to i8_load /
+// i8m_iq4xs_load otherwise.
+template <int T>
+__device__ __forceinline__ void i8m_kq_load_vec(I8P row, int S, int ib, uint32_t (&r)[I8NR<T>]) {
+    if constexpr (T == 12 || T == 13) {
+        constexpr uint32_t BB = T == 12 ? 144 : 176, QS = T == 12 ? 16 : 48;
+        I8P const b = row + (size_t) S * BB;
+        const uint4 h = *reinterpret_cast<const uint4*>(b);   // d, dmin, 12 scale bytes
+        r[8] = h.x; r[9] = h.y; r[10] = h.z; r[11] = h.w;
+        if constexpr (T == 13) {
+            const uint4 q0 = *reinterpret_cast<const uint4*>(b + 16);
+            const uint4 q1 = *reinterpret_cast<const uint4*>(b + 32);
+            r[12] = q0.x; r[13] = q0.y; r[14] = q0.z; r[15] = q0.w;
+            r[16] = q1.x; r[17] = q1.y; r[18] = q1.z; r[19] = q1.w;
+        }
+        I8P const q = b + QS + 32 * (ib >> 1);   // the 32 code bytes of the sub-block pair
+        const uint4 c0 = *reinterpret_cast<const uint4*>(q);
+        const uint4 c1 = *reinterpret_cast<const uint4*>(q + 16);
+        r[0] = c0.x; r[1] = c0.y; r[2] = c0.z; r[3] = c0.w;
+        r[4] = c1.x; r[5] = c1.y; r[6] = c1.z; r[7] = c1.w;
+    }
+}
+__device__ __forceinline__ void i8m_iq4xs_load_vec(I8P row, int S, int ib, uint32_t (&r)[6]) {
+    I8P const b = row + (size_t) S * 136;
+    const uint2 c0 = *reinterpret_cast<const uint2*>(b + 8 + 16 * ib);
+    const uint2 c1 = *reinterpret_cast<const uint2*>(b + 8 + 16 * ib + 8);
+    const uint2 h  = *reinterpret_cast<const uint2*>(b);
+    r[0] = c0.x; r[1] = c0.y; r[2] = c1.x; r[3] = c1.y;
+    r[4] = h.x;  r[5] = h.y;
 }
 
 // Q3_K (block_q3_K, 110 bytes: hmask 32, qs 64, 12 scale bytes, d), sub-block ib (0..7) of super-block sb of the row:
@@ -1457,10 +1526,10 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR, SM75_COMPACT)) i8m_kern
                             int c[4] = {0, 0, 0, 0};
                             i8m_mma16(c, A[h >> 1][a][2 * (h & 1)], A[h >> 1][a][2 * (h & 1) + 1], B[h]);
                             const float xa = x0[h >> 1], xb = x1[h >> 1];
-                            acc[a][n][0] = fmaf((float) c[0], w0[h][a] * xa, acc[a][n][0]);
-                            acc[a][n][1] = fmaf((float) c[1], w0[h][a] * xb, acc[a][n][1]);
-                            acc[a][n][2] = fmaf((float) c[2], w1[h][a] * xa, acc[a][n][2]);
-                            acc[a][n][3] = fmaf((float) c[3], w1[h][a] * xb, acc[a][n][3]);
+                            acc[a][n][0] = fmaf(i8m_i2f(c[0]), w0[h][a] * xa, acc[a][n][0]);
+                            acc[a][n][1] = fmaf(i8m_i2f(c[1]), w0[h][a] * xb, acc[a][n][1]);
+                            acc[a][n][2] = fmaf(i8m_i2f(c[2]), w1[h][a] * xa, acc[a][n][2]);
+                            acc[a][n][3] = fmaf(i8m_i2f(c[3]), w1[h][a] * xb, acc[a][n][3]);
                             if constexpr (MIN16) {
                                 acc[a][n][0] = fmaf(m0[h][a], sm16.x, acc[a][n][0]);
                                 acc[a][n][1] = fmaf(m0[h][a], sm16.y, acc[a][n][1]);
@@ -1664,21 +1733,33 @@ int i8m_m2a_mask() {
 // Single-kb multiply() with ldmatrix.x2 for B + SMEM s_from cuts peak live registers by ~20 regs -> STACK=0, LDL=0, STL=0
 // across all NJ=8/NJ=4/NJ=2 types while preserving exact 0-ULP accumulation order and 2-3 CTAs/SM on sm_75!
 //
-// STRATA_PF_I8M_K128 bitmask (default 61 = bit0|bit2|bit3|bit4|bit5; set =0 to revert to K_STAGE=256 i8m_kernel):
+// STRATA_PF_I8M_K128 bitmask (default 125 = bit0|bit2|bit3|bit4|bit5|bit6; set =0 to revert to K_STAGE=256 i8m_kernel):
 //   bit 0 (1):  Dense K-quants SOA=3 & generic AoS SOA=0 (Q4_K/Q5_K/Q6_K/IQ4_XS, NJ=8)
 //   bit 1 (2):  Dense Q8_0 big-N (opt-in; off by default as K256 already saturates 68 SMs)
 //   bit 2 (4):  MoE IQ3/IQ2 NJ=8 SOA=1/2 (IQ3_S/IQ3_XXS/IQ2_XXS) + compact task table
 //   bit 3 (8):  Dense Q8_0 SOA=4 small-N wave-tail breaker (n_mats==1 && n_out<=512 -> NJ=4 MT=64, 18.8 KiB SMEM)
 //   bit 4 (16): MoE IQ2_XS/IQ2_S NJ=8 SOA=1/2 (T=17/22, GW=0 -> 31,552 B <= 32 KiB, 2 CTAs/SM)
 //   bit 5 (32): MoE small-expert NJ=2 SOA=1/2 (T=16/17/18/21/22 -> 17.1-18.1 KiB with s_sg in SMEM, 3 CTAs/SM)
+//   bit 6 (64): MoE AoS K-quants SOA=0 (T=12 Q4_K / T=13 Q5_K / T=23 IQ4_XS) NJ=4 (2 CTAs/SM) & NJ=2 (3-4 CTAs/SM);
+//               NJ=8 keeps using bit 0.  STRATA_PF_I8M_K128_MOE=0 turns K128 off for these MoE types (all NJ).
 int i8m_k128_mask() {
     static const int mask = [] {
         const char* v = std::getenv("STRATA_PF_I8M_K128");
-        if (v == nullptr || v[0] == '\0') return 61;
+        if (v == nullptr || v[0] == '\0') return 125;
         const int x = std::atoi(v);
         return x <= 0 ? 0 : x;
     }();
     return mask;
+}
+
+// MoE AoS K-quants (T=12/13/23, SOA_MODE=0): on by default; =0 restores the K_STAGE=256 i8m_kernel for them
+// (their grouping is mat_bytes != 0 or at != nullptr; a dense single matrix has both 0/null and keeps K128 nj=8).
+bool i8m_k128_moe_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PF_I8M_K128_MOE");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
 }
 
 // Shale v0.4 M12 bitmask (default 15):
@@ -1708,6 +1789,13 @@ struct I8mSmem128 {
     static constexpr bool TWO = i8m_two(T);
     static constexpr bool MN  = i8_min_type(T);
     static constexpr bool PK  = MN && !TWO;
+    // T=12/13/23 read their row map (`from`) straight from global memory (a few L1-cached ints per fetch) instead of
+    // staging the MT ints in shared memory: saves the staging sync and MT*4 B (T=12/13 NJ=8 31,808 -> 31,296 B;
+    // T=23 NJ=8 28,224 -> 27,712 B; NJ=4 21,312 -> 21,056 / 18,752 -> 18,496; NJ=2 16,064 -> 15,936 / 14,016 ->
+    // 13,888).  Occupancy on sm_75 is unchanged (cudaOccupancyMaxActiveBlocksPerMultiprocessor: NJ=8 was already 2
+    // CTAs/SM at 31,808 B on a 64 KiB/SM part; the +1,024 B/block figure in per_sm() is conservative), so this only
+    // buys SMEM headroom under the 32 KiB static_assert and removes a barrier.
+    static constexpr bool kFromGlobal = (T == 12 || T == 13 || T == 23);
     // Bank-conflict-free LDS strides for 4 sub-blocks/stage (PK uses 10 = 8B aligned for float2 & 0-conflict across g=0..7)
     static constexpr int LDS    = TWO ? 9 : (PK ? 10 : 4);
     static constexpr int XQ     = MN ? 4 : 2;
@@ -1718,7 +1806,7 @@ struct I8mSmem128 {
     static constexpr int o_ws   = o_x + MT * LD;
     static constexpr int o_xq   = ((o_ws + WR * LDS) + 3) / 4 * 4;
     static constexpr int o_from = o_xq + 4 * XSTR;
-    static constexpr int total  = o_from + MT;
+    static constexpr int total  = kFromGlobal ? o_from : o_from + MT;
     static constexpr size_t bytes = (size_t) total * 4;
 };
 
@@ -1730,7 +1818,7 @@ i8m_k128_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_byte
                 const float* __restrict__ XS, const int32_t* __restrict__ bounds, int ch_per_e,
                 const int32_t* __restrict__ ids, const int32_t* __restrict__ from,
                 const long long* __restrict__ at, float* __restrict__ Y, long long ldy,
-                const uint32_t* __restrict__ tasks = nullptr) {
+                const uint32_t* __restrict__ tasks = nullptr, int swap_grid = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     using SM = I8mSmem128<T, NJ, SMEM_BIG_GRID>;
     static_assert(SM::bytes <= 32768, "I8mSmem128 must fit <= 32 KiB for 2 CTAs/SM on sm_75");
@@ -1759,23 +1847,29 @@ i8m_k128_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_byte
     uint32_t* const s_x    = smem + SM::o_x;
     float* const    s_ws   = (float*) (smem + SM::o_ws);
     float* const    s_xq   = (float*) (smem + SM::o_xq);
-    int* const      s_from = (int*) (smem + SM::o_from);
+    int* const      s_from = (int*) (smem + SM::o_from);   // only when !SM::kFromGlobal (T=12/13/23 read from[] directly)
+    (void) s_from;
 
+    // Dense single matrices can swap the grid axes (STRATA_I8M_SWAP_GRID): the token chunks become the fast
+    // axis, so the CTAs of one wave share the same 64-row weight tiles in L2 instead of streaming the whole matrix
+    // once per token chunk.  MoE launches (tasks / at / mat_bytes) keep the original order.
+    const int gy = swap_grid ? (int) blockIdx.x : (int) blockIdx.y;
+    const int gx = swap_grid ? (int) blockIdx.y : (int) blockIdx.x;
     int e, ch;
     if (tasks) {
-        if (blockIdx.y >= tasks[0]) return;
-        const uint32_t tk = tasks[1 + blockIdx.y];
+        if (gy >= tasks[0]) return;
+        const uint32_t tk = tasks[1 + gy];
         e  = (int) (tk >> 14);
         ch = (int) (tk & 0x3fffu);
     } else {
-        e  = blockIdx.y / ch_per_e;
-        ch = blockIdx.y % ch_per_e;
+        e  = gy / ch_per_e;
+        ch = gy % ch_per_e;
     }
     const int c0 = bounds[e] + ch * MT;
     const int r1 = bounds[e + 1];
     if (c0 >= r1) return;
     const int ntok = min(MT, r1 - c0);
-    const int n0   = blockIdx.x * WR;
+    const int n0   = gx * WR;
     const int tid  = threadIdx.x;
     const uint8_t* const mat = W + (at ? (size_t) at[e] : (size_t) e * mat_bytes);
 
@@ -1796,8 +1890,10 @@ i8m_k128_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_byte
         }
         *(uint2*) (s_sg + 2 * b) = make_uint2(mlo, mhi);
     }
-    if (from && tid < MT) {
-        s_from[tid] = (tid < ntok) ? from[c0 + tid] : 0;
+    if constexpr (!SM::kFromGlobal) {
+        if (from && tid < MT) {
+            s_from[tid] = (tid < ntok) ? from[c0 + tid] : 0;
+        }
     }
 
     uint32_t kv[4] = {0, 0, 0, 0};
@@ -1813,6 +1909,9 @@ i8m_k128_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_byte
     const bool w_in = (n0 + wr) < n_out;
     I8P const blob = I8_GPTR(mat + (size_t) n0 * row_bytes);
     const uint32_t row_off = (uint32_t) ((size_t) wr * row_bytes);
+    // the k128 vector loaders need the matrix base and the row stride aligned to their load width (see i8m_kq_load_vec)
+    const bool kq_vec = ((uintptr_t) blob & 15u) == 0u && (row_bytes & 15u) == 0u;
+    const bool iq_vec = ((uintptr_t) blob & 7u) == 0u;
 
     // Warp tensor-core geometry: NA=2, RG=2, CG=4
     const int warp = tid >> 5;
@@ -1857,7 +1956,11 @@ i8m_k128_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_byte
             } else if constexpr (T == 14) {
                 i8m_q6k_load(blob + row_off, S_, ib, wraw);
             } else if constexpr (T == 23) {
-                i8m_iq4xs_load(blob + row_off, S_, ib, wraw);
+                if (iq_vec) i8m_iq4xs_load_vec(blob + row_off, S_, ib, wraw);
+                else i8m_iq4xs_load(blob + row_off, S_, ib, wraw);
+            } else if constexpr (T == 12 || T == 13) {
+                if (kq_vec) i8m_kq_load_vec<T>(blob + row_off, S_, ib, wraw);
+                else i8_load<T>(blob, i8_offs<T>(row_off, ib & 3), 2 * S_ + (ib >> 2), wraw);
             } else {
                 i8_load<T>(blob, i8_offs<T>(row_off, ib & 3), 2 * S_ + (ib >> 2), wraw);
             }
@@ -1867,7 +1970,9 @@ i8m_k128_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_byte
         for (int n = 0; n < NX; ++n) {
             const int tok = 32 * n + xr0;
             if (tok < ntok) {
-                const int rx = from ? s_from[tok] : (c0 + tok);
+                int rx;
+                if constexpr (SM::kFromGlobal) rx = from ? from[c0 + tok] : (c0 + tok);
+                else rx = from ? s_from[tok] : (c0 + tok);
                 xr[n] = *(const uint4*) (X + (size_t) rx * (size_t) K + x_k_off);
             } else {
                 xr[n] = make_uint4(0u, 0u, 0u, 0u);
@@ -1878,7 +1983,9 @@ i8m_k128_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_byte
         for (int c = 0; c < NSC; ++c) {
             const int tok = (tid + c * NT) >> 2;
             if (tok < ntok) {
-                const int rs = from ? s_from[tok] : (c0 + tok);
+                int rs;
+                if constexpr (SM::kFromGlobal) rs = from ? from[c0 + tok] : (c0 + tok);
+                else rs = from ? s_from[tok] : (c0 + tok);
                 const size_t at_s = (size_t) rs * (size_t) kb_x_stride + s_k_off;
                 xdr[c] = XD[at_s];
                 if constexpr (HAS_MIN) xsr[c] = XS[at_s];
@@ -2021,12 +2128,12 @@ i8m_k128_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_byte
                     scales(kb, j0, x0, x1, s0, s1);
 #pragma unroll
                     for (int a = 0; a < NA; ++a) {
-                        int c[4] = {0, 0, 0, 0};
-                        i8m_mma32(c, A[a][0], A[a][1], A[a][2], A[a][3], B[0], B[1]);
-                        acc[a][n][0] = fmaf((float) c[0], w0[a] * x0, acc[a][n][0]);
-                        acc[a][n][1] = fmaf((float) c[1], w0[a] * x1, acc[a][n][1]);
-                        acc[a][n][2] = fmaf((float) c[2], w1[a] * x0, acc[a][n][2]);
-                        acc[a][n][3] = fmaf((float) c[3], w1[a] * x1, acc[a][n][3]);
+                        int c[4];
+                        i8m_mma32_bias(c, A[a][0], A[a][1], A[a][2], A[a][3], B[0], B[1]);
+                        acc[a][n][0] = fmaf(i8m_i2f_bias(c[0]), w0[a] * x0, acc[a][n][0]);
+                        acc[a][n][1] = fmaf(i8m_i2f_bias(c[1]), w0[a] * x1, acc[a][n][1]);
+                        acc[a][n][2] = fmaf(i8m_i2f_bias(c[2]), w1[a] * x0, acc[a][n][2]);
+                        acc[a][n][3] = fmaf(i8m_i2f_bias(c[3]), w1[a] * x1, acc[a][n][3]);
                         if constexpr (HAS_MIN) {
                             acc[a][n][0] = fmaf(m0[a], s0, acc[a][n][0]);
                             acc[a][n][1] = fmaf(m0[a], s1, acc[a][n][1]);
@@ -2040,7 +2147,9 @@ i8m_k128_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_byte
     };
 
     const int hstages = K >> 7;
-    if (from) __syncthreads();
+    if constexpr (!SM::kFromGlobal) {
+        if (from) __syncthreads();
+    }
     fetch(0);
     for (int hs = 0; hs < hstages; ++hs) {
         __syncthreads();
@@ -2142,7 +2251,7 @@ template <int T, int NJ, int SOA_MODE, bool SMEM_BIG_GRID = false, bool OUT_F16 
 bool i8m_k128_launch(int dev, dim3 grid, cudaStream_t s, const uint8_t* W, size_t mat_bytes, size_t row_bytes,
                      int n_out, int K, const uint8_t* X, const float* XD, const float* XS, const int32_t* bounds,
                      int ch, const int32_t* ids, const int32_t* from, const long long* at, float* Y, long long ldy,
-                     const uint32_t* tasks = nullptr) {
+                     const uint32_t* tasks = nullptr, int swap_grid = 0) {
     constexpr size_t bytes = I8mSmem128<T, NJ, SMEM_BIG_GRID>::bytes;
     static bool attr[64];
     if (!attr[dev]) {
@@ -2151,7 +2260,7 @@ bool i8m_k128_launch(int dev, dim3 grid, cudaStream_t s, const uint8_t* W, size_
         attr[dev] = true;
     }
     i8m_k128_kernel<T, NJ, SOA_MODE, SMEM_BIG_GRID, OUT_F16><<<grid, 256, bytes, s>>>(W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, ch,
-                                                                                      ids, from, at, Y, ldy, tasks);
+                                                                                      ids, from, at, Y, ldy, tasks, swap_grid);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -2254,21 +2363,49 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
                 }
             }
             if (kgy > 65535) return false;
-            const dim3 kgrid((unsigned) ((n_out + 63) / 64), (unsigned) kgy);
+            // Dense single matrices (a plain mul(): no per-expert at, no slot stride, one matrix) may swap the grid
+            // axes so the token chunks are the fast axis and the weight tiles are reused in L2 within a wave.
+            // STRATA_I8M_SWAP_GRID: 0 off (default), 1 only when n_out >= 4096 (the big projections), 2 all dense.
+            static const int swap_mode = [] {
+                const char* v = std::getenv("STRATA_I8M_SWAP_GRID");
+                return (v == nullptr || v[0] == '\0') ? 0 : std::atoi(v);
+            }();
+            const bool dense_single = n_mats == 1 && at == nullptr && mat_bytes == 0 && ktasks == nullptr;
+            const bool swap = swap_mode != 0 && dense_single && (swap_mode >= 2 || n_out >= 4096);
+            const dim3 kgrid(swap ? (unsigned) kgy : (unsigned) ((n_out + 63) / 64),
+                             swap ? (unsigned) ((n_out + 63) / 64) : (unsigned) kgy);
             return i8m_k128_launch<T, KNJ, SOA_MODE, KBG, KF16>(dev, kgrid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS,
-                                                                bounds, (int) kch, ids, from, at, Y, ldy, ktasks);
+                                                                bounds, (int) kch, ids, from, at, Y, ldy, ktasks,
+                                                                swap ? 1 : 0);
         };
         auto launch_moe_k128 = [&](auto nj_tag, auto bg_tag) -> bool {
             return out_f16 ? launch_k128_with_tasks(nj_tag, bg_tag, std::true_type{})
                            : launch_k128_with_tasks(nj_tag, bg_tag, std::false_type{});
         };
-        constexpr bool kK128DenseK = (SOA_MODE == 3 || SOA_MODE == 0) && (T == 12 || T == 13 || T == 14 || T == 23);
+        // T=12/13/23 (Q4_K/Q5_K/IQ4_XS) in generic AoS mode: a grouped (MoE) launch has mat_bytes != 0 (runs/staged)
+        // or at != nullptr (by_at); a dense single matrix has both 0/null.  MoE gains NJ=4 and NJ=2 through bit 6 and
+        // keeps NJ=8 through bit 0; STRATA_PF_I8M_K128_MOE=0 turns all three off for grouped launches (K256 again).
+        constexpr bool kK128MoeK   = (SOA_MODE == 0) && (T == 12 || T == 13 || T == 23);
+        constexpr bool kK128DenseK = ((SOA_MODE == 3) && (T == 12 || T == 13 || T == 14 || T == 23)) ||
+                                     ((SOA_MODE == 0) && T == 14);
         constexpr bool kK128Q8     = (SOA_MODE == 4 || SOA_MODE == 0) && T == 8;
         constexpr bool kK128Moe8   = (SOA_MODE == 1 || SOA_MODE == 2) && (T == 16 || T == 18 || T == 21);
         constexpr bool kK128MoeGG  = (SOA_MODE == 1 || SOA_MODE == 2) && (T == 17 || T == 22);
-        constexpr bool kK128Iq1m   = (SOA_MODE == 0) && (T == 29);
+        constexpr bool kK128Iq1m   = (SOA_MODE == 0) && T == 29;
         if constexpr (kK128DenseK) {
             if (!out_f16 && nj == 8 && (k128 & 1) && launch_k128_with_tasks(std::integral_constant<int, 8>{}, std::false_type{}, std::false_type{})) return true;
+        } else if constexpr (kK128MoeK) {
+            const bool grouped = mat_bytes != 0 || at != nullptr;
+            const bool moe_on = !grouped || i8m_k128_moe_on();
+            // FP16 output (M14 bit0/bit1, soa_mode bit3): the K128 epilogue's coalesced half store was never wired
+            // for the T=12/13/23 AoS loads; with it, MoE gu_/dx_ are written and read as halves (gate_up 67 -> 33.5 MB,
+            // dx 134 -> 67 MB per 2,048-token batch, and moe_sum reads halves).  It implies K128; STRATA_PF_M14_OPT=0
+            // turns it off.
+            if (out_f16 || moe_on) {
+                if (nj == 8 && (out_f16 || (k128 & 1)) && launch_moe_k128(std::integral_constant<int, 8>{}, std::false_type{})) return true;
+                if (nj == 4 && (out_f16 || (k128 & 64)) && launch_moe_k128(std::integral_constant<int, 4>{}, std::false_type{})) return true;
+                if (nj == 2 && (out_f16 || (k128 & 64)) && launch_moe_k128(std::integral_constant<int, 2>{}, std::false_type{})) return true;
+            }
         } else if constexpr (kK128Q8) {
             if (!out_f16 && nj == 8 && (k128 & 8) && n_mats == 1 && n_out <= 512 && max_rows >= 256) {
                 if (launch_k128_with_tasks(std::integral_constant<int, 4>{}, std::false_type{}, std::false_type{})) return true;
