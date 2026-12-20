@@ -54,8 +54,13 @@ protected:
     void on_reset() override;
     void set_df2_active(bool on) override;
     bool has_dflash2() const override { return df2_ != nullptr; }
+    bool output_is_sliced_at_runtime() const override {
+        return (has_dflash2() && !df2_->uses_own_head()) ||
+               (!draft_head_q4_ && draft_ && opt_.window > 1 && !draft_head_.p && draft_rows() < n_vocab_);
+    }
     bool supports_spec_reject() const override {
-        return mtp_head_q4_ != nullptr && mtp_head_split22_ && gpu_sample_.ready && kernels::spec_reject_enabled();
+        return gpu_sample_.ready && kernels::spec_reject_enabled() &&
+               ((df2_ != nullptr && df2_active_) || (mtp_head_q4_ != nullptr && mtp_head_split22_));
     }
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;
@@ -66,6 +71,7 @@ protected:
     void on_before_capture() override;
     void on_end_capture() override;
     void on_graph_launch() override;
+    void on_loaded() override;
     bool has_output_norm() const override { return false; }
     int draft_h_floats() const override { return hc_dim_; }
     bool draft_h_from_residual() const override { return true; }
@@ -125,6 +131,7 @@ protected:
     void block_rows(int64_t pos, int n) override;
     int head_key(int il, int n) const override;
     bool batch_heads() const override { return true; }
+    bool reads_by_layer() const override { return false; }
     bool rows_snaps() const override { return true; }
     int64_t turn(int64_t row) const override;
     void shift_rows(ptrdiff_t by) override;
@@ -173,7 +180,8 @@ private:
         Dev wq, wk, wv, q_norm, k_norm;
         Dev idx_q_proj, idx_k_proj, idx_q_norm, idx_k_norm;
         float* idx_raw_ring = nullptr;   ///< seq_alloc: 32 * idx_dim floats
-        void*  idx_pool = nullptr;       ///< kv_alloc/seq_alloc: idx_dim (FP16 if idx_pool_f16_ else FP32) per idx_block rows
+        void*  idx_pool = nullptr;       ///< kv_alloc/seq_alloc: INT8 codes (128 B/blk), FP16 (256 B/blk), or FP32 (512 B/blk)
+        uint16_t* idx_pool_s = nullptr;  ///< Wave C1: FP16 per-block scale plane (2 B/blk) when idx_pool_i8_ is enabled
         uint16_t* keys = nullptr;
         uint16_t* vals = nullptr;
         int8_t*   k_codes = nullptr;
@@ -221,6 +229,10 @@ private:
         return r > 0 ? (r < kKvStageRows ? r : kKvStageRows) : 0;
     }
     bool codes_read() const { return opt_.kv_format == KvFmt::kQ8_0 || opt_.kv_format == KvFmt::kQ4_0; }
+    bool is_rk4v4() const { return opt_.kv_format == KvFmt::kRk4v4; }
+    int mtp_kv_ring() const;
+    int layer_kv_ring(int il) const;
+    int block_kv_ring(const Block& B) const;
     int qsa_top_blocks(int idx_block) const { return idx_block > 0 ? idx_top_k_ / idx_block : 0; }
     int qsa_dense_limit(int idx_block) const { return idx_block > 0 ? (qsa_top_blocks(idx_block) + 1) * idx_block - 1 : 0; }
 
@@ -258,6 +270,9 @@ private:
     bool hot_ring_direct(const Block& B, int64_t pos, int n) const;
     static bool uva_qsa_enabled();
     bool uva_qsa_direct(const Block& B) const;
+    static int mtp_kv_window();
+    bool is_mtp_block(const Block& B) const;
+    bool mtp_ring_window_active(const Block& B) const;
     void flush_block_to_host(Block& B, int64_t upto);
     void sync_hot_ring(int64_t pos);
     void turn_of(int64_t row, int32_t* thw) const;
@@ -378,9 +393,14 @@ private:
     void* h_qsa_ks_ = nullptr;
     void* h_qsa_vs_ = nullptr;
 
-    // Shale v0.6 512K: Batch-coalesced cold KV staging pool (shared across all QSA layers, STRATA_PF_512K_V06)
+    // Shale v0.6 / Wave C1 512K-1M: Split-Plane INT8 / FP16 idx_pool + Non-negative FP16 score_ (STRATA_PF_512K_V06)
     bool idx_pool_f16_ = false;
-    size_t idx_pool_elem_bytes() const { return idx_pool_f16_ ? sizeof(uint16_t) : sizeof(float); }
+    bool idx_pool_i8_ = false;
+    bool score_f16_ = false;
+    size_t idx_pool_block_bytes() const {
+        if (idx_pool_i8_) return (size_t) idx_dim_ + sizeof(uint16_t);
+        return (size_t) idx_dim_ * (idx_pool_f16_ ? sizeof(uint16_t) : sizeof(float));
+    }
 
     int8_t* cold_k_codes_ = nullptr;
     uint16_t* cold_k_scales_ = nullptr;
@@ -418,7 +438,9 @@ private:
 
     // Optional external DFlash2 speculative block drafter (--draft-model / --dflash2)
     std::unique_ptr<DFlash2Drafter> df2_;
-    std::vector<int> df2_tap_slot_;
+    std::vector<int> df2_tap_slot_;       ///< legacy mode 0: layer_tail hc_mean(r_) tap slot on il == tap_layer
+    std::vector<int> df2_head_tap_slot_;  ///< default mode 1: layer_head gr_read(hc_attn) xn_ tap slot on il == tap_layer + 1
+    int df2_tap_mode_ = 1;                ///< STRATA_DF2_TAP_MODE: 1 = gr_read(hc_attn) at il+1 (default), 0 = hc_mean(r_) at il
     float* h_df2_ring_ = nullptr;
     float* d_df2_stage_ = nullptr;
     float* d_df2_backup_ = nullptr;
@@ -429,6 +451,10 @@ private:
     bool df2_in_replay_ = false;
     bool df2_ring_dirty_ = false;
     bool df2_active_ = true;   ///< set_df2_active(): off skips the tap/drafter setup, the plain forward
+    bool df2_kv_foreign_ = false;
+    int64_t df2_kv_max_pos_ = 0;
+    int64_t df2_ring_lo_ = 0;
+    int64_t df2_ring_hi_ = 0;
     bool full_snaps_ = false;
     bool all_moe_ids_supported_ = false;
 

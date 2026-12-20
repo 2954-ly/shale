@@ -224,6 +224,29 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                          ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target} CUDA::cuda_driver Threads::Threads)
   endif()
 
+  option(STRATA_POLY_INPROC_VISION "Embed streamed CUDA vision tower inside strata-poly (0 MiB extra resident VRAM)" ON)
+  set(_strata_poly_vision_lib "")
+  if(STRATA_POLY_INPROC_VISION AND STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
+    set(_vit_own_dir "${CMAKE_CURRENT_SOURCE_DIR}/../terminal/tools/vision/own")
+    if(EXISTS "${_vit_own_dir}/vit_gpu.cu")
+      add_library(strata_poly_vision STATIC
+        "${_vit_own_dir}/gguf_lite.cpp"
+        "${_vit_own_dir}/vit_geometry.cpp"
+        "${_vit_own_dir}/image_prep.cpp"
+        "${_vit_own_dir}/vit_gpu.cu")
+      target_include_directories(strata_poly_vision PUBLIC "${_vit_own_dir}")
+      target_include_directories(strata_poly_vision PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        ${_strata_gpu_include_directories})
+      target_compile_definitions(strata_poly_vision PUBLIC STRATA_VIT_GPU STRATA_VIT_CUDA)
+      target_compile_features(strata_poly_vision PUBLIC cxx_std_17)
+      set_target_properties(strata_poly_vision PROPERTIES CUDA_STANDARD 17 CUDA_SEPARABLE_COMPILATION OFF)
+      target_link_libraries(strata_poly_vision PUBLIC ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+      set(_strata_poly_vision_lib strata_poly_vision)
+    endif()
+  endif()
+
   add_executable(strata-poly src/poly/main.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/basinkv.cu src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/qwen35.cpp
                             src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp src/poly/flint.cpp
                             src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/qwen4.cu src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/inkling2.cu src/poly/dflash2_poly.cu src/poly/cpu_experts.cpp src/poly/kernels.cu src/poly/kernels_dsv4.cu
@@ -237,9 +260,13 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     set(_strata_poly_driver CUDA::cuda_driver)
   endif()
   target_link_libraries(strata-poly PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant
+                                           ${_strata_poly_vision_lib}
                                            ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
                                            ${_strata_poly_driver}
                                            Threads::Threads)
+  if(_strata_poly_vision_lib)
+    target_compile_definitions(strata-poly PRIVATE STRATA_POLY_INPROC_VISION=1)
+  endif()
   # needs the model file, so it is run by hand: poly_expert_parity MODEL.gguf
   add_executable(poly_expert_parity src/poly/expert_parity.cpp src/poly/cpu_experts.cpp src/poly/kernels.cu)
   target_include_directories(poly_expert_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include

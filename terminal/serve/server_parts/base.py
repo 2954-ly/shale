@@ -120,6 +120,14 @@ REASONING_CLOSE = "\n</think>\n\n"
 REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n"
 
 
+# opt-in "reasoning_plan_loop_recovery": true.  A short loop of planning phrases ("Let me ..." / "Let's ..." /
+# "I'll ..." with few distinct steps) closes the thinking and asks for the next tool call or the answer, instead of
+# spending the rest of the budget restating the plan.  The wrap-up is written as the model's own closing thought.
+PLANNING_WRAP_UP = ("\n\nI have repeated the plan without taking action. Stop restating it and take the next step "
+                    "now: call the needed tool directly if a tool is needed, otherwise give the final answer.\n"
+                    "</think>\n\n")
+
+
 # The budget's pass to an engine that says "hold" in READY carries GEN hold=N:ID (N: the reasoning tokens left, ID: the one
 # token of </think>): the engine stops there with its session at exactly the tokens it sent, so the next pass (+ the wrap-up)
 # continues from the live session.  Without it the engine ran a window or two past the cut, and the next pass read the
@@ -151,6 +159,102 @@ LOOP_TAIL_CHARS = 2048           # chars at the end of the reasoning also checke
 LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads as a fully repeated window
 
 
+PLAN_LOOP_CHARS = 6000           # the tail of the reasoning examined for a short planning loop
+
+PLAN_LOOP_MIN_CHARS = 400
+
+PLAN_LOOP_MIN_CUES = 10          # planning phrases in that tail ("Let me", "Let's", "I'll", Chinese equivalents)
+
+PLAN_LOOP_MIN_DENSITY = 0.02     # ... and their count per character of the tail
+
+PLAN_LOOP_NGRAM_WIDTH = 4        # tokens in the repeated short passages checked beside the planning phrases
+
+PLAN_LOOP_NGRAM_COVERAGE = 0.55  # share of the tail's 4-token passages seen at least three times
+
+PLAN_LOOP_NGRAM_MIN_TOKENS = 180
+
+PLAN_LOOP_NGRAM_MIN_CUES = 6     # a repeated-passage loop needs at least these many planning phrases too
+
+PLAN_LOOP_CUES = re.compile(
+    r"(?:\b(?:let\s+me|let['’]s|let\s+us|i['’]ll|i\s+will|i['’]m\s+going\s+to|i\s+am\s+going\s+to|"
+    r"i\s+need\s+to|i\s+should|we['’]ll|we\s+will|we\s+need\s+to|we\s+should|i['’]m\s+about\s+to)\b)"
+    r"|让我|我来|我这就|我接下来|接下来我|先让我|我需要|我该|我们接下来|下一步我",
+    re.IGNORECASE)
+
+_PLAN_LOOP_TOKENS = re.compile(r"[A-Za-z0-9_'’]+|[\u4e00-\u9fff]|[^\w\s]")
+
+
+# opt-in "content_loop_recovery": true.  After the thinking is closed, the model can write the same planning loop
+# into the answer text instead of calling a tool (often with broken tool-call markup).  content_loop_metrics stops
+# that answer early: it requires a much higher repeated-passage share than the reasoning guard so ordinary
+# repetitive answers, tables and code are not touched.
+CONTENT_LOOP_MIN_CUES = 10       # dense planning phrases in the tail
+CONTENT_LOOP_MIN_DENSITY = 0.03  # ... per character of the tail (stricter than the reasoning guard)
+CONTENT_LOOP_NGRAM_COVERAGE = 0.75   # share of the tail's 4-token passages seen at least three times
+CONTENT_LOOP_NGRAM_MIN_CUES = 6
+CONTENT_LOOP_NGRAM_MIN_DENSITY = 0.01   # repeated normal paragraphs have far fewer planning phrases than a loop
+
+
+def planning_loop_metrics(text):
+    """(cues, tokens, repeated-passage coverage) when the tail is a short planning loop, else None.
+
+    Only reasoning is supplied. A model in a planning loop fills the thinking with variants of "Let me check ... /
+    Let me run ... / I'll do ..." without making a tool call or reaching a conclusion; the whole-passage check in
+    reasoning_repeat_coverage needs 2,000 words and 12-word repeats, so such a loop is not caught while there is
+    still room to act. This looks at the last PLAN_LOOP_CHARS characters: a dense run of planning phrases, or planning
+    phrases beside a high share of repeated 4-token passages, is a planning loop. Ordinary reasoning and repeated
+    code (few planning phrases) do not match.
+    """
+    tail = text[-PLAN_LOOP_CHARS:]
+    chars = len(tail)
+    if chars < PLAN_LOOP_MIN_CHARS:
+        return None
+    cues = len(PLAN_LOOP_CUES.findall(tail))
+    tokens = [t.lower() for t in _PLAN_LOOP_TOKENS.findall(tail)]
+    if len(tokens) < PLAN_LOOP_NGRAM_MIN_TOKENS:
+        return None
+    width = PLAN_LOOP_NGRAM_WIDTH
+    grams = [tuple(tokens[i:i + width]) for i in range(len(tokens) - width + 1)]
+    counts = collections.Counter(grams)
+    coverage = sum(1 for g in grams if counts[g] >= 3) / max(1, len(grams))
+    if (cues >= PLAN_LOOP_MIN_CUES and cues / chars >= PLAN_LOOP_MIN_DENSITY) or (
+            cues >= PLAN_LOOP_NGRAM_MIN_CUES and coverage >= PLAN_LOOP_NGRAM_COVERAGE):
+        return cues, len(tokens), coverage
+    return None
+
+
+def content_loop_metrics(text):
+    """(cues, tokens, repeated-passage coverage) when the answer text is a planning loop, else None.
+
+    Only content (the final answer text) is supplied.  A model that entered a planning loop can carry it on after
+    the thinking is closed, writing the same "Let me ..." lines (often around broken tool-call markup) into the
+    answer instead of calling a tool; the reasoning guard never sees it and the single-token guard cannot catch
+    lines that vary.  This examines the last PLAN_LOOP_CHARS characters and requires a higher repeated-passage
+    share than planning_loop_metrics, so ordinary answers, repeated code and data tables are left alone.  An
+    unclosed `<tool_call>` block inside the repeated tail is also a match: broken markup is not a call and the
+    retry at the reply's end cannot reach it when the opener is not at a line start.
+    """
+    tail = text[-PLAN_LOOP_CHARS:]
+    chars = len(tail)
+    if chars < PLAN_LOOP_MIN_CHARS:
+        return None
+    cues = len(PLAN_LOOP_CUES.findall(tail))
+    tokens = [t.lower() for t in _PLAN_LOOP_TOKENS.findall(tail)]
+    if len(tokens) < PLAN_LOOP_NGRAM_MIN_TOKENS:
+        return None
+    width = PLAN_LOOP_NGRAM_WIDTH
+    grams = [tuple(tokens[i:i + width]) for i in range(len(tokens) - width + 1)]
+    counts = collections.Counter(grams)
+    coverage = sum(1 for g in grams if counts[g] >= 3) / max(1, len(grams))
+    unclosed_call = tail.count("<tool_call>") > tail.count("</tool_call>")
+    if (cues >= CONTENT_LOOP_MIN_CUES and cues / chars >= CONTENT_LOOP_MIN_DENSITY) or (
+            cues >= CONTENT_LOOP_NGRAM_MIN_CUES and cues / chars >= CONTENT_LOOP_NGRAM_MIN_DENSITY
+            and coverage >= CONTENT_LOOP_NGRAM_COVERAGE) or (
+            unclosed_call and coverage >= CONTENT_LOOP_NGRAM_COVERAGE):
+        return cues, len(tokens), coverage
+    return None
+
+
 def reasoning_repeat_coverage(text):
     """Coverage of recent words by 12-word passages seen at least three times.
 
@@ -164,7 +268,7 @@ def reasoning_repeat_coverage(text):
     tail = text[-LOOP_TAIL_CHARS:].lower()
     if len(tail) == LOOP_TAIL_CHARS and any(tail[p:] == tail[:-p] for p in range(1, LOOP_TAIL_PERIOD + 1)):
         return 1.0
-    words = re.findall(r"\w+|[^\w\s]", text.lower())[-LOOP_HISTORY_WORDS:]
+    words = re.findall(r"[\u3400-\u9fff\uf900-\ufaff]|[^\W\u3400-\u9fff\uf900-\ufaff]+|[^\w\s]", text.lower())[-LOOP_HISTORY_WORDS:]
     width, window = 12, 2000
     if len(words) < window:
         return 0.0
@@ -178,21 +282,30 @@ def reasoning_repeat_coverage(text):
     return len(covered) / (len(words) - start)
 
 
+_QWEN4_RECOVERY_PAIRS = (
+    ("Reasoning effort is set to xhigh.", "Reasoning effort is set to low."),
+    ("Reasoning effort is set to high.", "Reasoning effort is set to low."),
+)
+
+
 def focused_recovery_prompt(tok, ids, generated):
-    """The prompt's ids with the xhigh effort sentence of the first system message replaced by the low one, then
-    every token generated so far.  A splice of token ids: the prompt is never decoded and encoded again, so a literal
-    `</think>` or vision marker in it (#537, #554) stays what it was.  None when the sentence is not there as whole
-    tokens in the first system message (a user's text never counts).  No answer or end-of-thinking is inserted."""
+    """The prompt's ids with the xhigh/high effort sentence of the first system message replaced by the low one,
+    then every token generated so far.  A splice of token ids: the prompt is never decoded and encoded again, so a
+    literal `</think>` or vision marker in it (#537, #554) stays what it was.  Supports both Qwen3.8's full effort
+    sentence (`HIGH_EFFORT` -> `LOW_EFFORT`) and Qwen4's concise sentence (`Reasoning effort is set to xhigh.` /
+    `high.` -> `low.`).  None when no effort sentence is present as whole tokens in the first system message (a
+    user's text never counts).  No answer or end-of-thinking is inserted."""
     end = tok.encode(IM_END, parse_special=True)
     if len(end) != 1 or end[0] not in ids:
         return None
     head = ids[:ids.index(end[0])]
     if not tok.decode(head).startswith("<|im_start|>system\n"):
         return None
-    old, new = tok.encode(HIGH_EFFORT, parse_special=False), tok.encode(LOW_EFFORT, parse_special=False)
-    for i in range(len(head) - len(old) + 1):
-        if head[i:i + len(old)] == old:
-            return ids[:i] + new + ids[i + len(old):] + list(generated)
+    for old_text, new_text in ((HIGH_EFFORT, LOW_EFFORT), *_QWEN4_RECOVERY_PAIRS):
+        old, new = tok.encode(old_text, parse_special=False), tok.encode(new_text, parse_special=False)
+        for i in range(len(head) - len(old) + 1):
+            if head[i:i + len(old)] == old:
+                return ids[:i] + new + ids[i + len(old):] + list(generated)
     return None
 
 

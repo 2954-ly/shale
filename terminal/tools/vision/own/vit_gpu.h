@@ -66,6 +66,18 @@ public:
     // Same contract as VitRef::encode.
     bool encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
 
+    // Route C (C1+C2): Load weights into host-pinned slabs (0 B VRAM) for layer-streamed GPU execution.
+    bool load_streamed(const Gguf& gg, const VitGeometry& g, int device, std::string& err);
+
+    // Route C (C1+C2): Encode using an external GPU workspace arena (e.g. engine prompt_map_) and optional
+    // external cuBLAS handle (void* cast to cublasHandle_t). If arena is null or too small, falls back to a
+    // temporary cudaMalloc freed before return (0 B persistent VRAM).
+    bool encode_with_arena(const PreparedImage& img, void* arena_base, size_t arena_bytes, void* ext_blas,
+                           std::vector<float>& rows, int& nx, int& ny, std::string& err);
+
+    // Host pinned bytes held by streamed weights (0 when resident).
+    size_t host_bytes() const;
+
     // Bytes of device memory held now (weights + work buffers).
     size_t device_bytes() const;
 

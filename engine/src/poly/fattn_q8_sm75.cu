@@ -41,8 +41,10 @@ struct FattnDenseParams {
     const uint16_t* Vs;
     float* O;
     float* ml_out;
-    size_t kv_stride;
-    size_t sc_stride;
+    size_t k_kv_stride;
+    size_t k_sc_stride;
+    size_t v_kv_stride;
+    size_t v_sc_stride;
     int q_start_pos;
     int N_q;
     int N_kv;
@@ -119,43 +121,124 @@ __device__ __forceinline__ uint32_t pack_f2_to_h2(float a, float b) {
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-template <int D, int Bc, int NT>
+// Zero-I2F branchless unpack of 4 packed 4-bit rk4v4 K indices -> two __half2 scaled by G64 k_scale.
+// Uses exact IEEE-754 FP16 encodings of L[8] = {0.1284, 0.3881, 0.6568, 0.9424, 1.2562, 1.6181, 2.0690, 2.7326}.
+__device__ __forceinline__ void unpack_rk4_k_4_scaled_f16x2(
+    uint32_t p16, __half2 sc2, __half2& out01, __half2& out23) {
+    constexpr uint32_t kLo0 = 0x8A41361Cu;  // {0x1C, 0x36, 0x41, 0x8A}
+    constexpr uint32_t kLo1 = 0x77237906u;  // {0x06, 0x79, 0x23, 0x77}
+    constexpr uint32_t kHi0 = 0x3B393630u;  // {0x30, 0x36, 0x39, 0x3B}
+    constexpr uint32_t kHi1 = 0x41403E3Du;  // {0x3D, 0x3E, 0x40, 0x41}
+    const uint32_t sel = p16 & 0x7777u;
+    const uint32_t lo4 = __byte_perm(kLo0, kLo1, sel);
+    const uint32_t hi4 = __byte_perm(kHi0, kHi1, sel);
+    uint32_t h01 = __byte_perm(lo4, hi4, 0x5140u);
+    uint32_t h23 = __byte_perm(lo4, hi4, 0x7362u);
+    h01 ^= ((p16 & 0x0008u) << 12) | ((p16 & 0x0080u) << 24);
+    h23 ^= ((p16 & 0x0800u) << 4)  | ((p16 & 0x8000u) << 16);
+    out01 = __hmul2(*reinterpret_cast<const __half2*>(&h01), sc2);
+    out23 = __hmul2(*reinterpret_cast<const __half2*>(&h23), sc2);
+}
+
+// Zero-I2F branchless unpack of 4 packed 4-bit rk4v4 V nibbles (q + 8) -> two __half2 scaled by G32 v_scale.
+// Proof: 0x6400 | n = 1024.0h + n; adding -1032.0h (0xE408) gives exact (half)(n - 8).
+__device__ __forceinline__ void unpack_rk4_v_4_scaled_f16x2(
+    uint32_t p16, __half2 sc2, __half2& out01, __half2& out23) {
+    const uint32_t raw01 = ((p16 & 0x000Fu) | ((p16 & 0x00F0u) << 12)) | 0x64006400u;
+    const uint32_t raw23 = (((p16 & 0x0F00u) >> 8) | ((p16 & 0xF000u) << 4)) | 0x64006400u;
+    const uint32_t neg1032_bits = 0xE408E408u;
+    const __half2 neg1032 = *reinterpret_cast<const __half2*>(&neg1032_bits);
+    out01 = __hmul2(__hadd2(*reinterpret_cast<const __half2*>(&raw01), neg1032), sc2);
+    out23 = __hmul2(__hadd2(*reinterpret_cast<const __half2*>(&raw23), neg1032), sc2);
+}
+
+template <bool IS_K>
+__device__ __forceinline__ uint4 unpack_rk4_u32_to_f16_u4(uint32_t w, __half2 sc2) {
+    __half2 ha, hb, hc, hd;
+    if constexpr (IS_K) {
+        unpack_rk4_k_4_scaled_f16x2(w & 0xFFFFu, sc2, ha, hb);
+        unpack_rk4_k_4_scaled_f16x2(w >> 16,     sc2, hc, hd);
+    } else {
+        unpack_rk4_v_4_scaled_f16x2(w & 0xFFFFu, sc2, ha, hb);
+        unpack_rk4_v_4_scaled_f16x2(w >> 16,     sc2, hc, hd);
+    }
+    return make_uint4(
+        *reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb),
+        *reinterpret_cast<const uint32_t*>(&hc), *reinterpret_cast<const uint32_t*>(&hd));
+}
+
+template <int D, int Bc, int NT, bool RK4V4 = false, bool IS_K = true>
 __device__ __forceinline__ void load_q8_dense_tile_to_f16_smem(
     const int8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
     size_t kv_stride, size_t sc_stride, int kv_h, int ring_mask,
     int k0, int N_kv, __half* __restrict__ s_dst, int tid) {
-    constexpr int SB    = D / 32;
-    constexpr int N_U4  = D / 16;
-    constexpr int TOTAL = Bc * N_U4;
-    for (int idx = tid; idx < TOTAL; idx += NT) {
-        const int kl   = idx / N_U4;
-        const int d16  = idx % N_U4;
-        const int gk   = k0 + kl;
-        const int c8_0 = (d16 * 2 + 0) ^ (kl & 7);
-        const int c8_1 = (d16 * 2 + 1) ^ (kl & 7);
-        uint4* dst0 = reinterpret_cast<uint4*>(s_dst + kl * D + c8_0 * 8);
-        uint4* dst1 = reinterpret_cast<uint4*>(s_dst + kl * D + c8_1 * 8);
-        if (gk < N_kv) {
-            const int row = ring_mask ? (gk & ring_mask) : gk;
-            const uint4 v = *reinterpret_cast<const uint4*>(
-                codes + (size_t) row * kv_stride + (size_t) kv_h * D + d16 * 16);
-            const __half sc = __ushort_as_half(
-                scales[(size_t) row * sc_stride + (size_t) kv_h * SB + (d16 >> 1)]);
-            const __half2 sc2 = __half2half2(sc);
-            __half2 ha, hb, hc, hd;
-            unpack_i8x4_scaled_f16x2(v.x, sc2, ha, hb);
-            unpack_i8x4_scaled_f16x2(v.y, sc2, hc, hd);
-            *dst0 = make_uint4(
-                *reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb),
-                *reinterpret_cast<const uint32_t*>(&hc), *reinterpret_cast<const uint32_t*>(&hd));
-            unpack_i8x4_scaled_f16x2(v.z, sc2, ha, hb);
-            unpack_i8x4_scaled_f16x2(v.w, sc2, hc, hd);
-            *dst1 = make_uint4(
-                *reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb),
-                *reinterpret_cast<const uint32_t*>(&hc), *reinterpret_cast<const uint32_t*>(&hd));
-        } else {
-            *dst0 = make_uint4(0, 0, 0, 0);
-            *dst1 = make_uint4(0, 0, 0, 0);
+    if constexpr (RK4V4) {
+        constexpr int N_U4  = D / 32;  // 16B = 32 packed 4-bit values
+        constexpr int TOTAL = Bc * N_U4;
+        for (int idx = tid; idx < TOTAL; idx += NT) {
+            const int kl   = idx / N_U4;
+            const int d32  = idx % N_U4;
+            const int gk   = k0 + kl;
+            const int c8_0 = (d32 * 4 + 0) ^ (kl & 7);
+            const int c8_1 = (d32 * 4 + 1) ^ (kl & 7);
+            const int c8_2 = (d32 * 4 + 2) ^ (kl & 7);
+            const int c8_3 = (d32 * 4 + 3) ^ (kl & 7);
+            uint4* dst0 = reinterpret_cast<uint4*>(s_dst + kl * D + c8_0 * 8);
+            uint4* dst1 = reinterpret_cast<uint4*>(s_dst + kl * D + c8_1 * 8);
+            uint4* dst2 = reinterpret_cast<uint4*>(s_dst + kl * D + c8_2 * 8);
+            uint4* dst3 = reinterpret_cast<uint4*>(s_dst + kl * D + c8_3 * 8);
+            if (gk < N_kv) {
+                const int row = ring_mask ? (gk & ring_mask) : gk;
+                const uint4 v = *reinterpret_cast<const uint4*>(
+                    codes + (size_t) row * kv_stride + (size_t) kv_h * (D / 2) + d32 * 16);
+                const size_t s_col = IS_K ? ((size_t) kv_h * (D / 64) + (size_t) (d32 >> 1))
+                                          : ((size_t) kv_h * (D / 32) + (size_t) d32);
+                const __half2 sc2 = __half2half2(__ushort_as_half(scales[(size_t) row * sc_stride + s_col]));
+                *dst0 = unpack_rk4_u32_to_f16_u4<IS_K>(v.x, sc2);
+                *dst1 = unpack_rk4_u32_to_f16_u4<IS_K>(v.y, sc2);
+                *dst2 = unpack_rk4_u32_to_f16_u4<IS_K>(v.z, sc2);
+                *dst3 = unpack_rk4_u32_to_f16_u4<IS_K>(v.w, sc2);
+            } else {
+                *dst0 = make_uint4(0, 0, 0, 0);
+                *dst1 = make_uint4(0, 0, 0, 0);
+                *dst2 = make_uint4(0, 0, 0, 0);
+                *dst3 = make_uint4(0, 0, 0, 0);
+            }
+        }
+    } else {
+        constexpr int SB    = D / 32;
+        constexpr int N_U4  = D / 16;
+        constexpr int TOTAL = Bc * N_U4;
+        for (int idx = tid; idx < TOTAL; idx += NT) {
+            const int kl   = idx / N_U4;
+            const int d16  = idx % N_U4;
+            const int gk   = k0 + kl;
+            const int c8_0 = (d16 * 2 + 0) ^ (kl & 7);
+            const int c8_1 = (d16 * 2 + 1) ^ (kl & 7);
+            uint4* dst0 = reinterpret_cast<uint4*>(s_dst + kl * D + c8_0 * 8);
+            uint4* dst1 = reinterpret_cast<uint4*>(s_dst + kl * D + c8_1 * 8);
+            if (gk < N_kv) {
+                const int row = ring_mask ? (gk & ring_mask) : gk;
+                const uint4 v = *reinterpret_cast<const uint4*>(
+                    codes + (size_t) row * kv_stride + (size_t) kv_h * D + d16 * 16);
+                const __half sc = __ushort_as_half(
+                    scales[(size_t) row * sc_stride + (size_t) kv_h * SB + (d16 >> 1)]);
+                const __half2 sc2 = __half2half2(sc);
+                __half2 ha, hb, hc, hd;
+                unpack_i8x4_scaled_f16x2(v.x, sc2, ha, hb);
+                unpack_i8x4_scaled_f16x2(v.y, sc2, hc, hd);
+                *dst0 = make_uint4(
+                    *reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb),
+                    *reinterpret_cast<const uint32_t*>(&hc), *reinterpret_cast<const uint32_t*>(&hd));
+                unpack_i8x4_scaled_f16x2(v.z, sc2, ha, hb);
+                unpack_i8x4_scaled_f16x2(v.w, sc2, hc, hd);
+                *dst1 = make_uint4(
+                    *reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb),
+                    *reinterpret_cast<const uint32_t*>(&hc), *reinterpret_cast<const uint32_t*>(&hd));
+            } else {
+                *dst0 = make_uint4(0, 0, 0, 0);
+                *dst1 = make_uint4(0, 0, 0, 0);
+            }
         }
     }
 }
@@ -170,10 +253,14 @@ struct FattnQsaParams {
     const uint16_t* hKs;
     const int8_t* hVc;
     const uint16_t* hVs;
-    size_t kv_stride;
-    size_t sc_stride;
-    size_t h_kv_stride;
-    size_t h_sc_stride;
+    size_t k_kv_stride;
+    size_t k_sc_stride;
+    size_t v_kv_stride;
+    size_t v_sc_stride;
+    size_t h_k_kv_stride;
+    size_t h_k_sc_stride;
+    size_t h_v_kv_stride;
+    size_t h_v_sc_stride;
     const int32_t* sel_ids;
     const int32_t* sel_count;
     float* out;
@@ -188,7 +275,7 @@ struct FattnQsaParams {
     int hot_margin;
 };
 
-template <int D, int Bc, int NT, bool HYBRID_UVA = false>
+template <int D, int Bc, int NT, bool HYBRID_UVA = false, bool RK4V4 = false, bool IS_K = true>
 __device__ __forceinline__ void load_q8_sparse_tile_to_f16_smem(
     const int8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
     size_t kv_stride, size_t sc_stride,
@@ -196,52 +283,100 @@ __device__ __forceinline__ void load_q8_sparse_tile_to_f16_smem(
     size_t h_kv_stride, size_t h_sc_stride,
     int kv_h, int ring_mask, int hot_lo,
     const int* __restrict__ s_cell, __half* __restrict__ s_dst, int tid) {
-    constexpr int SB    = D / 32;
-    constexpr int N_U4  = D / 16;
-    constexpr int TOTAL = Bc * N_U4;
-    for (int idx = tid; idx < TOTAL; idx += NT) {
-        const int kl   = idx / N_U4;
-        const int d16  = idx % N_U4;
-        const int row  = s_cell[kl];
-        const int c8_0 = (d16 * 2 + 0) ^ (kl & 7);
-        const int c8_1 = (d16 * 2 + 1) ^ (kl & 7);
-        uint4* dst0 = reinterpret_cast<uint4*>(s_dst + kl * D + c8_0 * 8);
-        uint4* dst1 = reinterpret_cast<uint4*>(s_dst + kl * D + c8_1 * 8);
-        if (row >= 0) {
-            uint4 v;
-            uint16_t sc_bits;
-            if constexpr (HYBRID_UVA) {
-                if (row >= hot_lo) {
-                    const int rr = row & ring_mask;
-                    v = *reinterpret_cast<const uint4*>(
-                        codes + (size_t) rr * kv_stride + (size_t) kv_h * D + d16 * 16);
-                    sc_bits = scales[(size_t) rr * sc_stride + (size_t) kv_h * SB + (d16 >> 1)];
+    if constexpr (RK4V4) {
+        constexpr int N_U4  = D / 32;
+        constexpr int TOTAL = Bc * N_U4;
+        for (int idx = tid; idx < TOTAL; idx += NT) {
+            const int kl   = idx / N_U4;
+            const int d32  = idx % N_U4;
+            const int row  = s_cell[kl];
+            const int c8_0 = (d32 * 4 + 0) ^ (kl & 7);
+            const int c8_1 = (d32 * 4 + 1) ^ (kl & 7);
+            const int c8_2 = (d32 * 4 + 2) ^ (kl & 7);
+            const int c8_3 = (d32 * 4 + 3) ^ (kl & 7);
+            uint4* dst0 = reinterpret_cast<uint4*>(s_dst + kl * D + c8_0 * 8);
+            uint4* dst1 = reinterpret_cast<uint4*>(s_dst + kl * D + c8_1 * 8);
+            uint4* dst2 = reinterpret_cast<uint4*>(s_dst + kl * D + c8_2 * 8);
+            uint4* dst3 = reinterpret_cast<uint4*>(s_dst + kl * D + c8_3 * 8);
+            if (row >= 0) {
+                uint4 v;
+                uint16_t sc_bits;
+                const size_t c_col = (size_t) kv_h * (D / 2) + (size_t) d32 * 16u;
+                const size_t s_col = IS_K ? ((size_t) kv_h * (D / 64) + (size_t) (d32 >> 1))
+                                          : ((size_t) kv_h * (D / 32) + (size_t) d32);
+                if constexpr (HYBRID_UVA) {
+                    if (row >= hot_lo) {
+                        const int rr = row & ring_mask;
+                        v = *reinterpret_cast<const uint4*>(codes + (size_t) rr * kv_stride + c_col);
+                        sc_bits = scales[(size_t) rr * sc_stride + s_col];
+                    } else {
+                        v = *reinterpret_cast<const uint4*>(h_codes + (size_t) row * h_kv_stride + c_col);
+                        sc_bits = h_scales[(size_t) row * h_sc_stride + s_col];
+                    }
+                } else {
+                    v = *reinterpret_cast<const uint4*>(codes + (size_t) row * kv_stride + c_col);
+                    sc_bits = scales[(size_t) row * sc_stride + s_col];
+                }
+                const __half2 sc2 = __half2half2(__ushort_as_half(sc_bits));
+                *dst0 = unpack_rk4_u32_to_f16_u4<IS_K>(v.x, sc2);
+                *dst1 = unpack_rk4_u32_to_f16_u4<IS_K>(v.y, sc2);
+                *dst2 = unpack_rk4_u32_to_f16_u4<IS_K>(v.z, sc2);
+                *dst3 = unpack_rk4_u32_to_f16_u4<IS_K>(v.w, sc2);
+            } else {
+                *dst0 = make_uint4(0, 0, 0, 0);
+                *dst1 = make_uint4(0, 0, 0, 0);
+                *dst2 = make_uint4(0, 0, 0, 0);
+                *dst3 = make_uint4(0, 0, 0, 0);
+            }
+        }
+    } else {
+        constexpr int SB    = D / 32;
+        constexpr int N_U4  = D / 16;
+        constexpr int TOTAL = Bc * N_U4;
+        for (int idx = tid; idx < TOTAL; idx += NT) {
+            const int kl   = idx / N_U4;
+            const int d16  = idx % N_U4;
+            const int row  = s_cell[kl];
+            const int c8_0 = (d16 * 2 + 0) ^ (kl & 7);
+            const int c8_1 = (d16 * 2 + 1) ^ (kl & 7);
+            uint4* dst0 = reinterpret_cast<uint4*>(s_dst + kl * D + c8_0 * 8);
+            uint4* dst1 = reinterpret_cast<uint4*>(s_dst + kl * D + c8_1 * 8);
+            if (row >= 0) {
+                uint4 v;
+                uint16_t sc_bits;
+                if constexpr (HYBRID_UVA) {
+                    if (row >= hot_lo) {
+                        const int rr = row & ring_mask;
+                        v = *reinterpret_cast<const uint4*>(
+                            codes + (size_t) rr * kv_stride + (size_t) kv_h * D + d16 * 16);
+                        sc_bits = scales[(size_t) rr * sc_stride + (size_t) kv_h * SB + (d16 >> 1)];
+                    } else {
+                        v = *reinterpret_cast<const uint4*>(
+                            h_codes + (size_t) row * h_kv_stride + (size_t) kv_h * D + d16 * 16);
+                        sc_bits = h_scales[(size_t) row * h_sc_stride + (size_t) kv_h * SB + (d16 >> 1)];
+                    }
                 } else {
                     v = *reinterpret_cast<const uint4*>(
-                        h_codes + (size_t) row * h_kv_stride + (size_t) kv_h * D + d16 * 16);
-                    sc_bits = h_scales[(size_t) row * h_sc_stride + (size_t) kv_h * SB + (d16 >> 1)];
+                        codes + (size_t) row * kv_stride + (size_t) kv_h * D + d16 * 16);
+                    sc_bits = scales[(size_t) row * sc_stride + (size_t) kv_h * SB + (d16 >> 1)];
                 }
+                const __half sc = __ushort_as_half(sc_bits);
+                const __half2 sc2 = __half2half2(sc);
+                __half2 ha, hb, hc, hd;
+                unpack_i8x4_scaled_f16x2(v.x, sc2, ha, hb);
+                unpack_i8x4_scaled_f16x2(v.y, sc2, hc, hd);
+                *dst0 = make_uint4(
+                    *reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb),
+                    *reinterpret_cast<const uint32_t*>(&hc), *reinterpret_cast<const uint32_t*>(&hd));
+                unpack_i8x4_scaled_f16x2(v.z, sc2, ha, hb);
+                unpack_i8x4_scaled_f16x2(v.w, sc2, hc, hd);
+                *dst1 = make_uint4(
+                    *reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb),
+                    *reinterpret_cast<const uint32_t*>(&hc), *reinterpret_cast<const uint32_t*>(&hd));
             } else {
-                v = *reinterpret_cast<const uint4*>(
-                    codes + (size_t) row * kv_stride + (size_t) kv_h * D + d16 * 16);
-                sc_bits = scales[(size_t) row * sc_stride + (size_t) kv_h * SB + (d16 >> 1)];
+                *dst0 = make_uint4(0, 0, 0, 0);
+                *dst1 = make_uint4(0, 0, 0, 0);
             }
-            const __half sc = __ushort_as_half(sc_bits);
-            const __half2 sc2 = __half2half2(sc);
-            __half2 ha, hb, hc, hd;
-            unpack_i8x4_scaled_f16x2(v.x, sc2, ha, hb);
-            unpack_i8x4_scaled_f16x2(v.y, sc2, hc, hd);
-            *dst0 = make_uint4(
-                *reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb),
-                *reinterpret_cast<const uint32_t*>(&hc), *reinterpret_cast<const uint32_t*>(&hd));
-            unpack_i8x4_scaled_f16x2(v.z, sc2, ha, hb);
-            unpack_i8x4_scaled_f16x2(v.w, sc2, hc, hd);
-            *dst1 = make_uint4(
-                *reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb),
-                *reinterpret_cast<const uint32_t*>(&hc), *reinterpret_cast<const uint32_t*>(&hd));
-        } else {
-            *dst0 = make_uint4(0, 0, 0, 0);
-            *dst1 = make_uint4(0, 0, 0, 0);
         }
     }
 }
@@ -256,7 +391,7 @@ __device__ __forceinline__ float fast_exp2f(float x) {
 #endif
 }
 
-template <int D, int Bc, int NT, bool HYBRID_UVA = false>
+template <int D, int Bc, int NT, bool HYBRID_UVA = false, bool RK4V4 = false, bool IS_K = true>
 __device__ __forceinline__ void load_q8_sparse_tile_ldg_to_f16_smem(
     const int8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
     size_t kv_stride, size_t sc_stride,
@@ -264,139 +399,257 @@ __device__ __forceinline__ void load_q8_sparse_tile_ldg_to_f16_smem(
     size_t h_kv_stride, size_t h_sc_stride,
     int kv_h, int ring_mask, int hot_lo,
     const int* __restrict__ s_cell, __half* __restrict__ s_dst, int tid) {
-    constexpr int SB    = D / 32;
-    constexpr int N_U4  = D / 16;
-    constexpr int STEP  = NT / N_U4;
-    const int d16  = tid & (N_U4 - 1);
-    const int kl0  = tid >> 4;
-    const size_t c_col = (size_t) kv_h * D + (size_t) d16 * 16u;
-    const size_t s_col = (size_t) kv_h * SB + (size_t) (d16 >> 1);
+    if constexpr (RK4V4) {
+        constexpr int N_U4  = D / 32;
+        constexpr int STEP  = NT / N_U4;
+        constexpr int SHIFT = (N_U4 == 8) ? 3 : ((N_U4 == 4) ? 2 : 1);
+        const int d32 = tid & (N_U4 - 1);
+        const int kl0 = tid >> SHIFT;
+        const size_t c_col = (size_t) kv_h * (D / 2) + (size_t) d32 * 16u;
+        const size_t s_col = IS_K ? ((size_t) kv_h * (D / 64) + (size_t) (d32 >> 1))
+                                  : ((size_t) kv_h * (D / 32) + (size_t) d32);
 #pragma unroll
-    for (int kl = kl0; kl < Bc; kl += STEP) {
-        const int row  = s_cell[kl];
-        const int c8_0 = (d16 * 2 + 0) ^ (kl & 7);
-        const int c8_1 = (d16 * 2 + 1) ^ (kl & 7);
-        uint4* dst0 = reinterpret_cast<uint4*>(s_dst + kl * D + c8_0 * 8);
-        uint4* dst1 = reinterpret_cast<uint4*>(s_dst + kl * D + c8_1 * 8);
-        if (row >= 0) {
-            uint4 v;
-            uint16_t sc_bits;
-            if constexpr (HYBRID_UVA) {
-                if (row >= hot_lo) {
-                    const int rr = row & ring_mask;
-                    v = __ldg(reinterpret_cast<const uint4*>(codes + (size_t) rr * kv_stride + c_col));
-                    sc_bits = __ldg(scales + (size_t) rr * sc_stride + s_col);
+        for (int kl = kl0; kl < Bc; kl += STEP) {
+            const int row  = s_cell[kl];
+            const int c8_0 = (d32 * 4 + 0) ^ (kl & 7);
+            const int c8_1 = (d32 * 4 + 1) ^ (kl & 7);
+            const int c8_2 = (d32 * 4 + 2) ^ (kl & 7);
+            const int c8_3 = (d32 * 4 + 3) ^ (kl & 7);
+            uint4* dst0 = reinterpret_cast<uint4*>(s_dst + kl * D + c8_0 * 8);
+            uint4* dst1 = reinterpret_cast<uint4*>(s_dst + kl * D + c8_1 * 8);
+            uint4* dst2 = reinterpret_cast<uint4*>(s_dst + kl * D + c8_2 * 8);
+            uint4* dst3 = reinterpret_cast<uint4*>(s_dst + kl * D + c8_3 * 8);
+            if (row >= 0) {
+                uint4 v;
+                uint16_t sc_bits;
+                if constexpr (HYBRID_UVA) {
+                    if (row >= hot_lo) {
+                        const int rr = row & ring_mask;
+                        v = __ldg(reinterpret_cast<const uint4*>(codes + (size_t) rr * kv_stride + c_col));
+                        sc_bits = __ldg(scales + (size_t) rr * sc_stride + s_col);
+                    } else {
+                        v = __ldg(reinterpret_cast<const uint4*>(h_codes + (size_t) row * h_kv_stride + c_col));
+                        sc_bits = __ldg(h_scales + (size_t) row * h_sc_stride + s_col);
+                    }
                 } else {
-                    v = __ldg(reinterpret_cast<const uint4*>(h_codes + (size_t) row * h_kv_stride + c_col));
-                    sc_bits = __ldg(h_scales + (size_t) row * h_sc_stride + s_col);
+                    v = __ldg(reinterpret_cast<const uint4*>(codes + (size_t) row * kv_stride + c_col));
+                    sc_bits = __ldg(scales + (size_t) row * sc_stride + s_col);
                 }
+                const __half2 sc2 = __half2half2(__ushort_as_half(sc_bits));
+                *dst0 = unpack_rk4_u32_to_f16_u4<IS_K>(v.x, sc2);
+                *dst1 = unpack_rk4_u32_to_f16_u4<IS_K>(v.y, sc2);
+                *dst2 = unpack_rk4_u32_to_f16_u4<IS_K>(v.z, sc2);
+                *dst3 = unpack_rk4_u32_to_f16_u4<IS_K>(v.w, sc2);
             } else {
-                v = __ldg(reinterpret_cast<const uint4*>(codes + (size_t) row * kv_stride + c_col));
-                sc_bits = __ldg(scales + (size_t) row * sc_stride + s_col);
+                *dst0 = make_uint4(0, 0, 0, 0);
+                *dst1 = make_uint4(0, 0, 0, 0);
+                *dst2 = make_uint4(0, 0, 0, 0);
+                *dst3 = make_uint4(0, 0, 0, 0);
             }
-            const __half2 sc2 = __half2half2(__ushort_as_half(sc_bits));
-            __half2 ha, hb, hc, hd;
-            unpack_i8x4_scaled_f16x2(v.x, sc2, ha, hb);
-            unpack_i8x4_scaled_f16x2(v.y, sc2, hc, hd);
-            *dst0 = make_uint4(
-                *reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb),
-                *reinterpret_cast<const uint32_t*>(&hc), *reinterpret_cast<const uint32_t*>(&hd));
-            unpack_i8x4_scaled_f16x2(v.z, sc2, ha, hb);
-            unpack_i8x4_scaled_f16x2(v.w, sc2, hc, hd);
-            *dst1 = make_uint4(
-                *reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb),
-                *reinterpret_cast<const uint32_t*>(&hc), *reinterpret_cast<const uint32_t*>(&hd));
-        } else {
-            *dst0 = make_uint4(0, 0, 0, 0);
-            *dst1 = make_uint4(0, 0, 0, 0);
+        }
+    } else {
+        constexpr int SB    = D / 32;
+        constexpr int N_U4  = D / 16;
+        constexpr int STEP  = NT / N_U4;
+        const int d16  = tid & (N_U4 - 1);
+        const int kl0  = tid >> 4;
+        const size_t c_col = (size_t) kv_h * D + (size_t) d16 * 16u;
+        const size_t s_col = (size_t) kv_h * SB + (size_t) (d16 >> 1);
+#pragma unroll
+        for (int kl = kl0; kl < Bc; kl += STEP) {
+            const int row  = s_cell[kl];
+            const int c8_0 = (d16 * 2 + 0) ^ (kl & 7);
+            const int c8_1 = (d16 * 2 + 1) ^ (kl & 7);
+            uint4* dst0 = reinterpret_cast<uint4*>(s_dst + kl * D + c8_0 * 8);
+            uint4* dst1 = reinterpret_cast<uint4*>(s_dst + kl * D + c8_1 * 8);
+            if (row >= 0) {
+                uint4 v;
+                uint16_t sc_bits;
+                if constexpr (HYBRID_UVA) {
+                    if (row >= hot_lo) {
+                        const int rr = row & ring_mask;
+                        v = __ldg(reinterpret_cast<const uint4*>(codes + (size_t) rr * kv_stride + c_col));
+                        sc_bits = __ldg(scales + (size_t) rr * sc_stride + s_col);
+                    } else {
+                        v = __ldg(reinterpret_cast<const uint4*>(h_codes + (size_t) row * h_kv_stride + c_col));
+                        sc_bits = __ldg(h_scales + (size_t) row * h_sc_stride + s_col);
+                    }
+                } else {
+                    v = __ldg(reinterpret_cast<const uint4*>(codes + (size_t) row * kv_stride + c_col));
+                    sc_bits = __ldg(scales + (size_t) row * sc_stride + s_col);
+                }
+                const __half2 sc2 = __half2half2(__ushort_as_half(sc_bits));
+                __half2 ha, hb, hc, hd;
+                unpack_i8x4_scaled_f16x2(v.x, sc2, ha, hb);
+                unpack_i8x4_scaled_f16x2(v.y, sc2, hc, hd);
+                *dst0 = make_uint4(
+                    *reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb),
+                    *reinterpret_cast<const uint32_t*>(&hc), *reinterpret_cast<const uint32_t*>(&hd));
+                unpack_i8x4_scaled_f16x2(v.z, sc2, ha, hb);
+                unpack_i8x4_scaled_f16x2(v.w, sc2, hc, hd);
+                *dst1 = make_uint4(
+                    *reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb),
+                    *reinterpret_cast<const uint32_t*>(&hc), *reinterpret_cast<const uint32_t*>(&hd));
+            } else {
+                *dst0 = make_uint4(0, 0, 0, 0);
+                *dst1 = make_uint4(0, 0, 0, 0);
+            }
         }
     }
 }
 
-template <int D, int Bc, int NT, bool HYBRID_UVA = false>
+template <int D, int Bc, int NT, bool HYBRID_UVA = false, bool RK4V4 = false>
 __device__ __forceinline__ void load_q8_sparse_kv_dual_to_f16_smem(
     const int8_t* __restrict__ k_codes, const uint16_t* __restrict__ k_scales,
     const int8_t* __restrict__ v_codes, const uint16_t* __restrict__ v_scales,
-    size_t kv_stride, size_t sc_stride,
+    size_t k_kv_stride, size_t k_sc_stride, size_t v_kv_stride, size_t v_sc_stride,
     const int8_t* __restrict__ hk_codes, const uint16_t* __restrict__ hk_scales,
     const int8_t* __restrict__ hv_codes, const uint16_t* __restrict__ hv_scales,
-    size_t h_kv_stride, size_t h_sc_stride,
+    size_t h_k_kv_stride, size_t h_k_sc_stride, size_t h_v_kv_stride, size_t h_v_sc_stride,
     int kv_h, int ring_mask, int hot_lo,
     const int* __restrict__ s_cell, __half* __restrict__ s_K, __half* __restrict__ s_V, int tid) {
-    constexpr int SB   = D / 32;
-    constexpr int N_U4 = D / 16;
-    constexpr int STEP = NT / N_U4;
-    const int d16 = tid & (N_U4 - 1);
-    const int kl0 = tid >> 4;
-    const size_t c_col = (size_t) kv_h * D + (size_t) d16 * 16u;
-    const size_t s_col = (size_t) kv_h * SB + (size_t) (d16 >> 1);
+    if constexpr (RK4V4) {
+        constexpr int N_U4  = D / 32;
+        constexpr int STEP  = NT / N_U4;
+        constexpr int SHIFT = (N_U4 == 8) ? 3 : ((N_U4 == 4) ? 2 : 1);
+        const int d32 = tid & (N_U4 - 1);
+        const int kl0 = tid >> SHIFT;
+        const size_t c_col  = (size_t) kv_h * (D / 2) + (size_t) d32 * 16u;
+        const size_t ks_col = (size_t) kv_h * (D / 64) + (size_t) (d32 >> 1);
+        const size_t vs_col = (size_t) kv_h * (D / 32) + (size_t) d32;
 #pragma unroll
-    for (int kl = kl0; kl < Bc; kl += STEP) {
-        const int row  = s_cell[kl];
-        const int c8_0 = (d16 * 2 + 0) ^ (kl & 7);
-        const int c8_1 = (d16 * 2 + 1) ^ (kl & 7);
-        const int off0 = kl * D + c8_0 * 8;
-        const int off1 = kl * D + c8_1 * 8;
-        if (row >= 0) {
-            uint4 kv, vv;
-            uint16_t ks_bits, vs_bits;
-            if constexpr (HYBRID_UVA) {
-                if (row >= hot_lo) {
-                    const size_t c_off = (size_t) (row & ring_mask) * kv_stride + c_col;
-                    const size_t s_off = (size_t) (row & ring_mask) * sc_stride + s_col;
-                    kv = __ldg(reinterpret_cast<const uint4*>(k_codes + c_off));
-                    vv = __ldg(reinterpret_cast<const uint4*>(v_codes + c_off));
-                    ks_bits = __ldg(k_scales + s_off);
-                    vs_bits = __ldg(v_scales + s_off);
+        for (int kl = kl0; kl < Bc; kl += STEP) {
+            const int row  = s_cell[kl];
+            const int c8_0 = (d32 * 4 + 0) ^ (kl & 7);
+            const int c8_1 = (d32 * 4 + 1) ^ (kl & 7);
+            const int c8_2 = (d32 * 4 + 2) ^ (kl & 7);
+            const int c8_3 = (d32 * 4 + 3) ^ (kl & 7);
+            const int off0 = kl * D + c8_0 * 8;
+            const int off1 = kl * D + c8_1 * 8;
+            const int off2 = kl * D + c8_2 * 8;
+            const int off3 = kl * D + c8_3 * 8;
+            if (row >= 0) {
+                uint4 kv, vv;
+                uint16_t ks_bits, vs_bits;
+                if constexpr (HYBRID_UVA) {
+                    if (row >= hot_lo) {
+                        const size_t rr = (size_t) (row & ring_mask);
+                        kv = __ldg(reinterpret_cast<const uint4*>(k_codes + rr * k_kv_stride + c_col));
+                        vv = __ldg(reinterpret_cast<const uint4*>(v_codes + rr * v_kv_stride + c_col));
+                        ks_bits = __ldg(k_scales + rr * k_sc_stride + ks_col);
+                        vs_bits = __ldg(v_scales + rr * v_sc_stride + vs_col);
+                    } else {
+                        const size_t rr = (size_t) row;
+                        kv = __ldg(reinterpret_cast<const uint4*>(hk_codes + rr * h_k_kv_stride + c_col));
+                        vv = __ldg(reinterpret_cast<const uint4*>(hv_codes + rr * h_v_kv_stride + c_col));
+                        ks_bits = __ldg(hk_scales + rr * h_k_sc_stride + ks_col);
+                        vs_bits = __ldg(hv_scales + rr * h_v_sc_stride + vs_col);
+                    }
                 } else {
-                    const size_t c_off = (size_t) row * h_kv_stride + c_col;
-                    const size_t s_off = (size_t) row * h_sc_stride + s_col;
-                    kv = __ldg(reinterpret_cast<const uint4*>(hk_codes + c_off));
-                    vv = __ldg(reinterpret_cast<const uint4*>(hv_codes + c_off));
-                    ks_bits = __ldg(hk_scales + s_off);
-                    vs_bits = __ldg(hv_scales + s_off);
+                    const size_t rr = (size_t) row;
+                    kv = __ldg(reinterpret_cast<const uint4*>(k_codes + rr * k_kv_stride + c_col));
+                    vv = __ldg(reinterpret_cast<const uint4*>(v_codes + rr * v_kv_stride + c_col));
+                    ks_bits = __ldg(k_scales + rr * k_sc_stride + ks_col);
+                    vs_bits = __ldg(v_scales + rr * v_sc_stride + vs_col);
+                }
+                {
+                    const __half2 sc2 = __half2half2(__ushort_as_half(ks_bits));
+                    *reinterpret_cast<uint4*>(s_K + off0) = unpack_rk4_u32_to_f16_u4<true>(kv.x, sc2);
+                    *reinterpret_cast<uint4*>(s_K + off1) = unpack_rk4_u32_to_f16_u4<true>(kv.y, sc2);
+                    *reinterpret_cast<uint4*>(s_K + off2) = unpack_rk4_u32_to_f16_u4<true>(kv.z, sc2);
+                    *reinterpret_cast<uint4*>(s_K + off3) = unpack_rk4_u32_to_f16_u4<true>(kv.w, sc2);
+                }
+                {
+                    const __half2 sc2 = __half2half2(__ushort_as_half(vs_bits));
+                    *reinterpret_cast<uint4*>(s_V + off0) = unpack_rk4_u32_to_f16_u4<false>(vv.x, sc2);
+                    *reinterpret_cast<uint4*>(s_V + off1) = unpack_rk4_u32_to_f16_u4<false>(vv.y, sc2);
+                    *reinterpret_cast<uint4*>(s_V + off2) = unpack_rk4_u32_to_f16_u4<false>(vv.z, sc2);
+                    *reinterpret_cast<uint4*>(s_V + off3) = unpack_rk4_u32_to_f16_u4<false>(vv.w, sc2);
                 }
             } else {
-                const size_t c_off = (size_t) row * kv_stride + c_col;
-                const size_t s_off = (size_t) row * sc_stride + s_col;
-                kv = __ldg(reinterpret_cast<const uint4*>(k_codes + c_off));
-                vv = __ldg(reinterpret_cast<const uint4*>(v_codes + c_off));
-                ks_bits = __ldg(k_scales + s_off);
-                vs_bits = __ldg(v_scales + s_off);
+                *reinterpret_cast<uint4*>(s_K + off0) = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(s_K + off1) = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(s_K + off2) = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(s_K + off3) = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(s_V + off0) = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(s_V + off1) = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(s_V + off2) = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(s_V + off3) = make_uint4(0, 0, 0, 0);
             }
-            {
-                const __half2 sc2 = __half2half2(__ushort_as_half(ks_bits));
-                __half2 ha, hb, hc, hd;
-                unpack_i8x4_scaled_f16x2(kv.x, sc2, ha, hb);
-                unpack_i8x4_scaled_f16x2(kv.y, sc2, hc, hd);
-                *reinterpret_cast<uint4*>(s_K + off0) = make_uint4(
-                    *reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb),
-                    *reinterpret_cast<const uint32_t*>(&hc), *reinterpret_cast<const uint32_t*>(&hd));
-                unpack_i8x4_scaled_f16x2(kv.z, sc2, ha, hb);
-                unpack_i8x4_scaled_f16x2(kv.w, sc2, hc, hd);
-                *reinterpret_cast<uint4*>(s_K + off1) = make_uint4(
-                    *reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb),
-                    *reinterpret_cast<const uint32_t*>(&hc), *reinterpret_cast<const uint32_t*>(&hd));
+        }
+    } else {
+        constexpr int SB   = D / 32;
+        constexpr int N_U4 = D / 16;
+        constexpr int STEP = NT / N_U4;
+        const int d16 = tid & (N_U4 - 1);
+        const int kl0 = tid >> 4;
+        const size_t c_col = (size_t) kv_h * D + (size_t) d16 * 16u;
+        const size_t s_col = (size_t) kv_h * SB + (size_t) (d16 >> 1);
+#pragma unroll
+        for (int kl = kl0; kl < Bc; kl += STEP) {
+            const int row  = s_cell[kl];
+            const int c8_0 = (d16 * 2 + 0) ^ (kl & 7);
+            const int c8_1 = (d16 * 2 + 1) ^ (kl & 7);
+            const int off0 = kl * D + c8_0 * 8;
+            const int off1 = kl * D + c8_1 * 8;
+            if (row >= 0) {
+                uint4 kv, vv;
+                uint16_t ks_bits, vs_bits;
+                if constexpr (HYBRID_UVA) {
+                    if (row >= hot_lo) {
+                        const size_t rr = (size_t) (row & ring_mask);
+                        kv = __ldg(reinterpret_cast<const uint4*>(k_codes + rr * k_kv_stride + c_col));
+                        vv = __ldg(reinterpret_cast<const uint4*>(v_codes + rr * v_kv_stride + c_col));
+                        ks_bits = __ldg(k_scales + rr * k_sc_stride + s_col);
+                        vs_bits = __ldg(v_scales + rr * v_sc_stride + s_col);
+                    } else {
+                        const size_t rr = (size_t) row;
+                        kv = __ldg(reinterpret_cast<const uint4*>(hk_codes + rr * h_k_kv_stride + c_col));
+                        vv = __ldg(reinterpret_cast<const uint4*>(hv_codes + rr * h_v_kv_stride + c_col));
+                        ks_bits = __ldg(hk_scales + rr * h_k_sc_stride + s_col);
+                        vs_bits = __ldg(hv_scales + rr * h_v_sc_stride + s_col);
+                    }
+                } else {
+                    const size_t rr = (size_t) row;
+                    kv = __ldg(reinterpret_cast<const uint4*>(k_codes + rr * k_kv_stride + c_col));
+                    vv = __ldg(reinterpret_cast<const uint4*>(v_codes + rr * v_kv_stride + c_col));
+                    ks_bits = __ldg(k_scales + rr * k_sc_stride + s_col);
+                    vs_bits = __ldg(v_scales + rr * v_sc_stride + s_col);
+                }
+                {
+                    const __half2 sc2 = __half2half2(__ushort_as_half(ks_bits));
+                    __half2 ha, hb, hc, hd;
+                    unpack_i8x4_scaled_f16x2(kv.x, sc2, ha, hb);
+                    unpack_i8x4_scaled_f16x2(kv.y, sc2, hc, hd);
+                    *reinterpret_cast<uint4*>(s_K + off0) = make_uint4(
+                        *reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb),
+                        *reinterpret_cast<const uint32_t*>(&hc), *reinterpret_cast<const uint32_t*>(&hd));
+                    unpack_i8x4_scaled_f16x2(kv.z, sc2, ha, hb);
+                    unpack_i8x4_scaled_f16x2(kv.w, sc2, hc, hd);
+                    *reinterpret_cast<uint4*>(s_K + off1) = make_uint4(
+                        *reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb),
+                        *reinterpret_cast<const uint32_t*>(&hc), *reinterpret_cast<const uint32_t*>(&hd));
+                }
+                {
+                    const __half2 sc2 = __half2half2(__ushort_as_half(vs_bits));
+                    __half2 ha, hb, hc, hd;
+                    unpack_i8x4_scaled_f16x2(vv.x, sc2, ha, hb);
+                    unpack_i8x4_scaled_f16x2(vv.y, sc2, hc, hd);
+                    *reinterpret_cast<uint4*>(s_V + off0) = make_uint4(
+                        *reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb),
+                        *reinterpret_cast<const uint32_t*>(&hc), *reinterpret_cast<const uint32_t*>(&hd));
+                    unpack_i8x4_scaled_f16x2(vv.z, sc2, ha, hb);
+                    unpack_i8x4_scaled_f16x2(vv.w, sc2, hc, hd);
+                    *reinterpret_cast<uint4*>(s_V + off1) = make_uint4(
+                        *reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb),
+                        *reinterpret_cast<const uint32_t*>(&hc), *reinterpret_cast<const uint32_t*>(&hd));
+                }
+            } else {
+                *reinterpret_cast<uint4*>(s_K + off0) = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(s_K + off1) = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(s_V + off0) = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(s_V + off1) = make_uint4(0, 0, 0, 0);
             }
-            {
-                const __half2 sc2 = __half2half2(__ushort_as_half(vs_bits));
-                __half2 ha, hb, hc, hd;
-                unpack_i8x4_scaled_f16x2(vv.x, sc2, ha, hb);
-                unpack_i8x4_scaled_f16x2(vv.y, sc2, hc, hd);
-                *reinterpret_cast<uint4*>(s_V + off0) = make_uint4(
-                    *reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb),
-                    *reinterpret_cast<const uint32_t*>(&hc), *reinterpret_cast<const uint32_t*>(&hd));
-                unpack_i8x4_scaled_f16x2(vv.z, sc2, ha, hb);
-                unpack_i8x4_scaled_f16x2(vv.w, sc2, hc, hd);
-                *reinterpret_cast<uint4*>(s_V + off1) = make_uint4(
-                    *reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb),
-                    *reinterpret_cast<const uint32_t*>(&hc), *reinterpret_cast<const uint32_t*>(&hd));
-            }
-        } else {
-            *reinterpret_cast<uint4*>(s_K + off0) = make_uint4(0, 0, 0, 0);
-            *reinterpret_cast<uint4*>(s_K + off1) = make_uint4(0, 0, 0, 0);
-            *reinterpret_cast<uint4*>(s_V + off0) = make_uint4(0, 0, 0, 0);
-            *reinterpret_cast<uint4*>(s_V + off1) = make_uint4(0, 0, 0, 0);
         }
     }
 }
@@ -407,7 +660,7 @@ __device__ __forceinline__ void load_q8_sparse_kv_dual_to_f16_smem(
 //   - D=128, Bc=64: 16 KiB SMEM, 0 STACK, 0 LOCAL, 0 LDL, 0 STL, 0 I2F
 //   - D=64,  Bc=64:  8 KiB SMEM, 0 STACK, 0 LOCAL, 0 LDL, 0 STL, 0 I2F
 // ============================================================================
-template <int D, int GQA, int Bc>
+template <int D, int GQA, int Bc, bool RK4V4 = false>
 __global__ void __launch_bounds__(256, 1)
 fattn_q8_fp16tc_dense_sm75_kernel(FattnDenseParams p) {
     static_assert(D == 64 || D == 128 || D == 256);
@@ -524,9 +777,9 @@ fattn_q8_fp16tc_dense_sm75_kernel(FattnDenseParams p) {
     const int min_q_end = p.whole ? p.N_kv : min(p.N_kv, p.q_start_pos + q_tok0 + 1);
 
     for (int k0 = 0; k0 <= max_k; k0 += Bc) {
-        // ---- Phase 1: Cooperative Zero-I2F Q8_0 -> FP16 Unpack of K[Bc, D] into s_KV ----
-        load_q8_dense_tile_to_f16_smem<D, Bc, NT>(
-            p.Kc, p.Ks, p.kv_stride, p.sc_stride, kv_h, p.ring_mask, k0, p.N_kv, s_KV, tid);
+        // ---- Phase 1: Cooperative Zero-I2F Q8_0 / rk4v4 -> FP16 Unpack of K[Bc, D] into s_KV ----
+        load_q8_dense_tile_to_f16_smem<D, Bc, NT, RK4V4, true>(
+            p.Kc, p.Ks, p.k_kv_stride, p.k_sc_stride, kv_h, p.ring_mask, k0, p.N_kv, s_KV, tid);
         __syncthreads();
 
         // ---- Phase 2: Pure Back-to-Back LDSM.M88.4(K) + HMMA.1688.F32.F16 ----
@@ -628,10 +881,10 @@ fattn_q8_fp16tc_dense_sm75_kernel(FattnDenseParams p) {
             o_acc[dt][2] *= a_lo; o_acc[dt][3] *= a_lo;
         }
 
-        // ---- Phase 4: Reuse s_KV Union for Zero-I2F Q8_0 -> FP16 Unpack of V[Bc, D] ----
+        // ---- Phase 4: Reuse s_KV Union for Zero-I2F Q8_0 / rk4v4 -> FP16 Unpack of V[Bc, D] ----
         __syncthreads();
-        load_q8_dense_tile_to_f16_smem<D, Bc, NT>(
-            p.Vc, p.Vs, p.kv_stride, p.sc_stride, kv_h, p.ring_mask, k0, p.N_kv, s_KV, tid);
+        load_q8_dense_tile_to_f16_smem<D, Bc, NT, RK4V4, false>(
+            p.Vc, p.Vs, p.v_kv_stride, p.v_sc_stride, kv_h, p.ring_mask, k0, p.N_kv, s_KV, tid);
         __syncthreads();
 
         // ---- Phase 5: Hardware Transpose LDSM.MT88.4(V^T) + HMMA.1688.F32.F16 ----
@@ -709,7 +962,7 @@ fattn_q8_fp16tc_dense_sm75_kernel(FattnDenseParams p) {
 //   - Zero-I2F load of K/V into 16 KiB s_KV, LDSM.M88.2 / LDSM.MT88.4 + HMMA.1688.F32.F16
 //   - 4-warp online merge in 2 halves of D/2 inside s_KV -> 0 extra HBM workspace!
 // ============================================================================
-template <int D, bool HYBRID_UVA = false>
+template <int D, bool HYBRID_UVA = false, bool RK4V4 = false>
 __global__ void __launch_bounds__(128, (D == 256) ? 2 : 3)
 fattn_q8_fp16tc_qsa_sm75_kernel(FattnQsaParams p) {
     static_assert(D == 64 || D == 128 || D == 256);
@@ -787,9 +1040,9 @@ fattn_q8_fp16tc_qsa_sm75_kernel(FattnQsaParams p) {
         }
         __syncthreads();
 
-        // Phase 1: Zero-I2F Q8_0 -> FP16 Unpack of K[Bc=32, D]
-        load_q8_sparse_tile_to_f16_smem<D, Bc, NT, HYBRID_UVA>(
-            p.Kc, p.Ks, p.kv_stride, p.sc_stride, p.hKc, p.hKs, p.h_kv_stride, p.h_sc_stride,
+        // Phase 1: Zero-I2F Q8_0 / rk4v4 -> FP16 Unpack of K[Bc=32, D]
+        load_q8_sparse_tile_to_f16_smem<D, Bc, NT, HYBRID_UVA, RK4V4, true>(
+            p.Kc, p.Ks, p.k_kv_stride, p.k_sc_stride, p.hKc, p.hKs, p.h_k_kv_stride, p.h_k_sc_stride,
             kv_h, p.ring_mask, hot_lo, s_cell, s_KV, tid);
         __syncthreads();
 
@@ -836,10 +1089,10 @@ fattn_q8_fp16tc_qsa_sm75_kernel(FattnQsaParams p) {
             }
         }
 
-        // Phase 4: Zero-I2F Q8_0 -> FP16 Unpack of V[Bc=32, D]
+        // Phase 4: Zero-I2F Q8_0 / rk4v4 -> FP16 Unpack of V[Bc=32, D]
         __syncthreads();
-        load_q8_sparse_tile_to_f16_smem<D, Bc, NT, HYBRID_UVA>(
-            p.Vc, p.Vs, p.kv_stride, p.sc_stride, p.hVc, p.hVs, p.h_kv_stride, p.h_sc_stride,
+        load_q8_sparse_tile_to_f16_smem<D, Bc, NT, HYBRID_UVA, RK4V4, false>(
+            p.Vc, p.Vs, p.v_kv_stride, p.v_sc_stride, p.hVc, p.hVs, p.h_v_kv_stride, p.h_v_sc_stride,
             kv_h, p.ring_mask, hot_lo, s_cell, s_KV, tid);
         __syncthreads();
 
@@ -1164,10 +1417,14 @@ struct FattnQsaUnionParams {
     const uint16_t* hKs;
     const int8_t* hVc;
     const uint16_t* hVs;
-    size_t kv_stride;
-    size_t sc_stride;
-    size_t h_kv_stride;
-    size_t h_sc_stride;
+    size_t k_kv_stride;
+    size_t k_sc_stride;
+    size_t v_kv_stride;
+    size_t v_sc_stride;
+    size_t h_k_kv_stride;
+    size_t h_k_sc_stride;
+    size_t h_v_kv_stride;
+    size_t h_v_sc_stride;
     const int32_t* u_cells;
     const uint16_t* u_masks;
     const int32_t* u_counts;
@@ -1183,7 +1440,7 @@ struct FattnQsaUnionParams {
     int hot_margin;
 };
 
-template <int D, int GQA, int BR, int Bc, bool HYBRID_UVA = false>
+template <int D, int GQA, int BR, int Bc, bool HYBRID_UVA = false, bool RK4V4 = false>
 __global__ void __launch_bounds__((BR / 16) * 32, 1)
 fattn_q8_fp16tc_qsa_union_sm75_kernel(FattnQsaUnionParams p) {
     static_assert(D == 64 || D == 128 || D == 256);
@@ -1306,9 +1563,9 @@ fattn_q8_fp16tc_qsa_union_sm75_kernel(FattnQsaUnionParams p) {
         }
         __syncthreads();
 
-        // Phase 1: Cooperative Zero-I2F Q8_0 -> FP16 Unpack of K[Bc, D]
-        load_q8_sparse_tile_to_f16_smem<D, Bc, NT, HYBRID_UVA>(
-            p.Kc, p.Ks, p.kv_stride, p.sc_stride, p.hKc, p.hKs, p.h_kv_stride, p.h_sc_stride,
+        // Phase 1: Cooperative Zero-I2F Q8_0 / rk4v4 -> FP16 Unpack of K[Bc, D]
+        load_q8_sparse_tile_to_f16_smem<D, Bc, NT, HYBRID_UVA, RK4V4, true>(
+            p.Kc, p.Ks, p.k_kv_stride, p.k_sc_stride, p.hKc, p.hKs, p.h_k_kv_stride, p.h_k_sc_stride,
             kv_h, p.ring_mask, hot_lo, s_cell, s_KV, tid);
         __syncthreads();
 
@@ -1398,10 +1655,10 @@ fattn_q8_fp16tc_qsa_union_sm75_kernel(FattnQsaUnionParams p) {
             }
         }
 
-        // Phase 4: Cooperative Zero-I2F Q8_0 -> FP16 Unpack of V[Bc, D]
+        // Phase 4: Cooperative Zero-I2F Q8_0 / rk4v4 -> FP16 Unpack of V[Bc, D]
         __syncthreads();
-        load_q8_sparse_tile_to_f16_smem<D, Bc, NT, HYBRID_UVA>(
-            p.Vc, p.Vs, p.kv_stride, p.sc_stride, p.hVc, p.hVs, p.h_kv_stride, p.h_sc_stride,
+        load_q8_sparse_tile_to_f16_smem<D, Bc, NT, HYBRID_UVA, RK4V4, false>(
+            p.Vc, p.Vs, p.v_kv_stride, p.v_sc_stride, p.hVc, p.hVs, p.h_v_kv_stride, p.h_v_sc_stride,
             kv_h, p.ring_mask, hot_lo, s_cell, s_KV, tid);
         __syncthreads();
 
@@ -1466,7 +1723,7 @@ fattn_q8_fp16tc_qsa_union_sm75_kernel(FattnQsaUnionParams p) {
 //   - __ldg coalesced Q8_0 unpack + float2 STG.64 epilogue
 //   - DUAL_KV_SMEM=true (Bc=16): separates s_K[8 KiB] + s_V[8 KiB] = 16 KiB (still 2 CTAs/SM),
 //     fusing K+V load into one pass and running QK^T -> Softmax -> PV with ZERO sync between them (2 syncs/tile).
-template <int D, int GQA, int BR, int Bc, bool HYBRID_UVA = false, bool DUAL_KV_SMEM = false>
+template <int D, int GQA, int BR, int Bc, bool HYBRID_UVA = false, bool DUAL_KV_SMEM = false, bool RK4V4 = false>
 __global__ void __launch_bounds__((BR / 16) * 32, 1)
 fattn_q8_fp16tc_qsa_union_m14_sm75_kernel(FattnQsaUnionParams p) {
     static_assert(D == 256 && GQA == 8 && (BR == 32 || BR == 64));
@@ -1598,15 +1855,15 @@ fattn_q8_fp16tc_qsa_union_m14_sm75_kernel(FattnQsaUnionParams p) {
         const int next_slot = slot ^ 1;
 
         if constexpr (DUAL_KV_SMEM) {
-            load_q8_sparse_kv_dual_to_f16_smem<D, Bc, NT, HYBRID_UVA>(
-                p.Kc, p.Ks, p.Vc, p.Vs, p.kv_stride, p.sc_stride,
-                p.hKc, p.hKs, p.hVc, p.hVs, p.h_kv_stride, p.h_sc_stride,
+            load_q8_sparse_kv_dual_to_f16_smem<D, Bc, NT, HYBRID_UVA, RK4V4>(
+                p.Kc, p.Ks, p.Vc, p.Vs, p.k_kv_stride, p.k_sc_stride, p.v_kv_stride, p.v_sc_stride,
+                p.hKc, p.hKs, p.hVc, p.hVs, p.h_k_kv_stride, p.h_k_sc_stride, p.h_v_kv_stride, p.h_v_sc_stride,
                 kv_h, p.ring_mask, hot_lo, s_cell[slot], s_K, s_V, tid);
             if (next_c < n_union) load_meta(next_c, next_slot);
             __syncthreads();
         } else {
-            load_q8_sparse_tile_ldg_to_f16_smem<D, Bc, NT, HYBRID_UVA>(
-                p.Kc, p.Ks, p.kv_stride, p.sc_stride, p.hKc, p.hKs, p.h_kv_stride, p.h_sc_stride,
+            load_q8_sparse_tile_ldg_to_f16_smem<D, Bc, NT, HYBRID_UVA, RK4V4, true>(
+                p.Kc, p.Ks, p.k_kv_stride, p.k_sc_stride, p.hKc, p.hKs, p.h_k_kv_stride, p.h_k_sc_stride,
                 kv_h, p.ring_mask, hot_lo, s_cell[slot], s_K, tid);
             __syncthreads();
         }
@@ -1707,8 +1964,8 @@ fattn_q8_fp16tc_qsa_union_m14_sm75_kernel(FattnQsaUnionParams p) {
 
         if constexpr (!DUAL_KV_SMEM) {
             __syncthreads();
-            load_q8_sparse_tile_ldg_to_f16_smem<D, Bc, NT, HYBRID_UVA>(
-                p.Vc, p.Vs, p.kv_stride, p.sc_stride, p.hVc, p.hVs, p.h_kv_stride, p.h_sc_stride,
+            load_q8_sparse_tile_ldg_to_f16_smem<D, Bc, NT, HYBRID_UVA, RK4V4, false>(
+                p.Vc, p.Vs, p.v_kv_stride, p.v_sc_stride, p.hVc, p.hVs, p.h_v_kv_stride, p.h_v_sc_stride,
                 kv_h, p.ring_mask, hot_lo, s_cell[slot], s_V, tid);
             if (next_c < n_union) load_meta(next_c, next_slot);
             __syncthreads();
@@ -1805,41 +2062,58 @@ void configure_fattn_attrs_once() {
         cfg(fattn_q8_fp16tc_qsa_union_sm75_kernel<64,  4,  64, 64, false>,  8192);
         cfg(fattn_q8_fp16tc_qsa_union_sm75_kernel<64,  8, 128, 64, true>,   8192);
         cfg(fattn_q8_fp16tc_qsa_union_sm75_kernel<64,  4,  64, 64, true>,   8192);
-        cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, 64, 16, false, true>,  16384);
-        cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, 64, 16, true,  true>,  16384);
-        cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, 32, 16, false, true>,  16384);
-        cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, 32, 16, true,  true>,  16384);
+        cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, 64, 16, false, true, false>,  16384);
+        cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, 64, 16, true,  true, false>,  16384);
+        cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, 32, 16, false, true, false>,  16384);
+        cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, 32, 16, true,  true, false>,  16384);
+        // Shale v0.8 rk4v4 (D=256) FlashAttention kernels
+        cfg(fattn_q8_fp16tc_dense_sm75_kernel<256, 1, 32, true>, 16384);
+        cfg(fattn_q8_fp16tc_dense_sm75_kernel<256, 2, 32, true>, 16384);
+        cfg(fattn_q8_fp16tc_dense_sm75_kernel<256, 4, 32, true>, 16384);
+        cfg(fattn_q8_fp16tc_dense_sm75_kernel<256, 8, 32, true>, 16384);
+        cfg(fattn_q8_fp16tc_qsa_sm75_kernel<256, false, true>, 16384);
+        cfg(fattn_q8_fp16tc_qsa_sm75_kernel<256, true,  true>, 16384);
+        cfg(fattn_q8_fp16tc_qsa_union_sm75_kernel<256, 8, 128, 32, false, true>, 16384);
+        cfg(fattn_q8_fp16tc_qsa_union_sm75_kernel<256, 8,  64, 32, false, true>, 16384);
+        cfg(fattn_q8_fp16tc_qsa_union_sm75_kernel<256, 4,  64, 32, false, true>, 16384);
+        cfg(fattn_q8_fp16tc_qsa_union_sm75_kernel<256, 8, 128, 32, true,  true>, 16384);
+        cfg(fattn_q8_fp16tc_qsa_union_sm75_kernel<256, 8,  64, 32, true,  true>, 16384);
+        cfg(fattn_q8_fp16tc_qsa_union_sm75_kernel<256, 4,  64, 32, true,  true>, 16384);
+        cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, 64, 16, false, true, true>, 16384);
+        cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, 64, 16, true,  true, true>, 16384);
+        cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, 32, 16, false, true, true>, 16384);
+        cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, 32, 16, true,  true, true>, 16384);
         cudaGetLastError();
     });
 }
 
-template <int D, int GQA, int Bc>
+template <int D, int GQA, int Bc, bool RK4V4 = false>
 void launch_dense_gqa(const FattnDenseParams& p, cudaStream_t s) {
     constexpr int Br = 128;
     constexpr int TOK_PER_CTA = Br / GQA;
     const dim3 grid((p.N_q + TOK_PER_CTA - 1) / TOK_PER_CTA, p.kv_heads);
     const size_t smem = (size_t) Bc * D * sizeof(__half);
-    fattn_q8_fp16tc_dense_sm75_kernel<D, GQA, Bc><<<grid, 256, smem, s>>>(p);
+    fattn_q8_fp16tc_dense_sm75_kernel<D, GQA, Bc, RK4V4><<<grid, 256, smem, s>>>(p);
 }
 
-template <int D, int Bc>
+template <int D, int Bc, bool RK4V4 = false>
 bool dispatch_dense_gqa(int G, const FattnDenseParams& p, cudaStream_t s) {
     switch (G) {
-        case 1: launch_dense_gqa<D, 1, Bc>(p, s); break;
-        case 2: launch_dense_gqa<D, 2, Bc>(p, s); break;
-        case 4: launch_dense_gqa<D, 4, Bc>(p, s); break;
-        case 8: launch_dense_gqa<D, 8, Bc>(p, s); break;
+        case 1: launch_dense_gqa<D, 1, Bc, RK4V4>(p, s); break;
+        case 2: launch_dense_gqa<D, 2, Bc, RK4V4>(p, s); break;
+        case 4: launch_dense_gqa<D, 4, Bc, RK4V4>(p, s); break;
+        case 8: launch_dense_gqa<D, 8, Bc, RK4V4>(p, s); break;
         default: return false;
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "fattn_q8_dense_sm75: %s\n", cudaGetErrorString(e));
+        std::fprintf(stderr, "fattn_%s_dense_sm75: %s\n", RK4V4 ? "rk4v4" : "q8", cudaGetErrorString(e));
         std::exit(1);
     }
     return true;
 }
 
-template <int D, int GQA, int BR, int Bc>
+template <int D, int GQA, int BR, int Bc, bool RK4V4 = false>
 bool launch_qsa_union_cfg(const float* q, Kvq8 kq8, Kvq8 vq8,
                           const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                           float* out, int n_head, int kv_heads, int rows,
@@ -1854,10 +2128,14 @@ bool launch_qsa_union_cfg(const float* q, Kvq8 kq8, Kvq8 vq8,
     const int max_slice_groups = (int) std::min<size_t>((scratch_floats - 4) / per_group_floats, (size_t) ((rows + T_GRP - 1) / T_GRP));
     if (max_slice_groups < 1) return false;
 
-    const size_t kv_stride   = kq8.rs ? kq8.rs : (size_t) kv_heads * D;
-    const size_t sc_stride   = kq8.ss ? kq8.ss : (kv_stride >> 5);
-    const size_t h_kv_stride = kq8.h_rs ? kq8.h_rs : (size_t) kv_heads * D;
-    const size_t h_sc_stride = kq8.h_ss ? kq8.h_ss : (h_kv_stride >> 5);
+    const size_t k_kv_stride   = kq8.rs   ? kq8.rs   : (RK4V4 ? (size_t) kv_heads * (D / 2)  : (size_t) kv_heads * D);
+    const size_t k_sc_stride   = kq8.ss   ? kq8.ss   : (RK4V4 ? (size_t) kv_heads * (D / 64) : (k_kv_stride >> 5));
+    const size_t v_kv_stride   = vq8.rs   ? vq8.rs   : (RK4V4 ? (size_t) kv_heads * (D / 2)  : (size_t) kv_heads * D);
+    const size_t v_sc_stride   = vq8.ss   ? vq8.ss   : (RK4V4 ? (size_t) kv_heads * (D / 32) : (v_kv_stride >> 5));
+    const size_t h_k_kv_stride = kq8.h_rs ? kq8.h_rs : (RK4V4 ? (size_t) kv_heads * (D / 2)  : (size_t) kv_heads * D);
+    const size_t h_k_sc_stride = kq8.h_ss ? kq8.h_ss : (RK4V4 ? (size_t) kv_heads * (D / 64) : (h_k_kv_stride >> 5));
+    const size_t h_v_kv_stride = vq8.h_rs ? vq8.h_rs : (RK4V4 ? (size_t) kv_heads * (D / 2)  : (size_t) kv_heads * D);
+    const size_t h_v_sc_stride = vq8.h_ss ? vq8.h_ss : (RK4V4 ? (size_t) kv_heads * (D / 32) : (h_v_kv_stride >> 5));
     const size_t smem        = (size_t) Bc * D * sizeof(__half);
     const bool hybrid_uva    = (kq8.h_codes && kq8.h_scales && vq8.h_codes && vq8.h_scales && ring_mask > 0);
     const int slice_step_rows = max_slice_groups * T_GRP;
@@ -1878,7 +2156,8 @@ bool launch_qsa_union_cfg(const float* q, Kvq8 kq8, Kvq8 vq8,
             q + (size_t) r0 * n_head * D,
             kq8.codes, kq8.scales, vq8.codes, vq8.scales,
             kq8.h_codes, kq8.h_scales, vq8.h_codes, vq8.h_scales,
-            kv_stride, sc_stride, h_kv_stride, h_sc_stride,
+            k_kv_stride, k_sc_stride, v_kv_stride, v_sc_stride,
+            h_k_kv_stride, h_k_sc_stride, h_v_kv_stride, h_v_sc_stride,
             u_cells, u_masks, u_counts,
             out + (size_t) r0 * n_head * D,
             (long long) pos, at, u_cap, slice_rows, n_head, kv_heads,
@@ -1887,30 +2166,30 @@ bool launch_qsa_union_cfg(const float* q, Kvq8 kq8, Kvq8 vq8,
         if constexpr (D == 256 && GQA == 8 && (BR == 32 || BR == 64) && Bc == 32) {
             if (fattn_m14_opt_mask() & 4) {
                 if (hybrid_uva)
-                    fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, BR, 16, true, true><<<dim3(slice_groups, kv_heads), NT, 16384, s>>>(p);
+                    fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, BR, 16, true, true, RK4V4><<<dim3(slice_groups, kv_heads), NT, 16384, s>>>(p);
                 else
-                    fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, BR, 16, false, true><<<dim3(slice_groups, kv_heads), NT, 16384, s>>>(p);
+                    fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, BR, 16, false, true, RK4V4><<<dim3(slice_groups, kv_heads), NT, 16384, s>>>(p);
                 continue;
             }
         }
         if constexpr (BR >= 64) {
             if (hybrid_uva)
-                fattn_q8_fp16tc_qsa_union_sm75_kernel<D, GQA, BR, Bc, true><<<dim3(slice_groups, kv_heads), NT, smem, s>>>(p);
+                fattn_q8_fp16tc_qsa_union_sm75_kernel<D, GQA, BR, Bc, true, RK4V4><<<dim3(slice_groups, kv_heads), NT, smem, s>>>(p);
             else
-                fattn_q8_fp16tc_qsa_union_sm75_kernel<D, GQA, BR, Bc, false><<<dim3(slice_groups, kv_heads), NT, smem, s>>>(p);
+                fattn_q8_fp16tc_qsa_union_sm75_kernel<D, GQA, BR, Bc, false, RK4V4><<<dim3(slice_groups, kv_heads), NT, smem, s>>>(p);
         } else {
             return false;
         }
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "fattn_q8_qsa_union_sm75: %s\n", cudaGetErrorString(e));
+        std::fprintf(stderr, "fattn_%s_qsa_union_sm75: %s\n", RK4V4 ? "rk4v4" : "q8", cudaGetErrorString(e));
         std::exit(1);
     }
     return true;
 }
 
-template <int D>
+template <int D, bool RK4V4 = false>
 bool launch_qsa_dim(const float* q, Kvq8 kq8, Kvq8 vq8,
                     const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                     float* out, int n_head, int kv_heads, int G, int rows,
@@ -1922,44 +2201,49 @@ bool launch_qsa_dim(const float* q, Kvq8 kq8, Kvq8 vq8,
         constexpr int Bc = (D == 256) ? 32 : 64;
         if (G == 8) {
             if (u_mode == 4 && D == 256 && (fattn_m14_opt_mask() & 4)) {
-                if (launch_qsa_union_cfg<256, 8, 32, 32>(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, n_head, kv_heads,
-                                                         rows, scale, ring_mask, s, pos, at, hot_margin, scratch_buf, scratch_floats))
+                if (launch_qsa_union_cfg<256, 8, 32, 32, RK4V4>(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, n_head, kv_heads,
+                                                                rows, scale, ring_mask, s, pos, at, hot_margin, scratch_buf, scratch_floats))
                     return true;
             }
             if (u_mode == 8 && D == 256) {
-                if (launch_qsa_union_cfg<256, 8, 64, 32>(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, n_head, kv_heads,
-                                                         rows, scale, ring_mask, s, pos, at, hot_margin, scratch_buf, scratch_floats))
+                if (launch_qsa_union_cfg<256, 8, 64, 32, RK4V4>(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, n_head, kv_heads,
+                                                                rows, scale, ring_mask, s, pos, at, hot_margin, scratch_buf, scratch_floats))
                     return true;
             }
-            if (launch_qsa_union_cfg<D, 8, 128, Bc>(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, n_head, kv_heads,
-                                                    rows, scale, ring_mask, s, pos, at, hot_margin, scratch_buf, scratch_floats))
+            if (launch_qsa_union_cfg<D, 8, 128, Bc, RK4V4>(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, n_head, kv_heads,
+                                                           rows, scale, ring_mask, s, pos, at, hot_margin, scratch_buf, scratch_floats))
                 return true;
         } else if (G == 4) {
-            if (launch_qsa_union_cfg<D, 4, 64, Bc>(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, n_head, kv_heads,
-                                                   rows, scale, ring_mask, s, pos, at, hot_margin, scratch_buf, scratch_floats))
+            if (launch_qsa_union_cfg<D, 4, 64, Bc, RK4V4>(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, n_head, kv_heads,
+                                                          rows, scale, ring_mask, s, pos, at, hot_margin, scratch_buf, scratch_floats))
                 return true;
         }
     }
-    const size_t kv_stride = kq8.rs ? kq8.rs : (size_t) kv_heads * D;
-    const size_t sc_stride = kq8.ss ? kq8.ss : (kv_stride >> 5);
-    const size_t h_kv_stride = kq8.h_rs ? kq8.h_rs : (size_t) kv_heads * D;
-    const size_t h_sc_stride = kq8.h_ss ? kq8.h_ss : (h_kv_stride >> 5);
+    const size_t k_kv_stride   = kq8.rs   ? kq8.rs   : (RK4V4 ? (size_t) kv_heads * (D / 2)  : (size_t) kv_heads * D);
+    const size_t k_sc_stride   = kq8.ss   ? kq8.ss   : (RK4V4 ? (size_t) kv_heads * (D / 64) : (k_kv_stride >> 5));
+    const size_t v_kv_stride   = vq8.rs   ? vq8.rs   : (RK4V4 ? (size_t) kv_heads * (D / 2)  : (size_t) kv_heads * D);
+    const size_t v_sc_stride   = vq8.ss   ? vq8.ss   : (RK4V4 ? (size_t) kv_heads * (D / 32) : (v_kv_stride >> 5));
+    const size_t h_k_kv_stride = kq8.h_rs ? kq8.h_rs : (RK4V4 ? (size_t) kv_heads * (D / 2)  : (size_t) kv_heads * D);
+    const size_t h_k_sc_stride = kq8.h_ss ? kq8.h_ss : (RK4V4 ? (size_t) kv_heads * (D / 64) : (h_k_kv_stride >> 5));
+    const size_t h_v_kv_stride = vq8.h_rs ? vq8.h_rs : (RK4V4 ? (size_t) kv_heads * (D / 2)  : (size_t) kv_heads * D);
+    const size_t h_v_sc_stride = vq8.h_ss ? vq8.h_ss : (RK4V4 ? (size_t) kv_heads * (D / 32) : (h_v_kv_stride >> 5));
     const size_t smem = (size_t) 32 * D * sizeof(__half);
     const bool hybrid_uva = (kq8.h_codes && kq8.h_scales && vq8.h_codes && vq8.h_scales && ring_mask > 0);
     const FattnQsaParams p{
         q, kq8.codes, kq8.scales, vq8.codes, vq8.scales,
         kq8.h_codes, kq8.h_scales, vq8.h_codes, vq8.h_scales,
-        kv_stride, sc_stride, h_kv_stride, h_sc_stride,
+        k_kv_stride, k_sc_stride, v_kv_stride, v_sc_stride,
+        h_k_kv_stride, h_k_sc_stride, h_v_kv_stride, h_v_sc_stride,
         sel_ids, sel_count, out, (long long) pos, at,
         sel_cap, n_head, kv_heads, G, scale * kLog2E, ring_mask, std::max(16, hot_margin)
     };
     if (hybrid_uva)
-        fattn_q8_fp16tc_qsa_sm75_kernel<D, true><<<dim3(rows, kv_heads), 128, smem, s>>>(p);
+        fattn_q8_fp16tc_qsa_sm75_kernel<D, true, RK4V4><<<dim3(rows, kv_heads), 128, smem, s>>>(p);
     else
-        fattn_q8_fp16tc_qsa_sm75_kernel<D, false><<<dim3(rows, kv_heads), 128, smem, s>>>(p);
+        fattn_q8_fp16tc_qsa_sm75_kernel<D, false, RK4V4><<<dim3(rows, kv_heads), 128, smem, s>>>(p);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "fattn_q8_qsa_sm75: %s\n", cudaGetErrorString(e));
+        std::fprintf(stderr, "fattn_%s_qsa_sm75: %s\n", RK4V4 ? "rk4v4" : "q8", cudaGetErrorString(e));
         std::exit(1);
     }
     return true;
@@ -2002,7 +2286,7 @@ bool fattn_q8_dense_sm75(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
     const size_t sc_stride = kq8.ss ? kq8.ss : (kv_stride >> 5);
     const FattnDenseParams p{
         q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, out, ml_out,
-        kv_stride, sc_stride, (int) pos, n, (int) (pos + n),
+        kv_stride, sc_stride, kv_stride, sc_stride, (int) pos, n, (int) (pos + n),
         n_head, kv_heads, scale * kLog2E, ring_mask, whole
     };
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
@@ -2038,6 +2322,51 @@ bool fattn_q8_qsa_sm75(const float* q, Kvq8 kq8, Kvq8 vq8,
     }
 }
 
+bool fattn_rk4v4_dense_sm75(const float* q, Kvq8 kq, Kvq8 vq, int64_t pos, int n,
+                            float* out, int dim, int n_head, int kv_heads, float scale,
+                            void* stream, bool whole, float* ml_out, int ring) {
+    if (!fattn_q8_sm75_available()) return false;
+    if (dim != 256) return false;
+    if (!q || !kq.codes || !kq.scales || !vq.codes || !vq.scales || !out) return false;
+    if (n < 1 || pos + n <= 0 || kv_heads <= 0 || n_head <= 0 || (n_head % kv_heads) != 0) return false;
+    if (ring > 0 && (ring & (ring - 1)) != 0) return false;
+    const int ring_mask = (ring > 0) ? (ring - 1) : 0;
+    const int G = n_head / kv_heads;
+    if (G != 1 && G != 2 && G != 4 && G != 8) return false;
+
+    const size_t k_kv_stride = kq.rs ? kq.rs : (size_t) kv_heads * 128u;
+    const size_t k_sc_stride = kq.ss ? kq.ss : (size_t) kv_heads * 4u;
+    const size_t v_kv_stride = vq.rs ? vq.rs : (size_t) kv_heads * 128u;
+    const size_t v_sc_stride = vq.ss ? vq.ss : (size_t) kv_heads * 8u;
+    const FattnDenseParams p{
+        q, kq.codes, kq.scales, vq.codes, vq.scales, out, ml_out,
+        k_kv_stride, k_sc_stride, v_kv_stride, v_sc_stride, (int) pos, n, (int) (pos + n),
+        n_head, kv_heads, scale * kLog2E, ring_mask, whole
+    };
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    return dispatch_dense_gqa<256, 32, true>(G, p, s);
+}
+
+bool fattn_rk4v4_qsa_sm75(const float* q, Kvq8 kq, Kvq8 vq,
+                          const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                          float* out, int dim, int n_head, int kv_heads, int rows, float scale,
+                          int ring, void* stream,
+                          int64_t pos, const long long* at, int hot_margin,
+                          float* scratch_buf, size_t scratch_floats) {
+    if (!fattn_q8_sm75_available()) return false;
+    if (dim != 256) return false;
+    if (!q || !kq.codes || !kq.scales || !vq.codes || !vq.scales || !sel_ids || !sel_count || !out) return false;
+    if (rows <= 0 || sel_cap <= 0 || kv_heads <= 0 || n_head <= 0 || (n_head % kv_heads) != 0) return false;
+    if (ring > 0 && (ring & (ring - 1)) != 0) return false;
+    const int ring_mask = (ring > 0) ? (ring - 1) : 0;
+    const int G = n_head / kv_heads;
+    if (G < 1 || G > 8) return false;
+
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    return launch_qsa_dim<256, true>(q, kq, vq, sel_ids, sel_cap, sel_count, out, n_head, kv_heads, G, rows,
+                                     scale, ring_mask, s, pos, at, hot_margin, scratch_buf, scratch_floats);
+}
+
 }  // namespace strata::poly
 
 #else  // HIP / Metal
@@ -2050,6 +2379,11 @@ bool fattn_q8_dense_sm75(const float*, Kvq8, Kvq8, int64_t, int, float*, int, in
 bool fattn_q8_qsa_sm75(const float*, Kvq8, Kvq8, const int32_t*, int, const int32_t*,
                        float*, int, int, int, int, float, int, void*,
                        int64_t, const long long*, int, float*, size_t) { return false; }
+bool fattn_rk4v4_dense_sm75(const float*, Kvq8, Kvq8, int64_t, int, float*, int, int, int, float,
+                            void*, bool, float*, int) { return false; }
+bool fattn_rk4v4_qsa_sm75(const float*, Kvq8, Kvq8, const int32_t*, int, const int32_t*,
+                          float*, int, int, int, int, float, int, void*,
+                          int64_t, const long long*, int, float*, size_t) { return false; }
 }  // namespace strata::poly
 
 #endif

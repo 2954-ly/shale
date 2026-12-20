@@ -51,6 +51,12 @@
 #endif
 
 #include "strata/core/vision_shm.hpp"
+#if defined(STRATA_POLY_INPROC_VISION)
+#include "gguf_lite.h"
+#include "image_prep.h"
+#include "vit_geometry.h"
+#include "vit_gpu.h"
+#endif
 
 #ifndef STRATA_VERSION
 #define STRATA_VERSION "dev"
@@ -564,6 +570,19 @@ struct Session {
     std::string pin_dir;                  // --pin-dir: folder of persisted <name>.bin named prefix pins
     std::vector<Engine::CoRead> co_read;  // BCO: prompts for generate()'s first read() to take along
     bool co_done = false;                 // and that read took them
+#if defined(STRATA_POLY_INPROC_VISION)
+    struct InprocVision {
+        strata_vit::Gguf gg;
+        strata_vit::VitGeometry geo;
+        strata_vit::VitGpu gpu;
+        bool loaded = false;
+        int max_tokens = 1024;
+        int min_tokens = 0;
+        strata::vision_shm::ShmRegion in_shm;
+        std::unordered_map<std::string, strata::vision_shm::ShmRegion> held_handles;
+    };
+    std::unique_ptr<InprocVision> vision;
+#endif
 
     static uint64_t min_free_mib_to_bytes(int64_t mib) {
         const uint64_t clamped = (uint64_t) std::max<int64_t>(mib, 0);
@@ -654,6 +673,18 @@ struct Session {
         Result r;
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
+        static const bool df2_use_env = [] {
+            const char* v = std::getenv("STRATA_DF2_USE");
+            return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
+        }();
+        static const bool df2_breaker_on = [] {
+            const char* v = std::getenv("STRATA_DF2_BREAKER");
+            return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
+        }();
+        const bool df2_loaded = engine.has_dflash2();   // a real --dflash2 drafter, not a native block guess
+        bool use_df2 = df2_loaded ? df2_use_env : true;
+        // Re-arm DFlash2 BEFORE resume() & prefill so a prior request's breaker pause never starves this request's taps!
+        engine.set_df2_active(use_df2);
         engine.images(pictures.at.data(), (int) pictures.at.size());
         r.resume = kept.resume(ids);
         if (const size_t freed = engine.trim_kv(n)) {
@@ -760,9 +791,18 @@ struct Session {
         t0 = Clock::now();
         std::vector<int32_t> history = kept.seq();
         std::replace_if(history.begin(), history.end(), [](int32_t t) { return t < 0; }, pad);
+        static const bool suffix_cursor_on = [] {
+            const char* v = std::getenv("STRATA_SUFFIX_CURSOR");
+            return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
+        }();
         if (look) {
-            repeats.reset();
-            repeats.append(history.data(), history.size());
+            repeats.set_cursor_enabled(suffix_cursor_on);
+            if (suffix_cursor_on) {
+                repeats.sync_history(history.data(), history.size());
+            } else {
+                repeats.reset();
+                repeats.append(history.data(), history.size());
+            }
         }
         const auto pick = [&](const float* logits, bool already_penalized = false) {
             picked_from = logits;
@@ -866,6 +906,24 @@ struct Session {
             return true;
         };
         if (max_new > 0) {
+            // Deterministic window sizing for greedy (T=0) and explicit STRATA_GUESS_FIXED=1 / STRATA_SPEC_FIXED=1:
+            // isolate policy + guesses per request and freeze wall-clock cost updates so identical prompts always
+            // traverse the exact same verification window sequence (avoiding GPU batch-width 1-2 ULP argmax flips).
+            // Set STRATA_T0_FIXED=0 or STRATA_GUESS_FIXED=0 to revert T=0 to live wall-clock adaptation.
+            static const bool t0_fixed_on = [] {
+                const char* v = std::getenv("STRATA_T0_FIXED");
+                return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
+            }();
+            const int guess_ov = Guesses::fixed_env_override();
+            const bool fixed_det = (guess_ov == 1) || (guess_ov != 0 && s.temperature <= 0.f && t0_fixed_on);
+            strata::spec::DraftPolicy det_policy(most);
+            Guesses det_guesses;
+            if (fixed_det) {
+                if (!det_policy.fixed()) det_policy.set_fixed_costs(nullptr, 0);
+                det_guesses.set_fixed(true);
+            }
+            strata::spec::DraftPolicy& req_policy = fixed_det ? det_policy : policy;
+            Guesses& req_guesses = fixed_det ? det_guesses : guesses;
             int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
             float dp[strata::spec::DraftPolicy::kMaxT];
             const int block_window = (engine.guesses_at_once() || Guesses::dyn_window_enabled()) ? most : kBlockWindow;
@@ -877,21 +935,8 @@ struct Session {
             // The breaker watches the block's accepted drafts a round: when their average over a small window is below
             // one -- the block's extra tokens no longer pay for its draft -- it pauses DFlash2 for the rest of THIS
             // request and the loop falls back to lookup3 (repeats) and plain token-at-a-time decode, silently.
-            static const bool df2_use_env = [] {
-                const char* v = std::getenv("STRATA_DF2_USE");
-                return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
-            }();
-            static const bool df2_breaker_on = [] {
-                const char* v = std::getenv("STRATA_DF2_BREAKER");
-                return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
-            }();
             constexpr int kDf2Window = 8;
-            const bool df2_loaded = engine.has_dflash2();   // a real --dflash2 drafter, not a native block guess
-            // With no DFlash2 loaded, keep use_df2 true so the native lookup3 block guess is never disabled;
-            // the breaker below is additionally gated on df2_loaded so it can never misfire on lookup3.
-            bool use_df2 = df2_loaded ? df2_use_env : true;
             int df2_acc = 0, df2_rounds = 0;
-            engine.set_df2_active(use_df2);   // re-arm DFlash2 per request (a breaker pause is this request only)
             int32_t t = pick(engine.logits());   // picked, and not shown yet
             while (show(t)) {
                 maybe_shrink_host_ram(false);
@@ -900,37 +945,76 @@ struct Session {
                 const bool room = engine.pos() + most <= engine.max_context();
                 const int offered = look && room ? repeats.propose(most - 1, w + 1) : 0;
                 const int match = repeats.last_match();
-                const int repeat_widest = match >= kCopyMatch ? most : std::min(most, kBlockWindow);
-                const int widest = match >= kCopyMatch ? most : std::min(most, block_window);   // this round's window
+                const bool cursor_hit = suffix_cursor_on && offered > 0 && repeats.last_cursor_hit();
+                const int copy_thresh = suffix_cursor_on ? 6 : kCopyMatch;
+                const int repeat_widest = (cursor_hit || match >= copy_thresh) ? most : std::min(most, kBlockWindow);
+                const int widest = (cursor_hit || match >= copy_thresh) ? most : std::min(most, block_window);   // this round's window
                 const int k = std::min(offered, repeat_widest - 1);
+                // Wave A3 (STRATA_SUFFIX_CURSOR=1): when an active edit cursor continues or a 6-gram exact match
+                // supplies >= min(4, widest - 1) draft tokens (on T=0 or >=8-tok match on T>0), bypass DFlash2/MTP
+                // drafting (0 ms draft latency) without polluting df2_breaker; target verification stays 100% lossless.
+                const bool suffix_fast_bypass =
+                    suffix_cursor_on && (s.temperature <= 0.0f || match >= 8) &&
+                    (cursor_hit || match >= 6) && k > 0 && k >= std::min(4, widest - 1);
                 // A repeat that fills the window, from a match of a length that has been right nine times in ten,
                 // is taken as it is: the block would mostly say the same, and asking it takes time.  Otherwise the
                 // block guesses, each guess from the one before, while a guess more pays (Guesses).
                 const bool blocks =
-                    use_df2 && engine.drafts() && room && !(k == widest - 1 && policy.lookup_rate(match) >= 0.9);
-                const bool ask = guesses.begin(blocks, policy, engine.guesses_at_once());
+                    use_df2 && engine.drafts() && room && !suffix_fast_bypass &&
+                    !(k == widest - 1 && req_policy.lookup_rate(match) >= 0.9);
+                const bool ask = req_guesses.begin(blocks, req_policy, engine.guesses_at_once());
                 // the round's time, as the policy counts it: a window of `in` tokens wrote n of them
                 const auto count = [&](int in, int n, bool fused = false) {
-                    return guesses.end(in, n, ms_since(round), engine.took_record(), fused);
+                    return req_guesses.end(in, n, ms_since(round), engine.took_record(), fused);
                 };
                 const bool have_prefetched =
                     prefetched_draft && prefetched_anchor == t && prefetched_pos == engine.pos() && engine.fused_draft_ready();
                 prefetched_draft = false;
-                strata::spec::DraftPolicy::Pick use = policy.choose(1, k, match);
+                strata::spec::DraftPolicy::Pick use = req_policy.choose(1, k, match);
+                if (suffix_fast_bypass && (!use.lookup || (cursor_hit && use.t < req_policy.fit(k + 1)))) {
+                    const int t_fit = req_policy.fit(k + 1);
+                    if (t_fit > 1) {
+                        use.lookup = true;
+                        use.t = t_fit;
+                    }
+                }
                 int dcut_sent = 0;
                 int n_d = 0;
                 if (ask) {
+                    static const float spec_alpha = [] {
+                        const char* v = std::getenv("STRATA_SPEC_ALPHA");
+                        if (v && v[0] != '\0') {
+                            const float a = std::strtof(v, nullptr);
+                            if (a > 0.0f && a <= 2.0f) return a;
+                        }
+                        return 1.00f;
+                    }();
                     const int max_d = std::min(most, block_window) - 1;
+                    auto arm_block_spec = [&]() {
+                        if (use_spec_reject && engine.guesses_at_once()) {
+                            Engine::BlockDraftSpec bsp{};
+                            bsp.temperature = s.temperature * spec_alpha;
+                            bsp.top_p = s.top_p;
+                            bsp.min_p = s.min_p;
+                            bsp.top_k = s.top_k;
+                            const int nu = std::min(max_d, 8);
+                            for (int i = 0; i < nu; ++i) bsp.u[i] = next_u();
+                            engine.set_block_draft_spec(bsp);
+                        } else {
+                            engine.clear_draft_spec();
+                        }
+                    };
                     if (use_dcut && max_d > 0) {
                         double ask_ms = 0.0;
                         int avail = 0;
-                        if (have_prefetched && guesses.has_ask_ms()) {
+                        if (have_prefetched && req_guesses.has_ask_ms()) {
                             avail = std::min(max_d, engine.block_drafts());
                             for (int i = 0; i < avail; ++i) {
                                 d[i] = engine.block_token(i);
                                 dp[i] = engine.block_prob(i);
                             }
                         } else {
+                            arm_block_spec();
                             const Clock::time_point asked_at = Clock::now();
                             d[0] = engine.draft(t, 0, &dp[0]);
                             ask_ms = ms_since(asked_at);
@@ -940,26 +1024,20 @@ struct Session {
                                 dp[i] = engine.block_prob(i);
                             }
                         }
-                        n_d = guesses.choose_block(dp, avail, ask_ms);
+                        n_d = req_guesses.choose_block(dp, avail, ask_ms);
                         dcut_sent = n_d;
-                    } else if (have_prefetched && guesses.has_ask_ms()) {
+                    } else if (have_prefetched && req_guesses.has_ask_ms()) {
                         const int avail = std::min(max_d, engine.block_drafts());
-                        for (int i = 0; i < avail && guesses.wants(n_d); ++i) {
+                        for (int i = 0; i < avail && req_guesses.wants(n_d); ++i) {
                             d[n_d] = engine.block_token(i);
-                            if (!guesses.takes(n_d, engine.block_prob(i), 0.0)) break;
+                            if (!req_guesses.takes(n_d, engine.block_prob(i), 0.0)) break;
                             ++n_d;
                         }
                     } else {
-                        static const float spec_alpha = [] {
-                            const char* v = std::getenv("STRATA_SPEC_ALPHA");
-                            if (v && v[0] != '\0') {
-                                const float a = std::strtof(v, nullptr);
-                                if (a > 0.0f && a <= 2.0f) return a;
-                            }
-                            return 1.00f;
-                        }();
-                        for (int32_t from = t; n_d < max_d && guesses.wants(n_d); from = d[n_d++]) {
-                            if (use_spec_reject) {
+                        for (int32_t from = t; n_d < max_d && req_guesses.wants(n_d); from = d[n_d++]) {
+                            if (engine.guesses_at_once()) {
+                                if (n_d == 0) arm_block_spec();
+                            } else if (use_spec_reject) {
                                 strata::kernels::DraftSpecParams dsp{};
                                 dsp.temperature = s.temperature * spec_alpha;
                                 dsp.top_p = s.top_p;
@@ -975,11 +1053,11 @@ struct Session {
                             const Clock::time_point asked_at = Clock::now();
                             d[n_d] = engine.draft(from, n_d, &p);
                             dp[n_d] = p;
-                            if (!guesses.takes(n_d, p, ms_since(asked_at))) break;
+                            if (!req_guesses.takes(n_d, p, ms_since(asked_at))) break;
                         }
-                        if (Guesses::dyn_window_enabled() && n_d > 0) guesses.record_seq(dp, n_d);
+                        if (Guesses::dyn_window_enabled() && n_d > 0) req_guesses.record_seq(dp, n_d);
                     }
-                    use = policy.choose(1 + n_d, k, match);
+                    use = req_policy.choose(1 + n_d, k, match);
                 }
                 if (use.t == 1) {
                     engine.clear_fused_draft();
@@ -990,7 +1068,8 @@ struct Session {
                     t = card_picks ? engine.picked(0)
                                    : (engine.has_sampled(0) ? engine.sampled(0)
                                                             : pick(engine.logits(), engine.sampled_penalized()));
-                    policy.observe(false, 1, 0, 0, count(1, 1));
+                    req_policy.observe(false, 1, 0, 0, count(1, 1));
+                    kept.checkpoint_tail();
                     continue;
                 }
                 w[0] = t;
@@ -1023,7 +1102,7 @@ struct Session {
                 kept.read(w, right + 1);
                 r.guessed += use.t - 1;
                 r.guessed_right += right + (more ? 0 : 1);
-                if (ask && use_df2 && df2_loaded) {   // a round the DFlash2 block drafted: its accepted drafts
+                if (ask && !use.lookup && use_df2 && df2_loaded) {   // a round the DFlash2 block drafted: its accepted drafts
                     df2_acc += right;
                     if (++df2_rounds >= kDf2Window) {
                         if (df2_breaker_on && (double) df2_acc / df2_rounds < 1.0) {
@@ -1039,10 +1118,11 @@ struct Session {
                     }
                 }
                 if (!use.lookup && ((use_dcut && dcut_sent > 0) || (Guesses::dyn_window_enabled() && use.t > 1)))
-                    guesses.observe_block(use.t - 1, right);
-                policy.observe(use.lookup, use.t, right, match,
-                               count(use.t, right + 1, engine.fused_draft_ready()));
+                    req_guesses.observe_block(use.t - 1, right);
+                req_policy.observe(use.lookup, use.t, right, match,
+                                   count(use.t, right + 1, engine.fused_draft_ready()));
                 if (!more) break;
+                kept.checkpoint_tail();
                 if (engine.fused_draft_ready()) {
                     prefetched_draft = true;
                     prefetched_anchor = t;
@@ -1051,6 +1131,10 @@ struct Session {
             }
         }
         r.decode_ms = ms_since(t0);
+        // Save a tail checkpoint at the committed end of decode (before the final EOS/stop token, which is not fed
+        // into the engine) when >= 256 tokens past the last checkpoint so multi-turn resumes never roll back across
+        // an entire generated reply.
+        kept.checkpoint_tail(256);
         return r;
     }
 };
@@ -1499,13 +1583,18 @@ int serve(Session& ss) {
     }
     if (!ss.pin_dir.empty()) load_pin_dir(ss);
     engine.trim();
+    int inproc_vision_on = 0;
+#if defined(STRATA_POLY_INPROC_VISION)
+    inproc_vision_on = (ss.vision && ss.vision->loaded) ? 1 : 0;
+#endif
     std::printf("INFO context=%d expert_slots=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
-                "batch_slots=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 pinned_tokens=%lld pinned_slots=%zu engine=" STRATA_VERSION "\n",
+                "batch_slots=%d co_read=%d sessions=1 vision_shm=1 inproc_vision=%d bin_tok=1 pinned_tokens=%lld pinned_slots=%zu engine=" STRATA_VERSION "\n",
                 engine.max_context(), engine.cached_experts(), (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 engine.reserve_mib(), (long long) engine.vram_free_mib(), (int) slots.size(),
-                !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count());
+                !slots.empty() && engine.co_reads() ? 1 : 0, inproc_vision_on,
+                (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count());
     std::printf("READY %d stop\n", engine.max_context());
     std::fflush(stdout);
     // READY goes to the server alone: without this line the log of an engine that waits for its first request ends
@@ -1832,6 +1921,188 @@ int serve(Session& ss) {
             std::fflush(stdout);
             continue;
         }
+#if defined(STRATA_POLY_INPROC_VISION)
+        // Route C in-process GPU vision commands: VINSHM / VREL / VENC / VENCS
+        if (line.rfind("VREL ", 0) == 0) {
+            if (ss.vision) ss.vision->held_handles.erase(line.substr(5));
+            continue;
+        }
+        if (line.rfind("VINSHM ", 0) == 0) {
+            if (!ss.vision || !ss.vision->loaded) {
+                std::printf("VERR in-process vision is not loaded\n");
+                std::fflush(stdout);
+                continue;
+            }
+            const std::string rest = line.substr(7);
+            const size_t sp = rest.rfind(' ');
+            if (sp == std::string::npos || sp == 0) {
+                std::printf("VERR expected: VINSHM <name> <bytes>\n");
+                std::fflush(stdout);
+                continue;
+            }
+            const std::string name = rest.substr(0, sp);
+            const std::string bstr = rest.substr(sp + 1);
+            char* end = nullptr;
+            const unsigned long long v = std::strtoull(bstr.c_str(), &end, 10);
+            if (name.empty() || end == bstr.c_str() || *end != '\0' || v == 0 || v > (1ULL << 31)) {
+                std::printf("VERR bad VINSHM arguments\n");
+                std::fflush(stdout);
+                continue;
+            }
+            std::string verr;
+            if (!ss.vision->in_shm.create(name, (size_t) v, true, verr)) {
+                std::printf("VERR %s\n", verr.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            std::printf("VOK %zu\n", (size_t) v);
+            std::fflush(stdout);
+            continue;
+        }
+        if (line.rfind("VENC ", 0) == 0 || line.rfind("VENCS ", 0) == 0) {
+            const bool is_encs = (line[4] == 'S');
+            if (!ss.vision || !ss.vision->loaded) {
+                std::printf("VERR in-process vision is not loaded\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if (writing()) {
+                std::printf("VERR cannot encode image while batch slots are writing\n");
+                std::fflush(stdout);
+                continue;
+            }
+            const std::string rest = line.substr(is_encs ? 6 : 5);
+            const size_t sp = rest.rfind(' ');
+            if (sp == std::string::npos || sp == 0) {
+                std::printf("VERR expected: VENC <img_path> <out_path> or VENCS <in_spec> <out_spec>\n");
+                std::fflush(stdout);
+                continue;
+            }
+            const std::string img_spec = rest.substr(0, sp);
+            const std::string out_spec = rest.substr(sp + 1);
+            const auto t0 = Clock::now();
+            auto& V = *ss.vision;
+            std::string verr;
+            strata_vit::ImageU8 src;
+            bool decoded = false;
+            if (is_encs && img_spec.rfind("shm:", 0) == 0) {
+                const std::string body = img_spec.substr(4);
+                const size_t col = body.rfind(':');
+                if (col == std::string::npos || col == 0) {
+                    std::printf("VERR bad input shm spec %s\n", img_spec.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                const std::string in_name = body.substr(0, col);
+                const std::string bstr = body.substr(col + 1);
+                char* end = nullptr;
+                const unsigned long long nbytes = std::strtoull(bstr.c_str(), &end, 10);
+                if (end == bstr.c_str() || *end != '\0' || nbytes == 0 || nbytes > (1ULL << 31)) {
+                    std::printf("VERR bad input shm bytes\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (V.in_shm.ptr && V.in_shm.name == in_name) {
+                    if ((size_t) nbytes > V.in_shm.size) {
+                        std::printf("VERR input shm too small\n");
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    decoded = strata_vit::image_decode((const uint8_t*) V.in_shm.ptr, (size_t) nbytes, src, verr);
+                } else {
+                    strata::vision_shm::ShmView tmp_view;
+                    if (!strata::vision_shm::ShmView::open(in_name, (size_t) nbytes, tmp_view, verr)) {
+                        std::printf("VERR %s\n", verr.c_str());
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    decoded = strata_vit::image_decode((const uint8_t*) tmp_view.ptr, (size_t) nbytes, src, verr);
+                }
+            } else {
+                decoded = strata_vit::image_load_file(img_spec, src, verr);
+            }
+            if (!decoded) {
+                std::printf("VERR cannot decode image (%s)\n", verr.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            strata_vit::PreparedImage prep;
+            if (!strata_vit::prepare_image(src, V.geo, V.min_tokens, V.max_tokens, prep, verr)) {
+                std::printf("VERR cannot preprocess image (%s)\n", verr.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            const int n_expect = (prep.w / V.geo.align()) * (prep.h / V.geo.align());
+            if (V.max_tokens > 0 && n_expect > V.max_tokens + V.max_tokens / 8) {
+                std::printf("VERR image became %d tokens, over vision_max_tokens=%d\n", n_expect, V.max_tokens);
+                std::fflush(stdout);
+                continue;
+            }
+            std::vector<float> rows;
+            int nx = 0, ny = 0;
+            bool ok_enc = false;
+            try {
+                const Engine::VisionArena arena = engine.acquire_vision_arena();
+                struct ArenaGuard {
+                    Engine& e;
+                    const Engine::VisionArena& a;
+                    bool keep_mapped = false;
+                    ~ArenaGuard() { e.release_vision_arena(a, keep_mapped); }
+                } ag{engine, arena};
+                ok_enc = V.gpu.encode_with_arena(prep, arena.base, arena.bytes, arena.blas, rows, nx, ny, verr);
+                ag.keep_mapped = ok_enc;
+            } catch (const std::exception& e) {
+                verr = e.what();
+                ok_enc = false;
+            }
+            if (!ok_enc) {
+                std::printf("VERR vision encode failed (%s)\n", verr.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            const int n = nx * ny;
+            const size_t total_bytes = 20 + sizeof(float) * (size_t) V.geo.out_dim * (size_t) n;
+            const bool out_is_shm = is_encs && out_spec.rfind("shm:", 0) == 0;
+            const std::string out_target = out_is_shm ? out_spec.substr(4) : out_spec;
+            if (out_is_shm) {
+                strata::vision_shm::ShmRegion reg;
+                if (!reg.create(out_target, total_bytes, false, verr)) {
+                    std::printf("VERR %s\n", verr.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                const int32_t hdr[5] = {0x31455653, n, nx, ny, V.geo.out_dim};
+                uint8_t* dst = (uint8_t*) reg.ptr;
+                std::memcpy(dst, hdr, sizeof hdr);
+                std::memcpy(dst + sizeof hdr, rows.data(), total_bytes - sizeof hdr);
+                reg.unmap_view();
+#if defined(_WIN32)
+                V.held_handles[out_target] = std::move(reg);
+#endif
+            } else {
+                FILE* f = std::fopen(out_target.c_str(), "wb");
+                if (!f) {
+                    std::printf("VERR cannot write %s\n", out_target.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                const int32_t hdr[5] = {0x31455653, n, nx, ny, V.geo.out_dim};
+                const bool ok_w = std::fwrite(hdr, sizeof hdr, 1, f) == 1 &&
+                                  std::fwrite(rows.data(), sizeof(float) * (size_t) V.geo.out_dim, (size_t) n, f) == (size_t) n;
+                std::fclose(f);
+                if (!ok_w) {
+                    std::printf("VERR short write to %s\n", out_target.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+            }
+            const double ms = ms_since(t0);
+            if (is_encs) std::printf("VOK %d %d %d %.0f %zu\n", n, nx, ny, ms, total_bytes);
+            else std::printf("VOK %d %d %d %.0f\n", n, nx, ny, ms);
+            std::fflush(stdout);
+            continue;
+        }
+#endif
         // A refusal is in the session protocol's own words: a bare ERR is a reply out of step there, and the server
         // ended this engine for it (issue 114).
         if (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
@@ -2425,6 +2696,7 @@ void usage() {
 #endif
     std::fprintf(stderr,
                  "usage: strata-poly --model FILE.gguf (--serve | --tokens ID,ID,... [--max-new N])\n"
+                 "  --ple-gguf FILE        mount an external GGUF zero-copy (e.g. per_layer_token_embd.weight shard)\n"
                  "  --max-context N        tokens the attention caches hold (default 8192)\n"
                  "  --threads N            CPU threads for the experts that are not in VRAM (default: 70%% of the usable\n"
                  "                         CPUs; all of them in a container with a CPU quota)\n"
@@ -2482,6 +2754,8 @@ void usage() {
                  "                         different answers; qwen35moe's, kolibri1's, Flint's and Inkling 2's,\n"
                  "                         which takes it on CUDA and HIP, not Metal); q4_0 (ggml Q4_0\n"
                  "                         blocks: 4-bit KV cache, 47%% smaller Host/PCIe footprint with --kv-resident);\n"
+                 "                         rk4v4 (4-bit FWHT-256 Lloyd-Max K + G32 INT4 V: 560 B/layer/tok, -48.5%% vs q8_0,\n"
+                 "                         CUDA sm_75 qwen4exp);\n"
                  "                         int8 / int8k (Gemma 4's:\n"
                  "                         the same Q8_0 rule with the codes and their deltas in two arrays, so a\n"
                  "                         reader takes four codes to a load; int8k keeps the keys' side\n"
@@ -2648,7 +2922,8 @@ int main(int argc, char** argv) {
     long long max_new = 32;
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
     bool stagger = false;   // --check-stagger
-    std::string images, pinned, pin_dir;
+    std::string images, pinned, pin_dir, vision_mmproj;
+    int vision_max_tokens = 1024, vision_min_tokens = 0;
     std::vector<int32_t> ids, eos, follow;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -2660,6 +2935,7 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--model") o.model = val();
+        else if (a == "--ple-gguf") o.ple_gguf = val();
         else if (a == "--serve") want_serve = true;
 #if defined(STRATA_GPU_METAL)
         else if (a == "--metal-optimize") o.metal_optimize = true;
@@ -2719,11 +2995,12 @@ int main(int argc, char** argv) {
             if (fmt == "fp16") o.kv_format = KvFmt::kFp16;
             else if (fmt == "q8_0") o.kv_format = KvFmt::kQ8_0;
             else if (fmt == "q4_0") o.kv_format = KvFmt::kQ4_0;
+            else if (fmt == "rk4v4") o.kv_format = KvFmt::kRk4v4;
             else if (fmt == "int8") o.kv_format = KvFmt::kInt8;
             else if (fmt == "int8k") o.kv_format = KvFmt::kInt8K;
             else if (fmt == "fp8") o.kv_format = KvFmt::kFp8;
             else {
-                std::fprintf(stderr, "strata-poly: --kv %s: unknown format (use fp16, q8_0, q4_0, int8, int8k or fp8)\n",
+                std::fprintf(stderr, "strata-poly: --kv %s: unknown format (use fp16, q8_0, q4_0, rk4v4, int8, int8k or fp8)\n",
                              fmt.c_str());
                 std::exit(2);
             }
@@ -2790,6 +3067,9 @@ int main(int argc, char** argv) {
         else if (a == "--dump-layers") o.dump = true;
         else if (a == "--images") images = val();
         else if (a == "--image-pad") image_pad = std::atoi(val());
+        else if (a == "--vision-mmproj") vision_mmproj = val();
+        else if (a == "--vision-max-tokens") vision_max_tokens = std::atoi(val());
+        else if (a == "--vision-min-tokens") vision_min_tokens = std::atoi(val());
         else if (a == "--top-probs") top_probs = std::atoi(val());
         else if (a == "--max-new") max_new = std::atoll(val());
         else if (a == "--temperature") s.temperature = std::strtof(val(), nullptr);
@@ -2936,6 +3216,32 @@ int main(int argc, char** argv) {
         engine.set_host_min_free_bytes(ss.ram_policy ? ss.ram_policy->soft_floor_bytes() : 0);
         ss.pinned = pinned;
         ss.pin_dir = pin_dir;
+#if defined(STRATA_POLY_INPROC_VISION)
+        if (!vision_mmproj.empty()) {
+            auto iv = std::make_unique<Session::InprocVision>();
+            iv->max_tokens = vision_max_tokens;
+            iv->min_tokens = vision_min_tokens;
+            std::string verr;
+            const Clock::time_point vt0 = Clock::now();
+            if (!iv->gg.open(vision_mmproj, verr) ||
+                !strata_vit::vit_geometry_from_gguf(iv->gg, iv->geo, verr) ||
+                !iv->gpu.load_streamed(iv->gg, iv->geo, engine.device_id(), verr)) {
+                std::fprintf(stderr, "strata-poly: --vision-mmproj %s failed (%s); in-process vision disabled\n",
+                             vision_mmproj.c_str(), verr.c_str());
+            } else {
+                iv->loaded = true;
+                std::fprintf(stderr,
+                             "strata-poly: in-process streamed GPU vision loaded (%s, %d layers, width %d, out %d) in %.0f ms: "
+                             "%.1f MiB pinned host RAM, 0.0 MiB extra resident VRAM (max_tokens=%d)\n",
+                             iv->geo.projector.c_str(), iv->geo.layers, iv->geo.width, iv->geo.out_dim,
+                             ms_since(vt0), (double) iv->gpu.host_bytes() / 1048576.0, iv->max_tokens);
+                ss.vision = std::move(iv);
+            }
+        }
+#else
+        if (!vision_mmproj.empty())
+            std::fprintf(stderr, "strata-poly: --vision-mmproj ignored (built without STRATA_POLY_INPROC_VISION)\n");
+#endif
         int rc = 0;
         if (want_serve) {
             rc = serve(ss);

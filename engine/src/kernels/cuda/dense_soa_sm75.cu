@@ -589,7 +589,8 @@ __global__ void dense_soa_dp4a_staged_kernel(
 
 // ============================================================================
 // 5. DECODE KERNEL FAMILY C: Deterministic 8-Warp Split-K CTA (small n_out / large K)
-//    1 CTA = 8 warps (256 threads) = 1 tile of 32 rows; warps split n_sb superblocks,
+//    1 CTA = 8 warps (256 threads) = 1 tile of 32 rows; warps cooperatively stage
+//    up to 8 superblocks (64 Q8_1 blocks) into shared union SMEM (<= 22 KiB at M=8 -> 2 CTAs/SM),
 //    zero atomicAdd, zero cudaMemset, 100% bitwise deterministic & CUDA Graph safe!
 // ============================================================================
 template<int TY, int NCOLS>
@@ -599,36 +600,45 @@ __global__ void dense_soa_dp4a_splitk8w_kernel(
     const Q81Block* __restrict__ x,
     float* __restrict__ y,
     int n_in, int n_out) {
-    constexpr int WARPS = 8;
-    const int warp_id = threadIdx.x >> 5;
-    const int lane    = threadIdx.x & 31;
-    const int rt      = blockIdx.x;
+    constexpr int WARPS  = 8;
+    constexpr int MAX_QB = WARPS * 8;  // 64 Q8_1 blocks (8 superblocks) per cooperative stage
+    const int warp_id = int(threadIdx.x) >> 5;
+    const int lane    = int(threadIdx.x) & 31;
+    const int rt      = int(blockIdx.x);
     const int row     = rt * 32 + lane;
     const int n_sb    = n_in >> 8;
     const int n_q8    = n_in >> 5;
 
-    __shared__ int4  sx_qs[WARPS][8][NCOLS][2];
-    __shared__ float sx_d8[WARPS][8][NCOLS];
-    __shared__ int   sx_s16[WARPS][16][NCOLS];
-    __shared__ float partial[WARPS - 1][NCOLS][32];
+    __shared__ union {
+        struct {
+            int4  sx_qs[MAX_QB][NCOLS][2];
+            float sx_d8[MAX_QB][NCOLS];
+            int   sx_s16[MAX_QB * 2][NCOLS];
+        } c;
+        float partial[WARPS - 1][NCOLS][32];
+    } sm;
 
     float acc[NCOLS];
 #pragma unroll
     for (int m = 0; m < NCOLS; ++m) acc[m] = 0.0f;
 
     const auto* tile_base = tiles + size_t(rt) * n_sb;
-    for (int sb = warp_id; sb < n_sb; sb += WARPS) {
-        load_q81_smem<TY, NCOLS, 8>(x, n_q8, sb * 8, 8, lane, 32, sx_qs[warp_id], sx_d8[warp_id], sx_s16[warp_id]);
-        __syncwarp();
-        if (row < n_out) {
-            eval_superblock_dp4a<TY, NCOLS, 8>(tile_base + sb, lane, 0, sx_qs[warp_id], sx_d8[warp_id], sx_s16[warp_id], acc);
+    for (int sb0 = 0; sb0 < n_sb; sb0 += WARPS) {
+        const int n_sb_chunk = (n_sb - sb0 < WARPS) ? (n_sb - sb0) : WARPS;
+        load_q81_smem<TY, NCOLS, MAX_QB>(x, n_q8, sb0 * 8, n_sb_chunk * 8, int(threadIdx.x), 256,
+                                         sm.c.sx_qs, sm.c.sx_d8, sm.c.sx_s16);
+        __syncthreads();
+        const int sb = sb0 + warp_id;
+        if (sb < n_sb && row < n_out) {
+            eval_superblock_dp4a<TY, NCOLS, MAX_QB, (NCOLS >= 6)>(
+                tile_base + sb, lane, warp_id * 8, sm.c.sx_qs, sm.c.sx_d8, sm.c.sx_s16, acc);
         }
-        __syncwarp();
+        __syncthreads();
     }
 
     if (warp_id > 0) {
 #pragma unroll
-        for (int m = 0; m < NCOLS; ++m) partial[warp_id - 1][m][lane] = acc[m];
+        for (int m = 0; m < NCOLS; ++m) sm.partial[warp_id - 1][m][lane] = acc[m];
     }
     __syncthreads();
     if (warp_id == 0 && row < n_out) {
@@ -636,9 +646,55 @@ __global__ void dense_soa_dp4a_splitk8w_kernel(
         for (int m = 0; m < NCOLS; ++m) {
             float v = acc[m];
 #pragma unroll
-            for (int w = 0; w < WARPS - 1; ++w) v += partial[w][m][lane];
+            for (int w = 0; w < WARPS - 1; ++w) v += sm.partial[w][m][lane];
             y[size_t(m) * n_out + row] = v;
         }
+    }
+}
+
+// ============================================================================
+// 5A. DECODE KERNEL FAMILY C1 (Wave 1 D3-A): 2-Warp Split-K CTA for n_sb == 2 (e.g. L.sh_down 512->2048)
+//     grid = n_tiles (64 CTAs on 68 SMs vs 16 CTAs in smem64 -> 4x SM utilization!),
+//     64 threads (2 warps = 1 SB/warp), <= 6.5 KiB SMEM, 0 global scratch, 0 __threadfence(), 0-ULP deterministic!
+// ============================================================================
+template<int TY, int NCOLS>
+__launch_bounds__(64, 4)
+__global__ void dense_soa_dp4a_splitk2w_sb2_kernel(
+    const typename SoaTileOf<TY>::Type* __restrict__ tiles,
+    const Q81Block* __restrict__ x,
+    float* __restrict__ y,
+    int n_in, int n_out) {
+    constexpr int MAX_QB = 16;  // exact K = 512 (n_sb == 2)
+    const int warp_id = int(threadIdx.x) >> 5;
+    const int lane    = int(threadIdx.x) & 31;
+    const int rt      = int(blockIdx.x);
+    const int row     = rt * 32 + lane;
+    const int n_q8    = n_in >> 5;
+
+    __shared__ int4  sx_qs[MAX_QB][NCOLS][2];
+    __shared__ float sx_d8[MAX_QB][NCOLS];
+    __shared__ int   sx_s16[MAX_QB * 2][NCOLS];
+    __shared__ float partial[NCOLS][32];
+
+    load_q81_smem<TY, NCOLS, MAX_QB>(x, n_q8, 0, n_q8, int(threadIdx.x), 64, sx_qs, sx_d8, sx_s16);
+    __syncthreads();
+
+    float acc[NCOLS];
+#pragma unroll
+    for (int m = 0; m < NCOLS; ++m) acc[m] = 0.0f;
+
+    if (row < n_out) {
+        eval_superblock_dp4a<TY, NCOLS, MAX_QB, (NCOLS >= 6)>(
+            tiles + size_t(rt) * 2u + size_t(warp_id), lane, warp_id * 8, sx_qs, sx_d8, sx_s16, acc);
+        if (warp_id == 1) {
+#pragma unroll
+            for (int m = 0; m < NCOLS; ++m) partial[m][lane] = acc[m];
+        }
+    }
+    __syncthreads();
+    if (warp_id == 0 && row < n_out) {
+#pragma unroll
+        for (int m = 0; m < NCOLS; ++m) y[size_t(m) * n_out + row] = acc[m] + partial[m][lane];
     }
 }
 
@@ -823,7 +879,7 @@ __global__ void dense_soa_dp4a_splitk16w_fullx_kernel(
     if (row < n_out) {
         const auto* tile_base = tiles + size_t(rt) * n_sb;
         for (int sb = warp_id; sb < n_sb; sb += WARPS) {
-            eval_superblock_dp4a<TY, NCOLS, MAX_QB, false>(tile_base + sb, lane, sb * 8, sm.c.sx_qs, sm.c.sx_d8, sm.c.sx_s16, acc);
+            eval_superblock_dp4a<TY, NCOLS, MAX_QB, (NCOLS >= 6)>(tile_base + sb, lane, sb * 8, sm.c.sx_qs, sm.c.sx_d8, sm.c.sx_s16, acc);
         }
     }
     __syncthreads();
@@ -857,6 +913,131 @@ __device__ __forceinline__ void imma_m8n8k16_s8(int& d0, int& d1, int a, int b, 
 #else
     (void) a; (void) b; d0 = c0; d1 = c1;
 #endif
+}
+
+// SHALE_V07_GSQ_IQ4XS_FAST: 4-Warp (128T) Low-Register (~46r, 6.5 KB SMEM, 0-spill) Q6_K IMMA8816 for M=2..8 (n_tiles<=256)
+template<int NCOLS>
+__launch_bounds__(128, 4)
+__global__ void dense_soa_q6k_imma8816_m8_4w_kernel(
+    const Q6KSoATile32* __restrict__ tiles,
+    const Q81Block* __restrict__ x,
+    float* __restrict__ y,
+    int n_in, int n_out) {
+    const int tid     = int(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+    const int n_sb    = n_in >> 8;
+    const int n_q8    = n_in >> 5;
+    const int rt      = int(blockIdx.x);
+
+    __shared__ int    sb_b0[16][32];     // 2,048 B: tokens 0..7
+    __shared__ float  sb_d8[8][8];       //   256 B
+    __shared__ int    sb_s16[16][8];     //   512 B
+    __shared__ uint4  s_ql[4][32];       // 2,048 B
+    __shared__ uint2  s_qh[4][32];       // 1,024 B
+    __shared__ int8_t sw_sc[32][16];     //   512 B
+    __shared__ float  sw_dw[32];         //   128 B (total = 6,528 B)
+
+    const int r_in8 = lane >> 2;
+    const int k4    = lane & 3;
+    const int r_loc = warp_id * 8 + r_in8;
+    const int col0  = k4 * 2;
+    const int col1  = col0 + 1;
+
+    float acc0 = 0.f, acc1 = 0.f;
+    const Q6KSoATile32* tile_base = tiles + size_t(rt) * size_t(n_sb);
+
+    const int x_col = tid >> 3;
+    const int x_kc  = tid & 7;
+
+#pragma unroll 1
+    for (int sb = 0; sb < n_sb; ++sb) {
+        if (tid < 64) {
+            if (x_col < NCOLS) {
+                const Q81Block* xb = x + size_t(x_col) * size_t(n_q8) + size_t(sb * 8 + x_kc);
+                const int* qp = reinterpret_cast<const int*>(xb->qs);
+                const int q0 = __ldg(qp + 0), q1 = __ldg(qp + 1), q2 = __ldg(qp + 2), q3 = __ldg(qp + 3);
+                const int q4 = __ldg(qp + 4), q5 = __ldg(qp + 5), q6 = __ldg(qp + 6), q7 = __ldg(qp + 7);
+                sb_b0[x_kc * 2 + 0][x_col * 4 + 0] = q0; sb_b0[x_kc * 2 + 0][x_col * 4 + 1] = q1;
+                sb_b0[x_kc * 2 + 0][x_col * 4 + 2] = q2; sb_b0[x_kc * 2 + 0][x_col * 4 + 3] = q3;
+                sb_b0[x_kc * 2 + 1][x_col * 4 + 0] = q4; sb_b0[x_kc * 2 + 1][x_col * 4 + 1] = q5;
+                sb_b0[x_kc * 2 + 1][x_col * 4 + 2] = q6; sb_b0[x_kc * 2 + 1][x_col * 4 + 3] = q7;
+                sb_d8[x_kc][x_col] = __low2float(__ldg(&xb->ds));
+                int s0 = 0, s1 = 0;
+                s0 = STRATA_DP4A(0x01010101, q0, s0); s0 = STRATA_DP4A(0x01010101, q1, s0);
+                s0 = STRATA_DP4A(0x01010101, q2, s0); s0 = STRATA_DP4A(0x01010101, q3, s0);
+                s1 = STRATA_DP4A(0x01010101, q4, s1); s1 = STRATA_DP4A(0x01010101, q5, s1);
+                s1 = STRATA_DP4A(0x01010101, q6, s1); s1 = STRATA_DP4A(0x01010101, q7, s1);
+                sb_s16[x_kc * 2 + 0][x_col] = -32 * s0;
+                sb_s16[x_kc * 2 + 1][x_col] = -32 * s1;
+            } else {
+                sb_b0[x_kc * 2 + 0][x_col * 4 + 0] = 0; sb_b0[x_kc * 2 + 0][x_col * 4 + 1] = 0;
+                sb_b0[x_kc * 2 + 0][x_col * 4 + 2] = 0; sb_b0[x_kc * 2 + 0][x_col * 4 + 3] = 0;
+                sb_b0[x_kc * 2 + 1][x_col * 4 + 0] = 0; sb_b0[x_kc * 2 + 1][x_col * 4 + 1] = 0;
+                sb_b0[x_kc * 2 + 1][x_col * 4 + 2] = 0; sb_b0[x_kc * 2 + 1][x_col * 4 + 3] = 0;
+                sb_d8[x_kc][x_col] = 0.0f;
+                sb_s16[x_kc * 2 + 0][x_col] = 0;
+                sb_s16[x_kc * 2 + 1][x_col] = 0;
+            }
+        }
+
+        const Q6KSoATile32* T = tile_base + sb;
+        if (warp_id == 2) {
+            *reinterpret_cast<uint4*>(sw_sc[lane]) = __ldcs(&T->sc[lane]);
+            const uint16_t db = __ldcs(&T->d[lane]);
+            sw_dw[lane] = __half2float(*reinterpret_cast<const half*>(&db));
+        }
+        s_ql[warp_id][lane] = __ldcs(&T->ql[warp_id][lane]);
+        s_qh[warp_id][lane] = __ldcs(&T->qh[warp_id][lane]);
+        const uint4 ql_hi_pf = __ldcs(&T->ql[4 + warp_id][lane]);
+        const uint2 qh_hi_pf = __ldcs(&T->qh[4 + warp_id][lane]);
+        __syncthreads();
+
+        float sb0 = 0.f, sb1 = 0.f;
+        auto eval_kc4 = [&](int kc_base) {
+#pragma unroll
+            for (int ki = 0; ki < 4; ++ki) {
+                const int kc = kc_base + ki;
+                const uint4 ql = s_ql[ki][r_loc];
+                const uint2 qh = s_qh[ki][r_loc];
+                const uint32_t ul_lo = (k4 & 2) ? ql.y : ql.x;
+                const uint32_t ul_hi = (k4 & 2) ? ql.w : ql.z;
+                const uint32_t q4_lo = (k4 & 1) ? ((ul_lo >> 4) & 0x0f0f0f0fu) : (ul_lo & 0x0f0f0f0fu);
+                const uint32_t q4_hi = (k4 & 1) ? ((ul_hi >> 4) & 0x0f0f0f0fu) : (ul_hi & 0x0f0f0f0fu);
+                const uint32_t hb_lo = (k4 == 0) ? (qh.x << 4) : ((k4 == 1) ? (qh.x << 2) : ((k4 == 2) ? qh.x : (qh.x >> 2)));
+                const uint32_t hb_hi = (k4 == 0) ? (qh.y << 4) : ((k4 == 1) ? (qh.y << 2) : ((k4 == 2) ? qh.y : (qh.y >> 2)));
+                const int a_lo = int(q4_lo | (hb_lo & 0x30303030u));
+                const int a_hi = int(q4_hi | (hb_hi & 0x30303030u));
+
+                int dl0, dl1, dh0, dh1;
+                imma_m8n8k16_s8(dl0, dl1, a_lo, sb_b0[kc * 2 + 0][lane], sb_s16[kc * 2 + 0][col0], sb_s16[kc * 2 + 0][col1]);
+                imma_m8n8k16_s8(dh0, dh1, a_hi, sb_b0[kc * 2 + 1][lane], sb_s16[kc * 2 + 1][col0], sb_s16[kc * 2 + 1][col1]);
+
+                const int sc0 = int(sw_sc[r_loc][kc * 2 + 0]);
+                const int sc1 = int(sw_sc[r_loc][kc * 2 + 1]);
+                sb0 += sb_d8[kc][col0] * __int2float_rn(dl0 * sc0 + dh0 * sc1);
+                sb1 += sb_d8[kc][col1] * __int2float_rn(dl1 * sc0 + dh1 * sc1);
+            }
+        };
+
+        eval_kc4(0);
+        __syncthreads();
+        s_ql[warp_id][lane] = ql_hi_pf;
+        s_qh[warp_id][lane] = qh_hi_pf;
+        __syncthreads();
+        eval_kc4(4);
+
+        const float dw = sw_dw[r_loc];
+        acc0 += dw * sb0;
+        acc1 += dw * sb1;
+        __syncthreads();
+    }
+
+    const int r = rt * 32 + r_loc;
+    if (r < n_out) {
+        if (col0 < NCOLS) y[size_t(col0) * size_t(n_out) + r] = acc0;
+        if (col1 < NCOLS) y[size_t(col1) * size_t(n_out) + r] = acc1;
+    }
 }
 
 template<int NCOLS>
@@ -1152,19 +1333,22 @@ void launch_dense_soa_typed_m(const void* w_soa, const Q81Block* x, float* y,
     const int n_tiles = n_out >> 5;
     const bool v05 = dense_v05_enabled();
 
-    // Small-n_out / large-K (e.g. ssm_out/attn_output 2048x4096): deterministic 8-warp Split-K CTA
+    // Small-n_out / large-K (e.g. ssm_out/attn_output 2048x4096): deterministic 16-warp Full-X or 8-warp Split-K CTA
     if (n_tiles < 128 && n_sb >= 8) {
-        if constexpr (TY == 12 && NCOLS <= 3) {
-            if (v05 && n_tiles >= 32 && n_sb <= 16) {
-                static bool init_sk16 = false;
-                if (!init_sk16) {
-                    (void) cudaFuncSetAttribute(dense_soa_dp4a_splitk16w_fullx_kernel<TY, NCOLS>,
-                                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                    init_sk16 = true;
-                }
-                dense_soa_dp4a_splitk16w_fullx_kernel<TY, NCOLS><<<unsigned(n_tiles), 512, 0, st>>>(tiles, x, y, n_in, n_out);
-                return;
+        static const bool sk16_on = [] {
+            const char* v = std::getenv("STRATA_DENSE_SK16");
+            if (v && v[0] != '\0') return std::atoi(v) != 0;
+            return true;
+        }();
+        if (v05 && sk16_on && n_tiles >= 32 && n_sb > 8 && n_sb <= 16) {
+            static bool init_sk16 = false;
+            if (!init_sk16) {
+                (void) cudaFuncSetAttribute(dense_soa_dp4a_splitk16w_fullx_kernel<TY, NCOLS>,
+                                            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                init_sk16 = true;
             }
+            dense_soa_dp4a_splitk16w_fullx_kernel<TY, NCOLS><<<unsigned(n_tiles), 512, 0, st>>>(tiles, x, y, n_in, n_out);
+            return;
         }
         static bool init_sk = false;
         if (!init_sk) {
@@ -1176,14 +1360,52 @@ void launch_dense_soa_typed_m(const void* w_soa, const Q81Block* x, float* y,
         return;
     }
 
-    // Large-n_out Q6_K M=3..8 (e.g. LM Head): Persistent IMMA.8816 hits ~491.5 GB/s across all M=3..8!
+    // Wave 1 D3-A: n_sb == 2 (e.g. L.sh_down 512->2048, n_tiles=64): 2-warp Split-K fills 64/68 SMs (4x vs smem64 grid=16)!
+    if (v05 && n_sb == 2 && n_tiles >= 32 && n_tiles <= 128) {
+        static bool init_sb2 = false;
+        if (!init_sb2) {
+            (void) cudaFuncSetAttribute(dense_soa_dp4a_splitk2w_sb2_kernel<TY, NCOLS>,
+                                        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            init_sb2 = true;
+        }
+        dense_soa_dp4a_splitk2w_sb2_kernel<TY, NCOLS><<<unsigned(n_tiles), 64, 0, st>>>(tiles, x, y, n_in, n_out);
+        return;
+    }
+
+    // SHALE_V07_GSQ_IQ4XS_FAST: 4-warp low-reg (~46r) Q6_K M=2..8 IMMA for medium dense layers (n_tiles<=256; STRATA_Q6K_M8_4W=1 default, =0 A/B)
+    if constexpr (TY == 14 && NCOLS >= 2 && NCOLS <= 8) {
+        static const bool q6k_m8_4w = [] {
+            const char* v = std::getenv("STRATA_Q6K_M8_4W");
+            return !(v && v[0] != '\0' && std::atoi(v) == 0);
+        }();
+        if (q6k_m8_4w && n_sb <= 8 && n_tiles >= 64 && n_tiles <= 256) {
+            static bool init_q6m8_4w = false;
+            if (!init_q6m8_4w) {
+                (void) cudaFuncSetAttribute(dense_soa_q6k_imma8816_m8_4w_kernel<NCOLS>,
+                                            cudaFuncAttributePreferredSharedMemoryCarveout, 50);
+                init_q6m8_4w = true;
+            }
+            dense_soa_q6k_imma8816_m8_4w_kernel<NCOLS><<<unsigned(n_tiles), 128, 0, st>>>(tiles, x, y, n_in, n_out);
+            return;
+        }
+    }
+
+    // Large-n_out Q6_K M=3..8 (e.g. LM Head, or STRATA_Q6K_PERSIST_NT=128 for 8192/12288 A/B): Persistent IMMA.8816!
     if constexpr (TY == 14 && NCOLS >= 3) {
         static const bool imma_allm = [] {
             const char* v = std::getenv("STRATA_Q6K_IMMA_ALLM");
             if (v && v[0] != '\0') return std::atoi(v) != 0;
             return true;
         }();
-        if (n_sb <= 8 && n_tiles >= 1024 && (NCOLS == 4 || imma_allm)) {
+        static const int persist_nt = [] {
+            const char* v = std::getenv("STRATA_Q6K_PERSIST_NT");
+            if (v && v[0] != '\0') {
+                const int x = std::atoi(v);
+                return x > 0 ? x : 128;
+            }
+            return 128;
+        }();
+        if (n_sb <= 8 && n_tiles >= persist_nt && (NCOLS == 4 || imma_allm)) {
             static int persist_ctas = 0;
             if (persist_ctas == 0) {
                 int sms = 68;
@@ -1200,10 +1422,11 @@ void launch_dense_soa_typed_m(const void* w_soa, const Q81Block* x, float* y,
         }
     }
 
-    // Shale v0.5 D1: 2-Warp Split-K CTA (grid = n_tiles/2 = 192 for 12288x2048) fills 68-SM waves
-    // cleanly at M=3..7 for all types (-2.5% to -14.1%), plus M=8 for IQ4_XS (-5.1%).
-    if constexpr ((NCOLS >= 3 && NCOLS <= 7) || (TY == 23 && NCOLS == 8)) {
-        if (v05 && n_sb >= 4 && n_sb <= 8 && (n_tiles & 1) == 0 && n_tiles > 256 && n_tiles <= 384) {
+    // Shale v0.5 D1 + Wave 1 D3-B: 2-Warp Split-K CTA (grid = n_tiles/2) fills 68-SM waves cleanly at M=3..8
+    // for all types (Q4_K/Q5_K/Q6_K/IQ4_XS), including M=8 on 8192/12288x2048 (eliminates smem64 wave-tail!).
+    if constexpr (NCOLS >= 3 && NCOLS <= 8) {
+        if (v05 && n_sb >= 4 && n_sb <= 8 && (n_tiles & 1) == 0 &&
+            ((n_tiles > 256 && n_tiles <= 384) || (NCOLS == 8 && n_tiles >= 128 && n_tiles <= 256))) {
             static bool init_sk2 = false;
             if (!init_sk2) {
                 (void) cudaFuncSetAttribute(dense_soa_dp4a_splitk2w_kernel<TY, NCOLS>,
@@ -1641,15 +1864,312 @@ __global__ void __launch_bounds__(256) dense_q8_soa_dequant_f16_kernel(
     out4[3] = emit(q1.z, q1.w);
 }
 
+// SHALE_V07_GSQ_IQ4XS_FAST: Zero-sw_a Register-Butterfly INT8 Tensor Core Q8_0 SoA for M=5..8 (4.6 KB SMEM, 0 __syncwarp, 0 spill!)
+__device__ __forceinline__ void q8_u4_bfly4(uint4 w, int k4, int& a0, int& a1, int& a2, int& a3) {
+    const int x0 = int(w.x), x1 = int(w.y), x2 = int(w.z), x3 = int(w.w);
+    const int p0 = (k4 & 1) ? x0 : x1;
+    const int p1 = (k4 & 1) ? x2 : x3;
+    const int q0 = __shfl_xor_sync(0xffffffffu, p0, 1);
+    const int q1 = __shfl_xor_sync(0xffffffffu, p1, 1);
+    const int t0 = (k4 & 1) ? q0 : x0;
+    const int t1 = (k4 & 1) ? x1 : q0;
+    const int t2 = (k4 & 1) ? q1 : x2;
+    const int t3 = (k4 & 1) ? x3 : q1;
+    const int r0 = (k4 & 2) ? t0 : t2;
+    const int r1 = (k4 & 2) ? t1 : t3;
+    const int s0 = __shfl_xor_sync(0xffffffffu, r0, 2);
+    const int s1 = __shfl_xor_sync(0xffffffffu, r1, 2);
+    a0 = (k4 & 2) ? s0 : t0;
+    a1 = (k4 & 2) ? s1 : t1;
+    a2 = (k4 & 2) ? t2 : s0;
+    a3 = (k4 & 2) ? t3 : s1;
+}
+
+template<bool PAIR>
+__launch_bounds__(128, 6)
+__global__ void dense_q8_soa_imma_bfly_m8_kernel(
+    const uint8_t* __restrict__ w1, const uint8_t* __restrict__ w2,
+    const Q81Block* __restrict__ x,
+    float* __restrict__ y1, float* __restrict__ y2,
+    int n_in, int n_out1, int n_out2, int tiles1, int ncols) {
+    __shared__ int   s_x0[2][16][32];
+    __shared__ float s_dx[2][8][8];
+
+    const int tid     = int(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+    const int r_in8   = lane >> 2;
+    const int k4      = lane & 3;
+    const int col0    = k4 * 2;
+    const int col1    = col0 + 1;
+    const int n_sb    = n_in >> 8;
+    const int n_q8    = n_in >> 5;
+
+    const bool is_second = PAIR && (int(blockIdx.x) >= tiles1);
+    const uint8_t* w = is_second ? w2 : w1;
+    float* y         = is_second ? y2 : y1;
+    const int n_out  = is_second ? n_out2 : n_out1;
+    const int bx     = is_second ? (int(blockIdx.x) - tiles1) : int(blockIdx.x);
+    const int row    = (bx * 4 + warp_id) * 8 + r_in8;
+    const bool row_ok = (row < n_out);
+    const int row_s   = row_ok ? row : (n_out - 1);
+
+    const uint4* qs_row4   = reinterpret_cast<const uint4*>(w + size_t(row_s) * size_t(n_in));
+    const uint32_t* d_row2 = reinterpret_cast<const uint32_t*>(
+        reinterpret_cast<const uint16_t*>(w + size_t(n_out) * size_t(n_in)) + size_t(row_s) * size_t(n_q8));
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    const int m     = tid >> 4;
+    const int h_idx = tid & 15;
+    const int lkc   = h_idx >> 1;
+    const int hlf   = h_idx & 1;
+
+#pragma unroll 1
+    for (int sb = 0; sb < n_sb; ++sb) {
+        const int buf = sb & 1;
+        uint4    w_cur = row_ok ? __ldcs(qs_row4 + sb * 16 + k4) : make_uint4(0u, 0u, 0u, 0u);
+        uint32_t d_cur = row_ok ? __ldcs(d_row2  + sb * 4)       : 0u;
+
+        int q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+        if (m < ncols) {
+            const Q81Block* xb = x + size_t(m) * size_t(n_q8) + size_t(sb * 8 + lkc);
+            const int* qp = reinterpret_cast<const int*>(xb->qs) + hlf * 4;
+            q0 = __ldg(qp + 0); q1 = __ldg(qp + 1); q2 = __ldg(qp + 2); q3 = __ldg(qp + 3);
+            if (hlf == 0) s_dx[buf][lkc][m] = __low2float(__ldg(&xb->ds));
+        } else if (hlf == 0) {
+            s_dx[buf][lkc][m] = 0.0f;
+        }
+        s_x0[buf][h_idx][m * 4 + 0] = q0;
+        s_x0[buf][h_idx][m * 4 + 1] = q1;
+        s_x0[buf][h_idx][m * 4 + 2] = q2;
+        s_x0[buf][h_idx][m * 4 + 3] = q3;
+        __syncthreads();
+
+#pragma unroll
+        for (int qbp = 0; qbp < 4; ++qbp) {
+            uint4    w_nxt = make_uint4(0u, 0u, 0u, 0u);
+            uint32_t d_nxt = 0u;
+            if (qbp < 3 && row_ok) {
+                w_nxt = __ldcs(qs_row4 + sb * 16 + (qbp + 1) * 4 + k4);
+                d_nxt = __ldcs(d_row2  + sb * 4  + (qbp + 1));
+            }
+            const int kc0 = qbp * 2;
+            const int kc1 = kc0 + 1;
+            const float2 dw2 = __half22float2(*reinterpret_cast<const __half2*>(&d_cur));
+            int a0, a1, a2, a3;
+            q8_u4_bfly4(w_cur, k4, a0, a1, a2, a3);
+
+            int d0 = 0, d1 = 0;
+            imma_m8n8k16_s8(d0, d1, a0, s_x0[buf][kc0 * 2 + 0][lane], 0, 0);
+            imma_m8n8k16_s8(d0, d1, a1, s_x0[buf][kc0 * 2 + 1][lane], d0, d1);
+            acc0 = fmaf(dw2.x * s_dx[buf][kc0][col0], __int2float_rn(d0), acc0);
+            acc1 = fmaf(dw2.x * s_dx[buf][kc0][col1], __int2float_rn(d1), acc1);
+
+            int e0 = 0, e1 = 0;
+            imma_m8n8k16_s8(e0, e1, a2, s_x0[buf][kc1 * 2 + 0][lane], 0, 0);
+            imma_m8n8k16_s8(e0, e1, a3, s_x0[buf][kc1 * 2 + 1][lane], e0, e1);
+            acc0 = fmaf(dw2.y * s_dx[buf][kc1][col0], __int2float_rn(e0), acc0);
+            acc1 = fmaf(dw2.y * s_dx[buf][kc1][col1], __int2float_rn(e1), acc1);
+
+            w_cur = w_nxt;
+            d_cur = d_nxt;
+        }
+    }
+
+    if (!row_ok) return;
+    if (col0 < ncols) y[size_t(col0) * size_t(n_out) + row] = acc0;
+    if (col1 < ncols) y[size_t(col1) * size_t(n_out) + row] = acc1;
+}
+
+// SHALE_V07_GSQ_TURBO_WAVE2: 16-Row/CTA Dual-Buffered SMEM int4 Broadcast Q8_0 SoA MMVQ (256T, 4.6 KB SMEM, 1 sync/sb, 0 spill)
+// Cuts global x_q8_1 LDGs 17.8x vs dp4a_l1 across GSQ-RCO-Q4_K_S's 330 Q8_0 dense matrices!
+template<int NCOLS, bool PAIR>
+__launch_bounds__(256, 3)
+__global__ void dense_q8_soa_dp4a_smem_kernel(
+    const uint8_t* __restrict__ w1, const uint8_t* __restrict__ w2,
+    const Q81Block* __restrict__ x,
+    float* __restrict__ y1, float* __restrict__ y2,
+    int n_in, int n_out1, int n_out2, int tiles1) {
+    __shared__ int4  s_x[2][NCOLS][16];
+    __shared__ float s_dx[2][NCOLS][8];
+
+    const int tid     = int(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+    const int hw      = lane >> 4;
+    const int sub     = lane & 15;
+    const int kb_in   = sub >> 1;
+    const int n_sb    = n_in >> 8;
+    const int n_q8    = n_in >> 5;
+
+    const bool is_second = PAIR && (int(blockIdx.x) >= tiles1);
+    const uint8_t* w = is_second ? w2 : w1;
+    float* y         = is_second ? y2 : y1;
+    const int n_out  = is_second ? n_out2 : n_out1;
+    const int bx     = is_second ? (int(blockIdx.x) - tiles1) : int(blockIdx.x);
+    const int row    = bx * 16 + warp_id * 2 + hw;
+    const bool row_ok = (row < n_out);
+    const int row_s   = row_ok ? row : (n_out - 1);
+
+    const uint4* qs_row4  = reinterpret_cast<const uint4*>(w + size_t(row_s) * size_t(n_in));
+    const uint16_t* d_row = reinterpret_cast<const uint16_t*>(w + size_t(n_out) * size_t(n_in)) + size_t(row_s) * size_t(n_q8);
+
+    float acc[NCOLS];
+#pragma unroll
+    for (int m = 0; m < NCOLS; ++m) acc[m] = 0.0f;
+
+    const bool ld_x = (tid < NCOLS * 16);
+    const int  lm   = tid >> 4;
+    const int  lsub = tid & 15;
+    const int  lkb  = lsub >> 1;
+    const int  lhbk = lsub & 1;
+
+    const bool ld_d = (tid >= 128 && tid < 128 + NCOLS * 8);
+    const int  dm   = (tid - 128) >> 3;
+    const int  dkb  = (tid - 128) & 7;
+
+#pragma unroll 1
+    for (int sb = 0; sb < n_sb; ++sb) {
+        const int buf = sb & 1;
+        if (ld_x) {
+            const Q81Block* xb = x + size_t(lm) * size_t(n_q8) + size_t(sb * 8 + lkb);
+            const int* qp = reinterpret_cast<const int*>(xb->qs) + lhbk * 4;
+            s_x[buf][lm][lsub] = make_int4(__ldg(qp + 0), __ldg(qp + 1), __ldg(qp + 2), __ldg(qp + 3));
+        } else if (ld_d) {
+            const Q81Block* xb = x + size_t(dm) * size_t(n_q8) + size_t(sb * 8 + dkb);
+            s_dx[buf][dm][dkb] = __low2float(__ldg(&xb->ds));
+        }
+        const uint4 wv    = row_ok ? __ldcs(qs_row4 + sb * 16 + sub) : make_uint4(0u, 0u, 0u, 0u);
+        const uint16_t db = row_ok ? __ldcs(d_row + sb * 8 + kb_in)  : 0u;
+        const float dw    = __half2float(*reinterpret_cast<const half*>(&db));
+        __syncthreads();
+
+#pragma unroll
+        for (int m = 0; m < NCOLS; ++m) {
+            const int4 xv = s_x[buf][m][sub];
+            const float dx = s_dx[buf][m][kb_in];
+            int dp = 0;
+            dp = STRATA_DP4A(int(wv.x), xv.x, dp);
+            dp = STRATA_DP4A(int(wv.y), xv.y, dp);
+            dp = STRATA_DP4A(int(wv.z), xv.z, dp);
+            dp = STRATA_DP4A(int(wv.w), xv.w, dp);
+            acc[m] = fmaf(dw * dx, __int2float_rn(dp), acc[m]);
+        }
+    }
+
+    if (!row_ok) return;
+#pragma unroll
+    for (int m = 0; m < NCOLS; ++m) {
+        float v = acc[m];
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off, 16);
+        if (sub == 0) y[size_t(m) * size_t(n_out) + row] = v;
+    }
+}
+
 template<int NCOLS, bool PAIR>
 void launch_q8_soa_m(const void* w1, const void* w2, const Q81Block* x,
                      float* y1, float* y2, int n_in, int n_out1, int n_out2, cudaStream_t st) {
+    const auto* p1 = static_cast<const uint8_t*>(w1);
+    const auto* p2 = static_cast<const uint8_t*>(w2);
+    // Wave 1 D3-D: Wire up zero-SMEM L1 direct IMMA.8816 for Dual-Plane Q8_0 SoA (STRATA_Q8_SOA_IMMA:
+    //   0 = default off (dp4a_l1 wins on sm_75 M=1..8), 1 = M=7..8, 2 = M=5..8 for A/B).
+    if constexpr (NCOLS >= 5) {
+        // SHALE_V07_GSQ_IQ4XS_FAST: Register-Butterfly IMMA.8816 M=5..8 (STRATA_Q8_IMMA_BFLY: 1=default n_out>=4096, 2=>=2048, 0=off)
+        static const int q8_bfly_m8 = [] {
+            const char* v = std::getenv("STRATA_Q8_IMMA_BFLY");
+            return (v && v[0] != '\0') ? std::atoi(v) : 1;
+        }();
+        const int n_out_tot = n_out1 + (PAIR ? n_out2 : 0);
+        if (q8_bfly_m8 >= 1 && (n_in & 255) == 0 && n_out_tot >= (q8_bfly_m8 >= 2 ? 2048 : 4096)) {
+            const int it1 = (n_out1 + 31) >> 5;
+            const int it2 = PAIR ? ((n_out2 + 31) >> 5) : 0;
+            static bool init_bfly8 = false;
+            if (!init_bfly8) {
+                (void) cudaFuncSetAttribute(dense_q8_soa_imma_bfly_m8_kernel<PAIR>,
+                                            cudaFuncAttributePreferredSharedMemoryCarveout, 50);
+                init_bfly8 = true;
+            }
+            dense_q8_soa_imma_bfly_m8_kernel<PAIR><<<unsigned(it1 + it2), 128, 0, st>>>(
+                p1, p2, x, y1, y2, n_in, n_out1, n_out2, it1, NCOLS);
+            return;
+        }
+        static const int imma_mode = [] {
+            const char* v = std::getenv("STRATA_Q8_SOA_IMMA");
+            if (v && v[0] != '\0') return std::atoi(v);
+            return 0;
+        }();
+        const bool imma_m_ok = (imma_mode >= 2) ? (NCOLS >= 5) : (imma_mode >= 1 && NCOLS >= 7);
+        const int total_out = n_out1 + (PAIR ? n_out2 : 0);
+        if (imma_m_ok && total_out >= 512) {
+            if (total_out >= 4096) {
+                static bool init_imma4 = false;
+                if (!init_imma4) {
+                    (void) cudaFuncSetAttribute(dense_q8_soa_imma_l1_kernel<NCOLS, PAIR, 4>,
+                                                cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+                    init_imma4 = true;
+                }
+                const int t1 = (n_out1 + 31) >> 5;
+                const int t2 = PAIR ? ((n_out2 + 31) >> 5) : 0;
+                dense_q8_soa_imma_l1_kernel<NCOLS, PAIR, 4><<<unsigned(t1 + t2), 128, 0, st>>>(
+                    p1, p2, x, y1, y2, n_in, n_out1, n_out2, t1);
+                return;
+            }
+            if (total_out >= 1024) {
+                static bool init_imma2 = false;
+                if (!init_imma2) {
+                    (void) cudaFuncSetAttribute(dense_q8_soa_imma_l1_kernel<NCOLS, PAIR, 2>,
+                                                cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+                    init_imma2 = true;
+                }
+                const int t1 = (n_out1 + 15) >> 4;
+                const int t2 = PAIR ? ((n_out2 + 15) >> 4) : 0;
+                dense_q8_soa_imma_l1_kernel<NCOLS, PAIR, 2><<<unsigned(t1 + t2), 64, 0, st>>>(
+                    p1, p2, x, y1, y2, n_in, n_out1, n_out2, t1);
+                return;
+            }
+            if (n_in >= 2048) {
+                static bool init_imma_sk = false;
+                if (!init_imma_sk) {
+                    (void) cudaFuncSetAttribute(dense_q8_soa_imma_sk_kernel<NCOLS, PAIR, 4>,
+                                                cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+                    init_imma_sk = true;
+                }
+                const int t1 = (n_out1 + 7) >> 3;
+                const int t2 = PAIR ? ((n_out2 + 7) >> 3) : 0;
+                dense_q8_soa_imma_sk_kernel<NCOLS, PAIR, 4><<<unsigned(t1 + t2), 128, 0, st>>>(
+                    p1, p2, x, y1, y2, n_in, n_out1, n_out2, t1);
+                return;
+            }
+        }
+    }
+    // SHALE_V07_GSQ_TURBO_WAVE2: 16-row/CTA dual-buffered SMEM int4 broadcast for Q8_0 SoA (STRATA_Q8_SOA_SMEM=1 default)
+    if constexpr (NCOLS >= 4 && NCOLS <= 8) {
+        static const int q8_smem_on = [] {
+            const char* v = std::getenv("STRATA_Q8_SOA_SMEM");
+            if (v && v[0] != '\0') return std::atoi(v);
+            return 1;
+        }();
+        const int total_out_s = n_out1 + (PAIR ? n_out2 : 0);
+        const int min_out_s = (q8_smem_on >= 2) ? 256 : 512;
+        if (q8_smem_on >= 1 && total_out_s >= min_out_s && (n_in & 255) == 0) {
+            const int t1s = (n_out1 + 15) >> 4;
+            const int t2s = PAIR ? ((n_out2 + 15) >> 4) : 0;
+            static bool init_smem = false;
+            if (!init_smem) {
+                (void) cudaFuncSetAttribute(dense_q8_soa_dp4a_smem_kernel<NCOLS, PAIR>,
+                                            cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+                init_smem = true;
+            }
+            dense_q8_soa_dp4a_smem_kernel<NCOLS, PAIR><<<unsigned(t1s + t2s), 256, 0, st>>>(
+                p1, p2, x, y1, y2, n_in, n_out1, n_out2, t1s);
+            return;
+        }
+    }
     const int tiles1 = (n_out1 + 7) >> 3;
     const int tiles2 = PAIR ? ((n_out2 + 7) >> 3) : 0;
     const unsigned grid = unsigned(tiles1 + tiles2);
-    const auto* p1 = static_cast<const uint8_t*>(w1);
-    const auto* p2 = static_cast<const uint8_t*>(w2);
-    // Zero-SMEM L1-broadcast kernel wins across all K (512..4096) and M=1..8: 0 barriers, 64 KiB L1, high occupancy!
+    // Zero-SMEM L1-broadcast kernel wins across all K (512..4096) and M=1..6: 0 barriers, 64 KiB L1, high occupancy!
     static bool init_l1 = false;
     if (!init_l1) {
         (void) cudaFuncSetAttribute(dense_q8_soa_dp4a_l1_kernel<NCOLS, PAIR>,

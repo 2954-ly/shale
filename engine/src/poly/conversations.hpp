@@ -161,10 +161,11 @@ public:
             after_.push_back(p);
             while (after_.size() > (size_t) o_.checkpoints) after_.erase(after_.begin() + (std::ptrdiff_t) drop_of(after_));
         }
+        // SHALE_V07_PB2048_UNLOCK: skip emitting nullptr virtual marks so Engine::read() doesn't split batches on dropped checkpoints
         for (const int64_t p : due) {
             const bool stays = std::find(after_.begin(), after_.end(), p) != after_.end();
             due_.push_back({p, stays ? blob(e_.state_bytes()) : nullptr});
-            out.emplace_back(p - at, due_.back().state ? due_.back().state->data() : nullptr);
+            if (due_.back().state) out.emplace_back(p - at, due_.back().state->data());
         }
     }
 
@@ -185,6 +186,25 @@ public:
             if (stays(m)) marks.push_back(m);
         s.marks = std::move(marks);
         due_.clear();
+    }
+
+    /// Takes a checkpoint at the end of the current conversation (`len(cur())`), if checkpoints are enabled and
+    /// at least `min_gap` tokens (default: `o_.every`) have been read since the last checkpoint.
+    /// Call only when the engine's recurrent state is committed at `len(cur())`.
+    bool checkpoint_tail(int64_t min_gap = 0) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        if (o_.checkpoints < 1) return false;
+        const Slot& s = cur();
+        const int64_t pos = len(s);
+        if (pos < 1) return false;
+        const int64_t last_pos = s.marks.empty() ? 0 : s.marks.back().pos;
+        const int64_t gap = min_gap > 0 ? min_gap : o_.every;
+        if (gap < 1 || pos <= last_pos || pos - last_pos < gap) return false;
+        if (const BlobPtr b = mark(pos)) {
+            e_.save_state(b->data());
+            return true;
+        }
+        return false;
     }
 
     /// A read was given up part way: what it left in the engine is not the conversation's, and the checkpoints

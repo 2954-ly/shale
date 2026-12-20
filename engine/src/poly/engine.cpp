@@ -1435,8 +1435,28 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
 
     if (pool_on_) {
         if (allow_reclaim) {
+            constexpr size_t kOomFloorBytes = size_t(256) << 20;
+            size_t kv_ring_unmapped = 0;
+            if (!snap.dxgi_valid && opt_.kv_resident > 0 && vmm_ && opt_.kv_grow) {
+                for (const Kv& k : kv_) {
+                    if (k.reserved > k.mapped) kv_ring_unmapped += k.reserved - k.mapped;
+                }
+                for (const Seq& q : seqs_) {
+                    for (const Kv& k : q.kv) {
+                        if (k.reserved > k.mapped) kv_ring_unmapped += k.reserved - k.mapped;
+                    }
+                }
+            }
+            const size_t vpool_keep = std::max(more, kv_ring_unmapped);
             if (dec.action == VramPressureAction::ShrinkAndFree && vpool_bytes() > more) {
-                const size_t rel_target = std::min(vpool_bytes() - more, (size_t) dec.shrink_target_bytes);
+                const size_t avail = vpool_bytes() > vpool_keep ? vpool_bytes() - vpool_keep : 0;
+                const size_t oom_need = (!snap.dxgi_valid && opt_.kv_resident > 0)
+                                            ? (snap.cuda_free_bytes < kOomFloorBytes ? kOomFloorBytes - snap.cuda_free_bytes : 0)
+                                            : (size_t) dec.shrink_target_bytes;
+                const size_t rel_cap = (!snap.dxgi_valid && opt_.kv_resident > 0)
+                                           ? std::min(vpool_bytes() - more, std::max(avail, oom_need))
+                                           : (vpool_bytes() - more);
+                const size_t rel_target = std::min(rel_cap, (size_t) dec.shrink_target_bytes);
                 if (rel_target > 0) {
                     vpool_release(rel_target);
                     snap = query_vram_snapshot(more, /*force=*/true);
@@ -1456,7 +1476,10 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
                 dec = evaluate_vram_budget(cfg, snap);
             }
             const size_t need_pool = more > vpool_bytes() ? more - vpool_bytes() : 0;
-            const size_t need_shrink = std::max(need_pool, (size_t) dec.shrink_target_bytes);
+            const size_t pressure_shrink = (!snap.dxgi_valid && opt_.kv_resident > 0)
+                                               ? (snap.cuda_free_bytes < kOomFloorBytes ? kOomFloorBytes - snap.cuda_free_bytes : 0)
+                                               : (size_t) dec.shrink_target_bytes;
+            const size_t need_shrink = std::max(need_pool, pressure_shrink);
             if (exp_ && need_shrink > 0 && arena_.mapped > 0) {
                 shrink_cache(need_shrink);
                 snap = query_vram_snapshot(more, /*force=*/true);
@@ -1470,6 +1493,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
                 stage_bytes_ = stage_narrow_;
                 staged_il_ = -1;
                 ring_il_ = -1;
+                for (Ahead& g : ahead_) g.il = -1;
                 stage_lent_ = false;
                 const size_t freed = vpool_bytes() > before ? vpool_bytes() - before : 0;
                 const size_t used = more > before ? std::min(more - before, freed) : 0;
@@ -1478,7 +1502,14 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
                 dec = evaluate_vram_budget(cfg, snap);
             }
             if (dec.action == VramPressureAction::ShrinkAndFree && vpool_bytes() > more) {
-                const size_t rel_target = std::min(vpool_bytes() - more, (size_t) dec.shrink_target_bytes);
+                const size_t avail = vpool_bytes() > vpool_keep ? vpool_bytes() - vpool_keep : 0;
+                const size_t oom_need = (!snap.dxgi_valid && opt_.kv_resident > 0)
+                                            ? (snap.cuda_free_bytes < kOomFloorBytes ? kOomFloorBytes - snap.cuda_free_bytes : 0)
+                                            : (size_t) dec.shrink_target_bytes;
+                const size_t rel_cap = (!snap.dxgi_valid && opt_.kv_resident > 0)
+                                           ? std::min(vpool_bytes() - more, std::max(avail, oom_need))
+                                           : (vpool_bytes() - more);
+                const size_t rel_target = std::min(rel_cap, (size_t) dec.shrink_target_bytes);
                 if (rel_target > 0) {
                     vpool_release(rel_target);
                     snap = query_vram_snapshot(more, /*force=*/true);
@@ -1539,6 +1570,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
             stage_bytes_ = stage_narrow_;
             staged_il_ = -1;
             ring_il_ = -1;
+            for (Ahead& g : ahead_) g.il = -1;
             stage_lent_ = false;
             budget_ += stage_cut_;
             stage_cut_ -= std::min(stage_cut_, more);
@@ -2262,6 +2294,7 @@ void Engine::shrink_cache(size_t bytes) {
     for (size_t i = arena_.pieces.size(); i > 0 && arena_.mapped - cut < bytes; --i) cut -= arena_.pieces[i - 1].second;
     settle_swaps();
     fill_now();
+    if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert cache");
     ck(cudaStreamSynchronize(cs(st_)), "the expert cache");
     const size_t ne = (size_t) n_expert_, end = cut > kTail ? cut - kTail : 0;   // kTail stays past the last slot
     struct Held {
@@ -2315,6 +2348,7 @@ void Engine::shrink_cache(size_t bytes) {
     exp_at_ = std::min(exp_at_, end);
     staged_il_ = -1;
     ring_il_ = -1;
+    slots_moved();
 }
 
 float* Engine::fbuf(size_t n) {
@@ -2510,7 +2544,8 @@ void Engine::load_moe(int il, bool shared) {
 
 // The engine for a model file: its general.architecture says which.
 std::unique_ptr<Engine> Engine::open(const Options& o) {
-    const Shards file(o.model);
+    Shards file(o.model);
+    if (!o.ple_gguf.empty()) file.add_file(o.ple_gguf);
     const MetaValue* arch = file.get("general.architecture");
     const std::string name = arch ? arch->s : std::string();
     // Clover is a qwen35moe model trained to also guess a block of tokens at once (Qwen35)
@@ -2526,6 +2561,8 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     if (o.kv_format == KvFmt::kQ4_0 && !qwen35 && !qwen4 && name != "inkling2_loop" && name != "inkling2")
         throw std::runtime_error("--kv q4_0 is supported for qwen35moe, qwen4exp and Inkling 2 models in v1; this is a '" +
                                  name + "' model");
+    if (o.kv_format == KvFmt::kRk4v4 && !qwen4)
+        throw std::runtime_error("--kv rk4v4 is supported for qwen4exp models in v1; this is a '" + name + "' model");
     // --kv-resident streams the attention caches from host RAM: Qwen35's and Qwen4's (kv_stage_, the pinned rows)
     if (o.kv_resident > 0 && !qwen35 && !qwen4)
         throw std::runtime_error("--kv-resident is supported for qwen35moe and qwen4exp models in v1; this is a '" +
@@ -2682,6 +2719,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         prev = at;
     }
     ck(cudaSetDevice(device_at(0, devices)), "cudaSetDevice");
+    for (Engine* e = first.get(); e; e = e->next_.get()) e->on_loaded();
     int k = 0;
     for (const Engine* e = first.get(); e; e = e->next_.get(), ++k)
         std::fprintf(stderr, "strata-poly: layers %d to %d on card %d: %d of %d routed experts in VRAM (%.1f GiB)\n",
@@ -2705,6 +2743,129 @@ Dev Engine::upload(const TensorInfo* t, const std::string& name, int64_t n_in, i
     d.scale = global_scale(*t);
     if (dense_ && d.type != kTypeF32 && d.type != kTypeBF16) mats_.push_back(d);   // (the second pass's)
     return d;
+}
+
+// SHALE_V07_WAVE1_GR_Q8_SOA: Pure C++17 IEEE-754 FP32 <-> FP16 exact helpers for load-time BF16 -> Dual-Plane Q8_0 SoA repack
+namespace {
+inline uint16_t w1_f32_to_f16(float f) {
+    uint32_t x = 0;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const int32_t  exp  = int32_t((x >> 23) & 0xffu) - 127 + 15;
+    uint32_t mant = x & 0x7fffffu;
+    if (exp <= 0) {
+        if (exp < -10) return uint16_t(sign);
+        mant |= 0x800000u;
+        const int32_t sh = 14 - exp;
+        uint32_t res = mant >> sh;
+        const uint32_t rem = mant & ((1u << sh) - 1u);
+        const uint32_t half_bit = 1u << (sh - 1);
+        if (rem > half_bit || (rem == half_bit && (res & 1u))) ++res;
+        return uint16_t(sign | res);
+    }
+    if (exp >= 31) return uint16_t(sign | 0x7c00u);
+    uint32_t res = (uint32_t(exp) << 10) | (mant >> 13);
+    const uint32_t rem = mant & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (res & 1u))) ++res;
+    return uint16_t(sign | res);
+}
+
+inline float w1_f16_to_f32(uint16_t h) {
+    const uint32_t sign = uint32_t(h & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1fu;
+    const uint32_t mant = h & 0x3ffu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t e = -14;
+            while ((m & 0x400u) == 0) { m <<= 1; --e; }
+            m &= 0x3ffu;
+            bits = sign | (uint32_t(e + 127) << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7f800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, 4);
+    return out;
+}
+}   // namespace
+
+// SHALE_V07_WAVE1_GR_Q8_SOA: Arena-native two-pass BF16 -> Dual-Plane Q8_0 SoA uploader (0 orphan VRAM, drops source pages)
+Dev Engine::upload_bf16_as_q8_soa(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
+    return upload(t, name, n_in, n_out, kAnyMat);
+#else
+    if (!t || t->type != kTypeBF16 || t->shape.size() != 2 ||
+        (int64_t) t->shape[0] != n_in || (int64_t) t->shape[1] != n_out ||
+        (n_in & 255) != 0 || n_out <= 0) {
+        return upload(t, name, n_in, n_out, kAnyMat);
+    }
+    const size_t n_q8     = (size_t) (n_in >> 5);
+    const size_t qs_bytes = (size_t) n_out * (size_t) n_in;
+    const size_t d_bytes  = (size_t) n_out * n_q8 * sizeof(uint16_t);
+    const size_t out      = qs_bytes + d_bytes;
+
+    Dev d{dense_ ? dense_ + dense_at_ : nullptr, 8u, (int) n_in, (int) n_out};
+    d.scale = 1.0f;
+    d.soa   = 2;
+    dense_at_ += pad(out) + kTail;
+    if (!dense_) return d;   // Pass 0: size accounting only (zero VRAM allocation)
+    if (dense_at_ > dense_bytes_)
+        throw std::logic_error("the dense arena is too small for " + t->name);
+
+    const size_t src_bytes = home(*t).payload(*t);
+    const uint16_t* src = reinterpret_cast<const uint16_t*>(home(*t).data(*t));
+    struct Drop {
+        const uint8_t* p;
+        size_t n;
+        ~Drop() {
+            if (p) drop_pages(p, n);
+        }
+    } drop{reinterpret_cast<const uint8_t*>(src), src_bytes};
+
+    std::vector<uint8_t> buf(out);
+    int8_t*   qs_dst = reinterpret_cast<int8_t*>(buf.data());
+    uint16_t* d_dst  = reinterpret_cast<uint16_t*>(buf.data() + qs_bytes);
+
+    for (int64_t r = 0; r < n_out; ++r) {
+        const uint16_t* srow = src    + (size_t) r * (size_t) n_in;
+        int8_t*         qrow = qs_dst + (size_t) r * (size_t) n_in;
+        uint16_t*       drow = d_dst  + (size_t) r * n_q8;
+        for (size_t b = 0; b < n_q8; ++b) {
+            float vals[32];
+            float amax = 0.0f;
+            const uint16_t* sb = srow + b * 32u;
+            for (int j = 0; j < 32; ++j) {
+                const uint32_t u = uint32_t(sb[j]) << 16;
+                float fv = 0.0f;
+                std::memcpy(&fv, &u, 4);
+                vals[j] = fv;
+                const float av = std::fabs(fv);
+                if (av > amax) amax = av;
+            }
+            const uint16_t d16   = w1_f32_to_f16(amax / 127.0f);
+            const float    d_eff = w1_f16_to_f32(d16);
+            const float    inv_d = (d_eff > 0.0f) ? (1.0f / d_eff) : 0.0f;
+            drow[b] = d16;
+            int8_t* qb = qrow + b * 32u;
+            for (int j = 0; j < 32; ++j) {
+                const int qi = (int) std::lrintf(vals[j] * inv_d);
+                qb[j] = (int8_t) std::clamp(qi, -127, 127);
+            }
+        }
+    }
+
+    h2d(d.p, buf.data(), out);
+    mats_.push_back(d);
+    ++q8_dense_soa_repacked_;
+    return d;
+#endif
 }
 
 // An NVFP4 matrix converted from NVIDIA's checkpoints has its global scale beside it, "<name>.scale" for
@@ -2910,7 +3071,7 @@ void Engine::fill_expert_cache() {
         // A slot is a whole number of blocks of each of the experts' types, so the slots of a layer that lie one
         // behind the other are the matrices of one launch (moe_rows()), and of 8 bytes, which keeps every block
         // where its type may be read.
-        const size_t align_min = ((kernels::iq3_soa_enabled() || kernels::iq2_soa_enabled()) &&
+        const size_t align_min = ((kernels::iq3_soa_enabled() || kernels::iq2_soa_enabled() || kernels::kq_soa_enabled()) &&
                                   kernels::iq3_soa_dims_supported(n_embd_, n_ff_exp_) &&
                                   (kernels::moe_soa_type_supported((int) L.gu_type) || kernels::moe_soa_type_supported((int) L.d_type)))
                                      ? size_t(16)
@@ -3086,7 +3247,7 @@ void Engine::fill_expert_cache() {
     for (Layer& L : layers_) { L.gu_soa = false; L.d_soa = false; }
     const bool do_iq3_soa =
 #if !defined(STRATA_GPU_METAL)
-        (kernels::iq3_soa_enabled() || kernels::iq2_soa_enabled()) && !split_ && taken.size() == cands.size() &&
+        (kernels::iq3_soa_enabled() || kernels::iq2_soa_enabled() || kernels::kq_soa_enabled()) && !split_ && taken.size() == cands.size() &&
         kernels::iq3_soa_dims_supported(n_embd_, n_ff_exp_);
 #else
         false;
@@ -3459,14 +3620,33 @@ bool Engine::mind_card_vram(bool allow_grow) {
     const VramBudgetSnapshot snap = query_vram_snapshot(0, /*force=*/true);
     const VramPressureDecision dec = evaluate_vram_budget(cfg, snap);
     if (dec.action == VramPressureAction::ShrinkAndFree) {
+        constexpr size_t kOomFloorBytes = size_t(256) << 20;
+        size_t kv_ring_unmapped = 0;
+        if (pool_on_ && !snap.dxgi_valid && opt_.kv_resident > 0 && vmm_ && opt_.kv_grow) {
+            for (const Kv& k : kv_) {
+                if (k.reserved > k.mapped) kv_ring_unmapped += k.reserved - k.mapped;
+            }
+            for (const Seq& q : seqs_) {
+                for (const Kv& k : q.kv) {
+                    if (k.reserved > k.mapped) kv_ring_unmapped += k.reserved - k.mapped;
+                }
+            }
+        }
+        const bool protect_kv_ring = pool_on_ && !snap.dxgi_valid && opt_.kv_resident > 0 && kv_ring_unmapped > 0;
+        const size_t oom_need = (snap.cuda_free_bytes < kOomFloorBytes) ? (kOomFloorBytes - snap.cuda_free_bytes) : 0;
         const size_t target = (size_t) dec.shrink_target_bytes;
         size_t released = 0;
         if (pool_on_ && target > 0 && !vpool_.empty()) {
-            size_t rel = 0;
-            vpool_release(target, &rel);
-            released += rel;
+            const size_t vpool_excess = vpool_bytes() > kv_ring_unmapped ? vpool_bytes() - kv_ring_unmapped : 0;
+            const size_t rel_want = protect_kv_ring ? std::min(target, std::max(vpool_excess, oom_need)) : target;
+            if (rel_want > 0) {
+                size_t rel = 0;
+                vpool_release(rel_want, &rel);
+                released += rel;
+            }
         }
-        const size_t need_arena = target > released ? target - released : 0;
+        const size_t effective_target = protect_kv_ring ? oom_need : target;
+        const size_t need_arena = effective_target > released ? effective_target - released : 0;
         if (need_arena > 0 && arena_.mapped > 0) {
             const size_t had = arena_.mapped;
             shrink_cache(need_arena);
@@ -3486,7 +3666,7 @@ bool Engine::mind_card_vram(bool allow_grow) {
                          (unsigned long long) (snap.cuda_free_bytes >> 20),
                          arena_.mapped >> 20, vpool_bytes() >> 20, released >> 20);
         }
-        return true;
+        return released > 0 || need_arena > 0;
     }
     if (first_call || !allow_grow) return false;   // nothing is recorded before the first request; never grow mid-decode
     if (dec.action == VramPressureAction::GrowCache) {
@@ -3583,6 +3763,39 @@ void Engine::lend_prompt() {
     grow_cache(bytes, true);
 }
 
+Engine::VisionArena Engine::acquire_vision_arena() {
+    VisionArena a;
+    a.device = device_;
+    a.blas = blas_;
+    OnCard here(device_, split_);
+    if (up_) ck(cudaStreamSynchronize(cs(up_)), "vision arena");
+    if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "vision arena");
+    ck(cudaStreamSynchronize(cs(st_)), "vision arena");
+    clear_mq_i8m();
+    if (prompt_lends_ && prompt_lent_) {
+        take_prompt();
+        a.took_prompt = true;
+    }
+    if (two_scratch_ && prompt_scratch_) use_scratch(false);
+    if (prompt_arena_base_ && !prompt_lent_) {
+        a.base = prompt_arena_base_;
+        a.bytes = prompt_arena_bytes_;
+    }
+    return a;
+}
+
+void Engine::release_vision_arena(const VisionArena& arena, bool keep_mapped) {
+    OnCard here(device_, split_);
+    clear_mq_i8m();
+    if (arena.base && arena.bytes > 0) {
+        ck(cudaMemsetAsync(arena.base, 0, arena.bytes, cs(st_)), "clear vision arena");
+    }
+    // On normal encode success, defer lend_prompt() to the following GENI's end_read()
+    // so multi-image VENCS turns and GENI prefill reuse prompt_map_ without double
+    // eviction / H2D / SoA-repack thrashing when !all_cached().
+    if (!keep_mapped && arena.took_prompt && prompt_lends_) lend_prompt();
+}
+
 void Engine::widen_stage() {
     if (stage_lent_ || stage_wide_ <= stage_narrow_) return;
     if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
@@ -3616,6 +3829,7 @@ void Engine::widen_stage() {
     stage_bytes_ = stage_wide_;
     staged_il_ = -1;
     ring_il_ = -1;
+    for (Ahead& g : ahead_) g.il = -1;
 }
 
 // The read is done: the staging buffer goes back to stage_narrow_, and the expert cache takes back what it gave
@@ -3629,6 +3843,7 @@ void Engine::narrow_stage() {
         stage_bytes_ = stage_narrow_;
         staged_il_ = -1;
         ring_il_ = -1;
+        for (Ahead& g : ahead_) g.il = -1;
         stage_lent_ = false;
     }
     if (exp_ && stage_cut_ > 0) grow_cache(stage_cut_, true);
@@ -3686,6 +3901,7 @@ void Engine::trim_stage() {
     stage_bytes_ = stage_narrow_ = stage_wide_ = std::min(was, stage_map_.mapped - 256 - kTail);   // whole pieces' worth
     staged_il_ = -1;
     ring_il_ = -1;
+    for (Ahead& g : ahead_) g.il = -1;
     const int before = cached_;
     // STRATA_GPU_EXPERTS holds the cache to its N: the buffer is cut all the same, and the VRAM stays free.  A freeze
     // (STRATA_FREEZE_EXPERTS) holds the cache still from the first request on, not during the load.
@@ -3786,11 +4002,22 @@ int Engine::grow_cache(size_t bytes, bool later) {
     }
     std::sort(taken.begin(), taken.end(),
               [](const Cand& a, const Cand& b) { return a.il != b.il ? a.il < b.il : a.e < b.e; });
+#if !defined(STRATA_GPU_METAL)
+    size_t soa_tmp_need = 0;
+    for (const Cand& c : taken) {
+        const Layer& L = layers_[(size_t) c.il];
+        if ((L.gu_soa || L.d_soa) && !mirror(c.il, c.e)) {
+            soa_tmp_need = std::max(soa_tmp_need, std::max(L.gu_bytes + L.u_bytes, L.d_bytes));
+        }
+    }
+    uint8_t* d_soa_tmp = nullptr;
+    if (soa_tmp_need > 0) ck(cudaMalloc(&d_soa_tmp, soa_tmp_need), "soa grow_cache temp");
+#endif
     for (const Cand& c : taken) {
         Layer& L = layers_[(size_t) c.il];
         uint8_t* s = exp_ + exp_at_;
         exp_at_ += L.slot_bytes;
-        if (later) {
+        if (later && !L.gu_soa && !L.d_soa) {
             refill_.push_back({c.il, c.e, s});
             coming_[(size_t) c.il * n_expert_ + c.e] = 1;
             continue;
@@ -3800,13 +4027,37 @@ int Engine::grow_cache(size_t bytes, bool later) {
             h2d(s, m, L.gu2() + L.d_bytes);
             if (!refills_mirror()) mirror_give(c.il, c.e);
         } else {
-            h2d(s, L.exp_gate + e * L.gu_stride, L.gu_bytes);
-            h2d(s + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
-            h2d(s + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
+#if !defined(STRATA_GPU_METAL)
+            if (L.gu_soa && d_soa_tmp) {
+                h2d(d_soa_tmp, L.exp_gate + e * L.gu_stride, L.gu_bytes);
+                h2d(d_soa_tmp + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
+                kernels::repack_iq3_gate_up_soa_gpu((int) L.gu_type, d_soa_tmp, d_soa_tmp + L.gu_bytes,
+                                                    s, L.slot_bytes, 1, st_);
+            } else
+#endif
+            {
+                h2d(s, L.exp_gate + e * L.gu_stride, L.gu_bytes);
+                h2d(s + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
+            }
+#if !defined(STRATA_GPU_METAL)
+            if (L.d_soa && d_soa_tmp) {
+                h2d(d_soa_tmp, L.exp_down + e * L.d_bytes, L.d_bytes);
+                kernels::repack_iq3_down_soa_gpu((int) L.d_type, d_soa_tmp, s + L.gu2(), L.slot_bytes, 1, st_);
+            } else
+#endif
+            {
+                h2d(s + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
+            }
         }
         L.slot[e] = s;
         ++cached_;
     }
+#if !defined(STRATA_GPU_METAL)
+    if (d_soa_tmp) {
+        ck(cudaStreamSynchronize(cs(st_)), "soa grow_cache repack");
+        ck(cudaFree(d_soa_tmp), "soa grow_cache temp free");
+    }
+#endif
     staged_il_ = -1;
     ring_il_ = -1;
     held_is_budget();
@@ -3816,6 +4067,17 @@ int Engine::grow_cache(size_t bytes, bool later) {
 // The slots grow_cache() left to the follower that it has not asked for yet, filled here: the cache is about to
 // be cut or sized again, and an empty slot of it is lost to both.
 void Engine::fill_now() {
+#if !defined(STRATA_GPU_METAL)
+    size_t soa_tmp_need = 0;
+    for (const Refill& r : refill_) {
+        const Layer& L = layers_[(size_t) r.il];
+        if ((L.gu_soa || L.d_soa) && !mirror(r.il, r.e)) {
+            soa_tmp_need = std::max(soa_tmp_need, std::max(L.gu_bytes + L.u_bytes, L.d_bytes));
+        }
+    }
+    uint8_t* d_soa_tmp = nullptr;
+    if (soa_tmp_need > 0) ck(cudaMalloc(&d_soa_tmp, soa_tmp_need), "soa fill_now temp");
+#endif
     for (const Refill& r : refill_) {
         Layer& L = layers_[(size_t) r.il];
         const size_t e = (size_t) r.e;
@@ -3823,14 +4085,38 @@ void Engine::fill_now() {
             h2d(r.slot, m, L.gu2() + L.d_bytes);
             if (!refills_mirror()) mirror_give(r.il, r.e);
         } else {
-            h2d(r.slot, L.exp_gate + e * L.gu_stride, L.gu_bytes);
-            h2d(r.slot + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
-            h2d(r.slot + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
+#if !defined(STRATA_GPU_METAL)
+            if (L.gu_soa && d_soa_tmp) {
+                h2d(d_soa_tmp, L.exp_gate + e * L.gu_stride, L.gu_bytes);
+                h2d(d_soa_tmp + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
+                kernels::repack_iq3_gate_up_soa_gpu((int) L.gu_type, d_soa_tmp, d_soa_tmp + L.gu_bytes,
+                                                    r.slot, L.slot_bytes, 1, st_);
+            } else
+#endif
+            {
+                h2d(r.slot, L.exp_gate + e * L.gu_stride, L.gu_bytes);
+                h2d(r.slot + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
+            }
+#if !defined(STRATA_GPU_METAL)
+            if (L.d_soa && d_soa_tmp) {
+                h2d(d_soa_tmp, L.exp_down + e * L.d_bytes, L.d_bytes);
+                kernels::repack_iq3_down_soa_gpu((int) L.d_type, d_soa_tmp, r.slot + L.gu2(), L.slot_bytes, 1, st_);
+            } else
+#endif
+            {
+                h2d(r.slot + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
+            }
         }
         L.slot[e] = r.slot;
         coming_[(size_t) r.il * n_expert_ + e] = 0;
         ++cached_;
     }
+#if !defined(STRATA_GPU_METAL)
+    if (d_soa_tmp) {
+        ck(cudaStreamSynchronize(cs(st_)), "soa fill_now repack");
+        ck(cudaFree(d_soa_tmp), "soa fill_now temp free");
+    }
+#endif
     refill_.clear();
 }
 
@@ -4262,6 +4548,10 @@ void Engine::load(const Options& o) {
         std::fprintf(stderr, "strata-poly: STRATA_POLY_STREAM_STAGE: %s\n",
                      stream_stage_ ? "streaming CPU stores for expert staging" : "unsupported CPU build; stock copies");
     gg_ = std::make_unique<Shards>(opt_.model);
+    if (!opt_.ple_gguf.empty()) {
+        gg_->add_file(opt_.ple_gguf);
+        std::fprintf(stderr, "strata-poly: mounted external PLE GGUF zero-copy: %s\n", opt_.ple_gguf.c_str());
+    }
     const auto is_external_draft = [](const std::string& p) {
         auto ends_ci = [&](const char* suf) {
             const size_t sl = std::strlen(suf);
@@ -4449,7 +4739,8 @@ void Engine::load(const Options& o) {
             zero_vram(dense_, dense_bytes_ + 256);   // between the tensors: kTail
 #if !defined(STRATA_GPU_METAL)
             if (kernels::dense_soa_enabled() || kernels::q8_dense_soa_enabled()) {
-                dense_soa_scratch_bytes_ = size_t(24) << 20;
+                // SHALE_V07_GSQ_QKV_SOA_32M: 32 MiB transient load scratch covers Q8_0 attn_qkv_gate [2048, 12288] (25.5 MiB); freed before expert pool
+                dense_soa_scratch_bytes_ = size_t(32) << 20;
                 dense_soa_scratch_ = dmalloc(dense_soa_scratch_bytes_, "dense soa scratch");
             }
 #endif
@@ -4495,6 +4786,7 @@ void Engine::load(const Options& o) {
 #endif
 #if !defined(STRATA_GPU_METAL)
     if (kernels::dense_soa_enabled() && output_.p && output_.soa == 0 && output_.scale == 1.0f &&
+        !output_is_sliced_at_runtime() &&
         kernels::dense_soa32_dims_supported((int) output_.type, output_.n_in, output_.n_out)) {
         constexpr size_t kOutScratch = size_t(24) << 20;
         void* tmp = dmalloc(kOutScratch, "dense soa output scratch");
@@ -4507,9 +4799,30 @@ void Engine::load(const Options& o) {
         ck(cudaStreamSynchronize(cs(st_)), "dense soa output repack");
         cudaFree(tmp);
     }
+    static const bool q8_out_soa_on = [] {
+        const char* v = std::getenv("STRATA_Q8_OUTPUT_SOA");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    if (q8_out_soa_on && kernels::q8_dense_soa_enabled() && output_.p && output_.soa == 0 && output_.scale == 1.0f &&
+        !output_is_sliced_at_runtime() &&
+        kernels::q8_dense_soa_dims_supported((int) output_.type, output_.n_in, output_.n_out)) {
+        const size_t q8_out_bytes = (size_t) output_.n_out * (size_t) (output_.n_in >> 5) * 34u;
+        void* tmp = nullptr;
+        if (cudaMalloc(&tmp, q8_out_bytes) == cudaSuccess) {
+            if (kernels::q8_dense_soa_repack_inplace(output_.p, output_.n_in, output_.n_out,
+                                                     tmp, q8_out_bytes, st_)) {
+                output_.soa = 2;
+                ++q8_dense_soa_repacked_;
+            }
+            ck(cudaStreamSynchronize(cs(st_)), "q8 dense soa output repack");
+            cudaFree(tmp);
+        } else {
+            cudaGetLastError();
+        }
+    }
     if (dense_soa_repacked_ > 0 || q8_dense_soa_repacked_ > 0) {
         std::fprintf(stderr, "strata-poly: Arch 5A/5C repacked %d K-quant/IQ4_XS (output.soa=%d) + %d Q8_0 Dual-Plane SoA matrices "
-                             "(0 B padding, <=24 MiB transient scratch)\n",
+                             "(0 B padding, <=32 MiB transient scratch)\n",
                      dense_soa_repacked_, (int) output_.soa, q8_dense_soa_repacked_);
     }
 #endif
@@ -4906,6 +5219,7 @@ void Engine::load(const Options& o) {
             if (!outside.empty()) lock_outside(outside);
         });
     }
+    if (!split_) on_loaded();
 }
 
 void Engine::load_drafter() {
@@ -4926,8 +5240,8 @@ void Engine::load_drafter() {
 void Engine::shared_scratch() {
     const size_t n = (size_t) buf_rows_, e = n * n_embd_;
     const size_t ff = n * std::max({n_ff_, n_ff_shexp_, 2 * n_ff_exp_});
-    // the draft block works in it too (draft_input()); read() keeps two calls' rows in it
-    r_ = fbuf(std::max(streams(), draft_ ? 3 : 1) * (size_t) (read_rows_ > rows_ ? 2 : 1) * n * n_embd_);
+    // SHALE_V07_PB2048_UNLOCK: only double r_ when reads_by_layer() uses two-half ping-pong (-32/-64 MiB on Qwen4)
+    r_ = fbuf(std::max(streams(), draft_ ? 3 : 1) * (size_t) (read_rows_ > rows_ && reads_by_layer() ? 2 : 1) * n * n_embd_);
     cur_ = fbuf(e);
     xn_ = fbuf(e);
     ao_ = fbuf(e);
@@ -5141,11 +5455,25 @@ void Engine::alloc() {
         // inside hipLaunchKernel, the dequantize launch of a prompt's dense product into the lent work memory) in 15
         // of 16 runs of Inkling 2 Mini IQ4_NL on an RX 9070 XT with 2,443 of its 3,072 experts in VRAM, ROCm 7.2.4
         // under WSL2 (librocdxg), and issue 305's access violation in amdhip64_7.dll on Windows fits the same path.
+        // SHALE_V07_PB2048_UNLOCK: size mq_ for rows_ (not rr=8*rows_) when all MMQ layers read by index (-28/-56 MiB)
+        // and omit dead hx_ when all MMQ layers use fused swiglu_clamp_i8_rows (-16/-32 MiB).
+        bool all_by_token = tiles;
+        bool need_hx = false;
+        for (const Layer& L : layers_) {
+            if (!L.mmq) continue;
+            const bool bt = Mmq::reads_by_index((int) L.gu_type, n_embd_) &&
+                            (!L.mixed() || Mmq::reads_by_index((int) L.u_type, n_embd_));
+            if (!bt) all_by_token = false;
+            const bool g = half_sum_guard_ && Mmq::half_sums((int) L.d_type);
+            const bool f = !gelu_ && situ_beta_ <= 0 && !g && Mmq::int8((int) L.d_type, n_ff_exp_);
+            if (!f) need_hx = true;
+        }
+        const int64_t mq_rows = all_by_token ? (int64_t) rows_ : (int64_t) rr;
         prompt_lends_ = lends;
-        const size_t sizes[] = {rr * 2 * n_ff_exp_ * sizeof(float), rr * n_ff_exp_ * sizeof(float),
+        const size_t sizes[] = {rr * 2 * n_ff_exp_ * sizeof(float), need_hx ? (rr * n_ff_exp_ * sizeof(float)) : 0,
                                 rr * n_embd_ * sizeof(float), rr * sizeof(float),
-                                Mmq::q8_bytes((int64_t) rr, n_embd_), Mmq::q8_bytes((int64_t) rr, n_ff_exp_),
-                                mixed_tiles ? Mmq::q8_bytes((int64_t) rr, n_embd_) : 0, Mmq::q8_bytes(rows_, q_max),
+                                Mmq::q8_bytes(mq_rows, n_embd_), Mmq::q8_bytes((int64_t) rr, n_ff_exp_),
+                                mixed_tiles ? Mmq::q8_bytes(mq_rows, n_embd_) : 0, Mmq::q8_bytes(rows_, q_max),
                                 two_scratch_ ? batch_floats * sizeof(float) : 0, prompt_lends_ ? 0 : work};
         size_t at[10], total = 0;
         for (int i = 0; i < 10; ++i) {
@@ -5161,9 +5489,12 @@ void Engine::alloc() {
         } else {
             base = (uint8_t*) dmalloc(total, "scratch");
         }
+        prompt_arena_base_ = base;
+        prompt_arena_bytes_ = total;
         gu_ = (float*) (base + at[0]);
-        hx_ = (float*) (base + at[1]);
+        hx_ = sizes[1] ? (float*) (base + at[1]) : nullptr;
         dx_ = (float*) (base + at[2]);
+        dx_bytes_ = sizes[2];
         hf_ = (float*) (base + at[3]);
         mq_ = base + at[4];
         mq_bytes_ = sizes[4];
@@ -5625,6 +5956,29 @@ size_t Engine::cached_file_bytes() const {
     return n + (next_ ? next_->cached_file_bytes() : 0);
 }
 
+size_t Engine::host_ram_available() const { return ram_available(); }
+
+size_t Engine::pending_cold_expert_ram_bytes() const {
+    size_t pending = 0;
+    if (!all_cached() && mirror_of_.empty()) {
+        if (pool_ && !opt_.lock_experts) pending = saturating_add_sz(pending, pool_bytes_);
+        if (!bounded_pinned_) {
+            for (size_t il = 0; il < layers_.size(); ++il) {
+                const Layer& L = layers_[il];
+                if (!L.moe) continue;
+                const uint8_t* k = kept_.empty() ? nullptr : kept_.data() + il * (size_t) n_expert_;
+                for (int e = 0; e < n_expert_; ++e) {
+                    if (L.slot[(size_t) e] || has_cold_lut((int) il, e)) continue;
+                    if (opt_.ram_experts_mib < 0 || (k && k[e])) {
+                        pending = saturating_add_sz(pending, L.gu2() + L.d_bytes);
+                    }
+                }
+            }
+        }
+    }
+    return next_ ? saturating_add_sz(pending, next_->pending_cold_expert_ram_bytes()) : pending;
+}
+
 // The bytes of the experts outside VRAM that take pct% of their uses in the profile (prior_), the most used first;
 // all of them where there is no profile.
 size_t Engine::covering(int pct) const {
@@ -5926,11 +6280,13 @@ void embed_broadcast_at_v4(float* dst_r, const float* src_h1, long long* dst_at,
                            int n_embd, int streams, int rows, void* stream);
 void broadcast_streams_f32(float* dst, const float* src, int n_embd, int streams, int rows, void* stream);
 void broadcast_streams_f16_to_f32(float* dst, const void* src_f16, int n_embd, int streams, int rows, void* stream);
+// SHALE_V07_PREFILL_TURBO_F16ACC: add optional disjoint y_tmp_f16 for CUBLAS_COMPUTE_16F staged FP32 outputs
 bool gemm_bf16_f16tc_sm75(void* blas, const uint16_t* w_bf16, const float* x_f32, float* y_f32,
-                          void* w_f16_buf, void* x_f16_buf, bool x_cached, int n_in, int n_out, int rows);
+                          void* w_f16_buf, void* x_f16_buf, bool x_cached, int n_in, int n_out, int rows,
+                          bool y_is_f16 = false, void* y_tmp_f16 = nullptr);
 bool gemm_f16w_f16tc_sm75(void* blas, const void* w_f16_buf, const float* x_f32, float* y_f32,
                           void* x_f16_buf, bool x_cached, int n_in, int n_out, int rows,
-                          bool y_is_f16 = false);
+                          bool y_is_f16 = false, void* y_tmp_f16 = nullptr);
 void swiglu_clamp_i8_rows_f16(const void* gate_up_f16, void* xq, int n, int rows, float limit, void* stream,
                               const ExpertScales* scales);
 void moe_sum_f16(const void* x_f16, const float* w, float* acc, int n, int n_used, int rows, void* stream,
@@ -5942,7 +6298,8 @@ static int pf_m14_opt_mask_local() {
 #else
     static const int mask = [] {
         const char* v = std::getenv("STRATA_PF_M14_OPT");
-        if (v == nullptr || v[0] == '\0') return 7;   // bit0=moe_dx_f16, bit1=moe_gu_f16, bit2=qsa_union_m14_dual_kv
+        // SHALE_V07_GSQ_IQ4XS_FAST: default 5 (dx_f16 + qsa_m14 ON, gu_f16 OFF) prevents FP16 Gate -inf/inf=NaN on Q3_K/Q4_K/IQ4_XS
+        if (v == nullptr || v[0] == '\0') return 5;   // bit0=moe_dx_f16, bit1=moe_gu_f16(opt-in), bit2=qsa_union_m14_dual_kv
         const int x = std::atoi(v);
         return x <= 0 ? 0 : x;
     }();
@@ -6160,7 +6517,7 @@ bool Engine::can_fp16tc_prompt(const Dev& w, int n) const {
     return false;
 #else
     const int mask = pf_m10_fp16tc_mask();
-    if (mask == 0 || n < 256 || !blas_ || !wf_ || bf16_max_ == 0 || !w.p) return false;
+    if (mask == 0 || n < 256 || !blas_ || !fp16tc_base() || !w.p) return false;
     if (w.n_out < 16 || (w.n_out & 7) != 0 || (w.n_in & 255) != 0) return false;
     const bool is_kquant = (mask & 1) && w.soa == 1 && kernels::dense_soa32_dims_supported((int) w.type, w.n_in, w.n_out);
     const bool is_q8soa  = (mask & 2) && w.soa == 2 && kernels::q8_dense_soa_dims_supported((int) w.type, w.n_in, w.n_out);
@@ -6183,10 +6540,29 @@ bool Engine::try_lin_fp16tc(const Dev& w, const float* x, float* y, int n, bool 
     size_t x_off = 0;
     void* const x_buf = xh_f16_buf(x_bytes, w_bytes, &x_off);
     if (!x_buf) return false;
+    // SHALE_V07_PREFILL_TURBO_F16ACC: carve disjoint y_tmp_f16 inside [w_aligned, x_off) for zero-VRAM CUBLAS_COMPUTE_16F
+    size_t tc_bytes = 0;
+    void* const tc_base = fp16tc_base(&tc_bytes);
+    const size_t w_aligned = (w_bytes + 255u) & ~size_t(255u);
+    const size_t y_f16_bytes = (size_t) n * (size_t) w.n_out * 2u;
+    void* y_tmp_f16 = nullptr;
+    // SHALE_V07_PB2048_UNLOCK: cap staged y_tmp_f16 to L2-friendly <=4 MiB (avoids 24-48 MiB HBM thrash at PB=1536/2048)
+    static const size_t ytmp_cap = [] {
+        const char* v = std::getenv("STRATA_PF_F16ACC_YTMP_MAX_MIB");
+        return (v && v[0] != '\0') ? ((size_t) std::max(0, std::atoi(v)) << 20) : (size_t(4) << 20);
+    }();
+    if (!y_is_f16 && tc_base && y_f16_bytes <= ytmp_cap && w_aligned + y_f16_bytes <= x_off) {
+        const uintptr_t yb = reinterpret_cast<uintptr_t>(y);
+        const uintptr_t tb = reinterpret_cast<uintptr_t>(tc_base);
+        if (yb < tb || yb >= tb + tc_bytes) {
+            y_tmp_f16 = static_cast<uint8_t*>(tc_base) + w_aligned;
+        }
+    }
     const bool hit = (xh_f16_x_ == x && xh_f16_n_ == n && xh_f16_k_ == w.n_in && xh_f16_off_ == x_off);
-    // Invalidate stale cached xh_f16 if our weight write at [0, w_bytes) overlaps an old cached xh_f16.
-    if (!hit && xh_f16_x_ && w_bytes > xh_f16_off_) clear_xh_f16();
-    uint16_t* const w_f16 = reinterpret_cast<uint16_t*>(wf_);
+    const size_t write_end = y_tmp_f16 ? (w_aligned + y_f16_bytes) : w_bytes;
+    // Invalidate stale cached xh_f16 if our weight/y_tmp write at [0, write_end) overlaps an old cached xh_f16.
+    if (!hit && xh_f16_x_ && write_end > xh_f16_off_) clear_xh_f16();
+    uint16_t* const w_f16 = reinterpret_cast<uint16_t*>(tc_base);
     bool deq_ok = false;
     if (w.soa == 1) {
         deq_ok = kernels::dense_soa32_dequant_f16((int) w.type, w.p, w.n_in, w.n_out, w_f16, st_);
@@ -6197,7 +6573,7 @@ bool Engine::try_lin_fp16tc(const Dev& w, const float* x, float* y, int n, bool 
         clear_xh_f16();
         return false;
     }
-    if (!gemm_f16w_f16tc_sm75(blas_, w_f16, x, y, x_buf, hit, w.n_in, w.n_out, n, y_is_f16)) {
+    if (!gemm_f16w_f16tc_sm75(blas_, w_f16, x, y, x_buf, hit, w.n_in, w.n_out, n, y_is_f16, y_tmp_f16)) {
         clear_xh_f16();
         return false;
     }
@@ -6363,15 +6739,34 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
 #endif
         if (n >= kStageRows && (w.type == kTypeF32 || (wf_ && count <= bf16_max_))) {
 #if !defined(STRATA_GPU_METAL)
+            // SHALE_V07_PREFILL_TURBO_F16ACC: pass disjoint y_tmp_f16 inside [w_aligned, x_off) for BF16 CUBLAS_COMPUTE_16F
             if (w.type == kTypeBF16 && per == w.n_out && (pf_m7_opt_mask() & 1)) {
+                size_t tc_bytes = 0;
+                void* const tc_base = fp16tc_base(&tc_bytes);
                 const size_t w_bytes = count * 2u;
                 const size_t x_bytes = (size_t) n * (size_t) w.n_in * 2u;
                 size_t x_off = 0;
                 void* const x_cache = xh_f16_buf(x_bytes, w_bytes, &x_off);
-                if (x_cache) {
+                if (tc_base && x_cache) {
+                    const size_t w_aligned = (w_bytes + 255u) & ~size_t(255u);
+                    const size_t y_f16_bytes = (size_t) n * (size_t) w.n_out * 2u;
+                    void* y_tmp_f16 = nullptr;
+                    static const size_t bf16_ytmp_cap = [] {
+                        const char* v = std::getenv("STRATA_PF_F16ACC_YTMP_MAX_MIB");
+                        return (v && v[0] != '\0') ? ((size_t) std::max(0, std::atoi(v)) << 20) : (size_t(4) << 20);
+                    }();
+                    if (y_f16_bytes <= bf16_ytmp_cap && w_aligned + y_f16_bytes <= x_off) {
+                        const uintptr_t yb = reinterpret_cast<uintptr_t>(y);
+                        const uintptr_t tb = reinterpret_cast<uintptr_t>(tc_base);
+                        if (yb < tb || yb >= tb + tc_bytes) {
+                            y_tmp_f16 = static_cast<uint8_t*>(tc_base) + w_aligned;
+                        }
+                    }
                     const bool hit = (xh_f16_x_ == x && xh_f16_n_ == n && xh_f16_k_ == w.n_in && xh_f16_off_ == x_off);
+                    const size_t write_end = y_tmp_f16 ? (w_aligned + y_f16_bytes) : w_bytes;
+                    if (!hit && xh_f16_x_ && write_end > xh_f16_off_) clear_xh_f16();
                     if (gemm_bf16_f16tc_sm75(blas_, (const uint16_t*) w.p, x, y,
-                                             wf_, x_cache, hit, w.n_in, w.n_out, n)) {
+                                             tc_base, x_cache, hit, w.n_in, w.n_out, n, false, y_tmp_f16)) {
                         xh_f16_x_ = x;
                         xh_f16_n_ = n;
                         xh_f16_k_ = w.n_in;
@@ -6460,7 +6855,7 @@ void Engine::moe_router(const Layer& L, int n) {
     size_t part = 0;
     for (size_t q = 0; q < 8; ++q)
         if (ev_ == ev_row_[q]) part = q;
-    const bool ahead = prefetch_k_ > 0 && !block_pass_ && n <= 16 && j < n_layer_;
+    const bool ahead = prefetch_k_ > 0 && !block_pass_ && !shared_ahead_ && n <= 16 && j < n_layer_;
 #if !defined(STRATA_GPU_METAL)
     // vram_ahead(): both routers in one launch where the router reads xn_, and the guesses' scores go to the host in
     // the router's copy, a kernel's as the router's own: a copy engine's copy on st_ waits for the launches around it
@@ -6584,6 +6979,7 @@ void Engine::vram_ahead(int j, int n, size_t part) {
     ahead_turn_ = (ahead_turn_ + 1) % kAheadGroups;
     staged_il_ = -1;   // the staging buffer holds other experts now
     ring_il_ = -1;
+    if (ev_free_) ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_free_, 0), "upload ahead");
     ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) g.read, 0), "upload ahead");
     uint8_t* at = stage_ + (size_t) me * ahead_slots_ * ahead_stride_;
     for (int i = 0; i < g.n; ++i, at += ahead_stride_) {
@@ -7007,8 +7403,8 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     }
     int ahead_j = -1;   // vram_ahead()'s layer: launch() sends its guesses
     size_t ahead_part = 0;
-    const bool aheads = ahead_slots_ > 0 && !freeze_experts_;   // a frozen answer's experts go where its first's did
-    if (prefetch_k_ > 0 && !block_pass_ && n <= 16) {   // as moe_router() asked for it
+    const bool aheads = ahead_slots_ > 0 && !freeze_experts_ && !shared_ahead_;   // a frozen answer's experts go where its first's did; a read's small calls keep stage_ intact
+    if (prefetch_k_ > 0 && !block_pass_ && !shared_ahead_ && n <= 16) {   // as moe_router() asked for it
         size_t part = 0;
         for (size_t q = 0; q < 8; ++q)
             if (ev_ == ev_row_[q]) part = q;
@@ -7156,6 +7552,8 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             if (most > 0) {
                 Ahead& g = ahead_[kAheadGroups];
                 uint8_t* slot = stage_ + (size_t) kAheadGroups * ahead_slots_ * ahead_stride_;
+                staged_il_ = -1;   // uploading into stage_ invalidates any prompt-staged layer
+                ring_il_ = -1;
                 g.il = il;
                 g.n = 1;
                 g.e[0] = best;
@@ -7199,6 +7597,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             if (first && at == 0) (*first)();
             if (own >= 0) {   // the miss this call took for the card, up before its experts run
                 const Ahead& g = ahead_[kAheadGroups];
+                if (ev_free_) ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_free_, 0), "upload ahead");
                 ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) g.read, 0), "upload ahead");
                 ck(cudaMemcpyAsync(stage_ + (size_t) kAheadGroups * ahead_slots_ * ahead_stride_, mirror(il, own),
                                    L.gu2() + L.d_bytes, cudaMemcpyHostToDevice, cs(up_)),
@@ -7436,8 +7835,8 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
     }
     int ahead_j = -1;
     size_t ahead_part = 0;
-    const bool aheads = ahead_slots_ > 0 && !freeze_experts_;
-    if (prefetch_k_ > 0 && !block_pass_ && n <= 16) {
+    const bool aheads = ahead_slots_ > 0 && !freeze_experts_ && !shared_ahead_;
+    if (prefetch_k_ > 0 && !block_pass_ && !shared_ahead_ && n <= 16) {
         size_t part = 0;
         for (size_t q = 0; q < 8; ++q)
             if (ev_ == ev_row_[q]) part = q;
@@ -7572,6 +7971,8 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
         if (most > 0) {
             Ahead& g = ahead_[kAheadGroups];
             uint8_t* slot = stage_ + (size_t) kAheadGroups * ahead_slots_ * ahead_stride_;
+            staged_il_ = -1;   // uploading into stage_ invalidates any prompt-staged layer
+            ring_il_ = -1;
             g.il = il;
             g.n = 1;
             g.e[0] = best;
@@ -7633,6 +8034,7 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
         if (split_) cudaSetDevice(device_);
         if (own >= 0) {
             const Ahead& g = ahead_[kAheadGroups];
+            if (ev_free_) ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_free_, 0), "upload ahead");
             ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) g.read, 0), "upload ahead");
             ck(cudaMemcpyAsync(stage_ + (size_t) kAheadGroups * ahead_slots_ * ahead_stride_, mirror(il, own),
                                L.gu2() + L.d_bytes, cudaMemcpyHostToDevice, cs(up_)),
@@ -7978,6 +8380,8 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
         }
         table = d_zslots_ + (size_t) il * n_expert_;
     } else if (!all_cached()) {   // card_far_: the experts it lacks, from the mirror into the staging buffer first
+        staged_il_ = -1;
+        ring_il_ = -1;
         far_plan(table, d_far_ + (size_t) il * n_expert_, d_ids_, rr, n_expert_, stage_, ahead_stride_, d_tab_,
                  d_fetch_, d_nfetch_, st_);
         far_pull(d_fetch_, d_nfetch_, rr, (L.gu2() + L.d_bytes + 15) / 16 * 16, st_);
@@ -8266,9 +8670,10 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
     uint8_t* const sb = stage_ + at;   // stage_ring: the half of the buffer the round goes to
     staged_il_ = -1;   // whatever the buffer held
     if (!ring_staging_) ring_il_ = -1;   // (the ring's own copies keep what the halves hold)
-    for (Ahead& g : ahead_) {   // vram_ahead()'s groups go, once the calls that read them are done
+    for (Ahead& g : ahead_) {   // vram_ahead()'s groups go, once their uploads and calls that read them are done
         if (g.il < 0) continue;
-        ck(cudaStreamWaitEvent(cs(stream), (cudaEvent_t) g.read, 0), "expert staging");
+        if (stream != up_ && g.up) ck(cudaStreamWaitEvent(cs(stream), (cudaEvent_t) g.up, 0), "expert staging");
+        if (g.read) ck(cudaStreamWaitEvent(cs(stream), (cudaEvent_t) g.read, 0), "expert staging");
         g.il = -1;
     }
     const size_t step = L.gu_step, down_at = pad((size_t) m * step);
@@ -9070,13 +9475,18 @@ void Engine::lock_settle() {
 void Engine::mirror_give(int il, int e) {
     uint8_t*& m = mirror_of_[(size_t) il * (size_t) n_expert_ + (size_t) e];
     const int c = layers_[(size_t) il].trade;
-    if (m && c >= 0) mirror_spare_[(size_t) c].push_back(m);
+    if (m && c >= 0) {
+        if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert cache");
+        mirror_spare_[(size_t) c].push_back(m);
+    }
     m = nullptr;
 }
 
 // Queued on the main stream before what takes the VRAM slot.
 void Engine::mirror_keep(int il, int e, const uint8_t* vram) {
     if (mirror_of_.empty() || mirror(il, e)) return;
+    // SoA VRAM slots differ from AoS GGUF layout; never poison AoS host mirror_of_ with SoA bytes.
+    if (layers_[(size_t) il].gu_soa || layers_[(size_t) il].d_soa) return;
     uint8_t* s = mirror_take(il);
     if (!s) return lock_queue(il, e);
     ck(cudaMemcpyAsync(s, vram, layers_[(size_t) il].slot_bytes, cudaMemcpyDeviceToHost, cs(st_)), "the expert cache");
@@ -9511,14 +9921,25 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         const int gu_soa_mode = L.gu_soa ? 1 : 0;
         const int d_soa_mode  = L.d_soa  ? 2 : 0;
         const int m14 = pf_m14_opt_mask_local();
+        static const int k128_mask_eng = [] {
+            const char* v = std::getenv("STRATA_PF_I8M_K128");
+            if (v == nullptr || v[0] == '\0') return 61;
+            const int x = std::atoi(v);
+            return x <= 0 ? 0 : x;
+        }();
         auto k128_moe_ok = [](int ty, int soa, int K) -> bool {
             if ((K % 256) != 0) return false;
-            if (soa == 1 || soa == 2) return ty == 16 || ty == 17 || ty == 18 || ty == 21 || ty == 22;
-            if (soa == 0) return ty == 29;
+            /* SHALE_V07_GSQ_IQ4XS_FAST: enable k128 dx_f16 prefill for IQ4_XS (23) SoA */
+            if (soa == 1 || soa == 2) return ty == 11 || ty == 12 || ty == 13 || ty == 16 || ty == 17 || ty == 18 || ty == 21 || ty == 22 || ty == 23;
+            if (soa == 0) {
+                if (ty == 29) return true;
+                if ((k128_mask_eng & 64) && (ty == 11 || ty == 12 || ty == 13)) return true;
+            }
             return false;
         };
+        // SHALE_V07_GSQ_IQ4XS_FAST: keep IQ4_XS (gt==23) Gate+Up in FP32 even if STRATA_PF_M14_OPT=7 is set
         const bool gu_f16 = (m14 & 2) && n_cpu == 0 && n_round == 0 && !guard && !opt_.dump &&
-                            fused && !L.mixed() && rc > 0 && k128_moe_ok(gt, gu_soa_mode, n_embd_);
+                            fused && !L.mixed() && rc > 0 && gt != 23 && k128_moe_ok(gt, gu_soa_mode, n_embd_);
         const bool dx_f16 = (m14 & 1) && n_cpu == 0 && n_round == 0 && !guard && !opt_.dump &&
                             n >= 16 && (n_embd_ % 4) == 0 && rc > 0 && k128_moe_ok(dt, d_soa_mode, ff);
         dx_is_f16 = dx_f16;
@@ -9737,19 +10158,42 @@ int Engine::decode_bubble_v06_mask() {
 #endif
 }
 
-// The rows a recorded attention launch is sized for, for n tokens from pos(): the power of two from 1024 (or 2048
-// under STRATA_DECODE_BUBBLE_V06 & 1) that holds their rows and the ones before them, or the context if that is less.
+// The rows a recorded attention launch is sized for, for n tokens from pos(): powers of two from 1024 (or 2048
+// under STRATA_DECODE_BUBBLE_V06 & 1) up to 32768, then 1.5x intermediate steps above 32768
+// (49152, 65536, 98304, 131072, 196608, 262144, 393216, 524288, ...), clamped to max_context.
+// Every bucket >= 32768 is an exact multiple of 16384 (and thus 4096 / idx_block) while keeping room_key < 30.
+namespace {
+int64_t room_bucket(int64_t need, int64_t base, int* key_out) {
+    int key = 0;
+    int64_t r = base;
+    while (r < need) {
+        if (r >= 32768) {
+            const int64_t mid = r + (r >> 1);
+            ++key;
+            if (need <= mid) {
+                r = mid;
+                break;
+            }
+        }
+        r *= 2;
+        ++key;
+    }
+    if (key_out) *key_out = key;
+    return r;
+}
+}   // namespace
+
 int Engine::room(int n) const {
     const int64_t base =
         ((decode_bubble_v06_mask() & 1) && (opt_.kv_resident <= 0 || opt_.kv_resident >= 2048)) ? 2048 : 1024;
-    return (int) std::min<int64_t>(base << room_key(n), opt_.max_context);
+    return (int) std::min<int64_t>(room_bucket(pos_ + n, base, nullptr), opt_.max_context);
 }
 
 int Engine::room_key(int n) const {
     const int64_t base =
         ((decode_bubble_v06_mask() & 1) && (opt_.kv_resident <= 0 || opt_.kv_resident >= 2048)) ? 2048 : 1024;
     int key = 0;
-    for (int64_t r = base; r < pos_ + n; r *= 2) ++key;
+    (void) room_bucket(pos_ + n, base, &key);
     return key;
 }
 
@@ -11554,11 +11998,20 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     struct InReadGuard {
         bool& flag;
         bool prev;
-        explicit InReadGuard(bool& f) : flag(f), prev(f) { flag = true; }
-        ~InReadGuard() { flag = prev; }
+        int64_t& end_ref;
+        int64_t prev_end;
+        explicit InReadGuard(bool& f, int64_t& er, int64_t new_end)
+            : flag(f), prev(f), end_ref(er), prev_end(er) {
+            flag = true;
+            end_ref = new_end;
+        }
+        ~InReadGuard() {
+            flag = prev;
+            end_ref = prev_end;
+        }
         InReadGuard(const InReadGuard&) = delete;
         InReadGuard& operator=(const InReadGuard&) = delete;
-    } in_read_guard(in_read_);
+    } in_read_guard(in_read_, read_end_, (n_co == 0 && n > 0) ? (pos_ + n) : -1);
     const int lead = bound_;
     int all = n;   // the rows of the read and its co-reads
     for (int j = 0; j < n_co; ++j) {
@@ -11688,6 +12141,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 }
             }
         } settle{aside_.get()};
+        const int64_t fast_pos0 = pos_;
         for (int c = 0; c < n_calls; ++c) {
             const Call& call = calls_[(size_t) c];
             if (next_) {
@@ -11756,6 +12210,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         }
         behind.wait();
         settle.now();
+        if (n > 0) on_read_done(fast_pos0, n);
         return true;
     }
     widen_stage();
@@ -11763,6 +12218,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     if (pos_ + n > opt_.max_context)
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
 
+    if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
     ck(cudaStreamSynchronize(cs(st_)), "read");
     struct ResetCallGuard {
         Engine& e;
@@ -11828,6 +12284,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             // their state and the others have not: the sequence cannot go on from here, nor from where it was.
             if (turn && k > 0 && !(*turn)(k, turns)) {
                 if (host) ck(cudaStreamSynchronize(cs(rs_)), "read");
+                if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
                 ck(cudaStreamSynchronize(cs(st_)), "read");
                 shared_ahead_ = false;
                 rebind.now(false);
@@ -11888,6 +12345,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             }
         }
         if (host) ck(cudaStreamSynchronize(cs(rs_)), "read");
+        if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
         ck(cudaStreamSynchronize(cs(st_)), "read");
         for (int m = 0; m < n_marks; ++m)
             if (staged[(size_t) m]) state_out(staged[(size_t) m], marks[m].state);
@@ -11997,6 +12455,7 @@ bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<boo
             for (int v = 0; v < visits; ++v, il = next_layer(il)) {
                 const int step = k * visits + v;
                 if (turn && step > 0 && !(*turn)(step, steps)) {
+                    if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
                     ck(cudaStreamSynchronize(cs(st_)), "read");
                     restore();
                     return false;
@@ -12021,6 +12480,7 @@ bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<boo
                 save_last(to);
             }
         }
+        if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
         ck(cudaStreamSynchronize(cs(st_)), "read");
         for (int m = 0; m < n_marks; ++m)
             if (staged[(size_t) m]) state_out(staged[(size_t) m], marks[m].state);

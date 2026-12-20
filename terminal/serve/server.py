@@ -102,6 +102,8 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     LOW_EFFORT,
     PAR_COUNTERS,
     PICTURE_FORMATS,
+    PLAN_LOOP_CHARS,
+    PLANNING_WRAP_UP,
     PP_CHUNK_MAX,
     PP_FLOOR_TOK_S,
     PP_SLACK,
@@ -116,11 +118,13 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     V1_V1_ALIASES,
     VISION_START,
     _timeout_env,
+    content_loop_metrics,
     engine_frozen,
     fit_floor,
     focused_recovery_prompt,
     listen_problem,
     collapse_tool_loop_history,
+    planning_loop_metrics,
     prune_reasoning_history,
     prune_reasoning_loop,
     reasoning_repeat_coverage,
@@ -1512,6 +1516,38 @@ class StrataEngine:
             yield
         finally:
             ctl.release()
+
+    def vision_send(self, cmd: str) -> None:
+        if not self.alive() or self.proc is None or self.proc.stdin is None:
+            return
+        with self._exclusive_control():
+            try:
+                self.proc.stdin.write(cmd + "\n")
+                self.proc.stdin.flush()
+            except (OSError, ValueError):
+                pass
+
+    def vision_cmd(self, cmd: str, timeout: float = 120.0) -> str:
+        with self._exclusive_control():
+            if not self.alive() or self.proc is None or self.proc.stdin is None:
+                raise EngineDied("the engine is not running")
+            self.proc.stdin.write(cmd + "\n")
+            self.proc.stdin.flush()
+            deadline = time.time() + timeout
+            while True:
+                try:
+                    line = self.lines.get(timeout=max(0.1, deadline - time.time()))
+                except queue.Empty:
+                    raise RuntimeError(f"in-process vision timed out after {timeout:.0f} s") from None
+                if line is None:
+                    raise EngineDied("the engine ended during vision encoding")
+                line = line.strip()
+                if line.startswith("VERR "):
+                    raise ValueError(line[5:].strip() or "in-process vision error")
+                if line.startswith("ERR "):
+                    raise ValueError(line[4:].strip() or "engine rejected vision command")
+                if line.startswith("VOK "):
+                    return line
 
     def vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None) -> dict:
         with self._exclusive_control():
@@ -4175,6 +4211,148 @@ class Vision:
             pass
 
 
+class InProcessVision:
+    """Route C (C1+C2): Drives strata-poly's in-process streamed GPU vision tower via VINSHM/VENCS/VENC/VREL.
+    Uses 0 MiB extra resident VRAM by borrowing the engine's idle prompt_map_ arena between requests."""
+
+    def __init__(self, engine, cfg: dict):
+        self.engine = engine
+        self.max_tokens = Vision.token_limit(cfg)
+        self.max_size = Vision.max_size_of(cfg.get("max_size"))
+        self.dir = Vision.work_dir()
+        self.lock = threading.Lock()
+        self.cache: dict[str, tuple[Path | VisionShmEntry, int]] = {}
+        self._in_shm: VisionShmIn | None = None
+        self.elastic = False
+        self.on_cpu = False
+        self.cpu_only = False
+        self.cpu_note = None
+        self.reader = "inproc-gpu"
+        self.supports_shm = True
+        self.stopped = False
+
+    def alive(self) -> bool:
+        info = getattr(self.engine, "info", None) or {}
+        return bool(self.engine is not None and self.engine.alive() and info.get("inproc_vision") == 1)
+
+    def unload(self):
+        in_shm = self._in_shm
+        self._in_shm = None
+        if in_shm is not None:
+            in_shm.close()
+
+    def restart(self):
+        pass
+
+    def close(self):
+        self.unload()
+
+    def shutdown(self):
+        self.unload()
+        for obj, _ in list(self.cache.values()):
+            if isinstance(obj, VisionShmEntry):
+                obj.mark_evicted()
+        self.cache.clear()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _ensure_dir(self) -> bool:
+        if not self.dir.is_dir():
+            self.dir.mkdir(parents=True, exist_ok=True)
+            return True
+        return False
+
+    def all_cached(self, sources: list) -> bool:
+        try:
+            box = self.max_size
+            with self.lock:
+                self._ensure_dir()
+                for src in sources:
+                    raw = src if isinstance(src, bytes) else Vision.load(src)
+                    data = Vision.normalize(raw, box) if box else Vision.normalize(raw)
+                    key = hashlib.sha256(data).hexdigest()[:32]
+                    if key not in self.cache:
+                        return False
+                return True
+        except (ValueError, OSError):
+            return False
+
+    def encode_all(self, sources: list, cancel=None) -> list[tuple[Path | VisionShmEntry, int]]:
+        out: list[tuple[Path | VisionShmEntry, int]] = []
+        for src in sources:
+            if cancel is not None and cancel.is_set():
+                raise ClientGone()
+            out.append(self.encode(src, keep=[p for p, _ in out]))
+        return out
+
+    def encode(self, source: str | bytes, keep=()) -> tuple[Path | VisionShmEntry, int]:
+        raw = source if isinstance(source, bytes) else Vision.load(source)
+        box = self.max_size
+        data = Vision.normalize(raw, box) if box else Vision.normalize(raw)
+        key = hashlib.sha256(data).hexdigest()[:32]
+        with self.lock:
+            self._ensure_dir()
+            if key in self.cache:
+                self.cache[key] = self.cache.pop(key)
+                return self.cache[key]
+            if not self.alive():
+                raise ValueError("in-process GPU vision is not active in strata-poly (check --vision-mmproj and build)")
+            if shm_enabled() and shm_available():
+                in_shm = self._in_shm
+                if in_shm is None or in_shm.capacity < len(data):
+                    if in_shm is not None:
+                        in_shm.close()
+                        self._in_shm = None
+                    cap = (max(len(data), 1 << 20) + 65535) & ~65535
+                    in_name = next_shm_name("sv_in")
+                    self.engine.vision_cmd(f"VINSHM {in_name} {cap}", timeout=VISION_ENCODE_S)
+                    in_shm = VisionShmIn(in_name, cap)
+                    self._in_shm = in_shm
+                in_shm.write(data)
+                out_name = next_shm_name("sv")
+                line = self.engine.vision_cmd(f"VENCS shm:{in_shm.name}:{len(data)} shm:{out_name}", timeout=VISION_ENCODE_S)
+                parts = line.split()
+                tokens = int(parts[1])
+                nx, ny, enc_ms = (parts[2], parts[3], parts[4]) if len(parts) >= 5 else ("?", "?", "?")
+                nbytes = int(parts[5])
+                print(f"[strata] vision: encoded {tokens} tok ({nx}x{ny}) in {enc_ms} ms (inproc-gpu shm)", flush=True)
+                entry = VisionShmEntry(out_name, nbytes, key[:16], tokens)
+                self.engine.vision_send(f"VREL {out_name}")
+                out_obj: Path | VisionShmEntry = entry
+            else:
+                img = self.dir / f"{key}.img"
+                out = self.dir / f"{key}.sve"
+                img.write_bytes(data)
+                try:
+                    line = self.engine.vision_cmd(f"VENC {img} {out}", timeout=VISION_ENCODE_S)
+                finally:
+                    img.unlink(missing_ok=True)
+                parts = line.split()
+                tokens = int(parts[1])
+                nx, ny, enc_ms = (parts[2], parts[3], parts[4]) if len(parts) >= 5 else ("?", "?", "?")
+                print(f"[strata] vision: encoded {tokens} tok ({nx}x{ny}) in {enc_ms} ms (inproc-gpu file)", flush=True)
+                out_obj = out
+            self.cache[key] = (out_obj, tokens)
+            self.warn_if_over_limit(tokens)
+            held_ids = {id(p) for p in keep} | {id(out_obj)}
+            held_strs = {str(p) for p in keep} | {str(out_obj)}
+            for old in list(self.cache):
+                if len(self.cache) <= 64:
+                    break
+                cand = self.cache[old][0]
+                if id(cand) not in held_ids and str(cand) not in held_strs:
+                    evicted_obj = self.cache.pop(old)[0]
+                    if isinstance(evicted_obj, VisionShmEntry):
+                        evicted_obj.mark_evicted()
+                    else:
+                        evicted_obj.unlink(missing_ok=True)
+            return self.cache[key]
+
+    def warn_if_over_limit(self, tokens: int) -> None:
+        limit = getattr(self, "max_tokens", 0)
+        if limit and tokens > 4 * limit:
+            print(f"[strata] images: one picture became {tokens} image tokens, over 4x vision.max_tokens={limit}", flush=True)
+
+
 def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     """#458 (opt-in): the engine arguments for "effort_position": "end" - the id of "system" as --tail-role-token, so
     the engine checkpoints in front of the trailing effort turn - or None when the config leaves it at the top (the
@@ -4406,6 +4584,17 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if isinstance(pin_mib, int) and not isinstance(pin_mib, bool) and pin_mib > 0 and "--pin-cache-mib" not in args:
             args += ["--pin-cache-mib", str(pin_mib)]
         args += poly_basinkv_args(cfg, args)
+        vcfg = cfg.get("vision")
+        if isinstance(vcfg, dict) and vcfg.get("in_process") is True and vcfg.get("mmproj"):
+            mmproj = vcfg["mmproj"]
+            if not os.path.isabs(mmproj):
+                mmproj = os.path.abspath(os.path.join(cfg.get("cwd") or ".", mmproj))
+            if "--vision-mmproj" not in args:
+                args += ["--vision-mmproj", mmproj]
+            if "--vision-max-tokens" not in args:
+                args += ["--vision-max-tokens", str(Vision.token_limit(vcfg))]
+            if vcfg.get("min_tokens") and "--vision-min-tokens" not in args:
+                args += ["--vision-min-tokens", str(vcfg["min_tokens"])]
     args = conversation_cache_min_tokens_args(args, exe or cfg.get("exe"))
     return draft_costs_args(cfg, learned_profile_args(cfg, args), exe or cfg.get("exe"))
 
@@ -4852,7 +5041,7 @@ class Service:
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
         self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
-        self.min_max_tokens = 0                       # opt-in floor for client max_tokens >= 256 (0: off; prevents 4K/8K client truncation)
+        self.min_max_tokens = 0                       # opt-in floor for client max_tokens > 2048 (0: off; skips probes/compaction summaries)
         self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
         self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction is rendered with its conversation's tools
         self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
@@ -4946,6 +5135,8 @@ class Service:
         self.vision_no_shrink_said = False
         self.last_image_at = 0.0                         # when an image turn last ended (the elastic encoder's idle)
         self.reasoning_loop_recovery = False
+        self.reasoning_plan_loop_recovery = False        # opt-in: catch a short planning loop and ask for the next action
+        self.content_loop_recovery = False               # opt-in: stop an answer that repeats a planning loop
         self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
@@ -7051,10 +7242,10 @@ class Service:
         room = ctx - CTX_SLACK - len(ids)
         fit = self.fit_max_tokens or self.drop_oldest
         if (self.min_max_tokens > 0 and max_new is not None
-                and 256 <= max_new < self.min_max_tokens and room > max_new):
+                and 2048 < max_new < self.min_max_tokens and room > max_new):
             raised = min(self.min_max_tokens, room)
             print(f"[strata] max_tokens {max_new} raised to {raised} (min_max_tokens={self.min_max_tokens}; "
-                  "prevents client default truncation on thinking/code outputs)", flush=True)
+                  "skips explicit small caps <= 2048 such as probes/compaction summaries)", flush=True)
             max_new = raised
         if max_new is None or max_new <= 0 or (fit and room < 1):
             if room < 1:
@@ -7641,6 +7832,9 @@ class Service:
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
+        plan_looped, plan_report, next_plan_check = False, None, LOOP_CHECK_EVERY   # opt-in: short planning loops
+        content_looped, content_report, next_content_check = False, None, LOOP_CHECK_EVERY  # opt-in: answer-side loop
+        content_text = ""                               # tail of the answer text while content_loop_recovery is on
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
@@ -7790,7 +7984,7 @@ class Service:
                         gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
                             else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
                         recover_prompt = None
-                        seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
+                        seg, wrap, leaving, wrap_plan = [], False, False, False   # this pass's tokens; the budget is reached; closed
                         guard_dup = None                # a tool call equal to one already executed in this user turn
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         opens = False                   # the thinking is over: write the forced call's opening
@@ -7856,8 +8050,10 @@ class Service:
                                     last_print = self._progress(last_print, st=st)
                                     last_print_pc = now_pc
                                 for ev in evs:
-                                    if self.reasoning_loop_recovery and ev.kind == "reasoning":
+                                    if (self.reasoning_loop_recovery or self.reasoning_plan_loop_recovery) and ev.kind == "reasoning":
                                         reasoning_text += ev.text or ""
+                                    if self.content_loop_recovery and ev.kind == "content":
+                                        content_text = (content_text + (ev.text or ""))[-PLAN_LOOP_CHARS:]
                                     if ev.kind in ("content", "tool_start", "tool_call"):
                                         answered = True
                                     yield "event", ev
@@ -7889,6 +8085,25 @@ class Service:
                                             recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
                                             if recover_prompt is not None:
                                                 break
+                                if (self.reasoning_plan_loop_recovery and not plan_looped
+                                        and parser.state == "reasoning" and n >= next_plan_check
+                                        and not parser.buf and not parser.pending and not detok.pending()):
+                                    next_plan_check = n + LOOP_CHECK_EVERY
+                                    plan_report = planning_loop_metrics(reasoning_text)
+                                    if plan_report is not None:
+                                        plan_looped = True
+                                        wrap = True
+                                        wrap_plan = True
+                                        break
+                                if (self.content_loop_recovery and not content_looped
+                                        and parser.state == "content" and n >= next_content_check
+                                        and not parser.buf and not parser.pending and not detok.pending()):
+                                    next_content_check = n + LOOP_CHECK_EVERY
+                                    content_report = content_loop_metrics(content_text)
+                                    if content_report is not None:
+                                        content_looped = True
+                                        finish = "length"
+                                        break
                                 if budget and parser.state == "reasoning":
                                     thought += 1
                                     # at a clean point: no tag held back, no character split across tokens
@@ -8098,14 +8313,15 @@ class Service:
                         if wrap:
                             budget = st["thinking_budget"] = None
                             sampling, restore_sampling_pending = base_sampling, False
+                            wrap_text = PLANNING_WRAP_UP if wrap_plan else REASONING_WRAP_UP
                             if self.call_format == "inkling":
                                 # #273: Inkling 2's thinking is a block of its own.  End it as the model does and open
                                 # the next one, whose kind (text, or a call's tool name) the model writes; a forced
                                 # call's opening starts with that INK_MSG itself.
-                                text = (REASONING_WRAP_UP.partition("\n" + THINK_END)[0] + INK_END
+                                text = (wrap_text.partition("\n" + THINK_END)[0] + INK_END
                                         + (force or INK_MSG))
                             else:
-                                text = closed_with(REASONING_WRAP_UP, parser.think_end,
+                                text = closed_with(wrap_text, parser.think_end,
                                                    compact=self.compact_think) + (force or "")
                         elif self.call_format == "inkling":     # a block of its own: no blank line before it
                             text = force
@@ -8116,8 +8332,14 @@ class Service:
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
                         if wrap:
-                            print(f"[strata] thinking budget reached ({thought} tokens): wrapping up the thinking",
-                                  flush=True)
+                            if wrap_plan:
+                                cues, tokens, coverage = plan_report or (0, 0, 0.0)
+                                print(f"[strata] planning loop detected at {n} tokens ({cues} planning phrases, "
+                                      f"{tokens} tokens, repeated coverage={coverage:.3f}): closing the thinking "
+                                      "and asking for the next action (reasoning_plan_loop_recovery)", flush=True)
+                            else:
+                                print(f"[strata] thinking budget reached ({thought} tokens): wrapping up the thinking",
+                                      flush=True)
                         for t in extra:
                             n += 1
                             raw_ids.append(t)
@@ -8136,6 +8358,11 @@ class Service:
                         print(f"[strata] the thinking repeated the same passages (coverage={repeat_coverage:.3f}) at "
                               f"{n} tokens: ended as \"length\" (reasoning_loop_recovery: \"stop\" in "
                               "strata-<model>.json; remove it to turn this off)", flush=True)
+                    elif content_looped:
+                        cues, tokens, coverage = content_report or (0, 0, 0.0)
+                        print(f"[strata] the answer repeated a planning loop at {n} tokens ({cues} planning phrases, "
+                              f"{tokens} tokens, repeated coverage={coverage:.3f}): ended as \"length\" "
+                              "(content_loop_recovery in strata-<model>.json; remove it to turn this off)", flush=True)
                     elif repeated:
                         print(f"[strata] the reply repeated one token ({self.tok.decode([run_tok])!r}) "
                               f"{run_len} times in a row: ended as \"length\" (repeat_stop_tokens in "
@@ -8180,6 +8407,8 @@ class Service:
                                 "prompt_total": len(ids), "prompt_read": last.get("prompt_read"),
                                 "reasoning_recoveries": recovery_count,
                                 "reasoning_repeat_coverage": round(repeat_coverage, 3),
+                                "reasoning_plan_loop": plan_looped,
+                                "content_plan_loop": content_looped,
                                 "engine_generated": last.get("generated"),
                                 "prompt_ms": last.get("prompt_ms"), "decode_ms": last.get("decode_ms"),
                                 "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
@@ -8215,8 +8444,15 @@ class Service:
                             if hit_msg and pcie_share:
                                 hit_msg += f" (+{pcie_share*100:.1f}% of the routed experts over PCIe)"
                             rate_txt = f"{rate:.1f} tok/s" if rate is not None else "no speed"
+                            p_reused = last.get("reused")
+                            p_read = last.get("prompt_read")
+                            p_ms = last.get("prompt_ms")
+                            pf_msg = ""
+                            if p_ms is not None and p_reused is not None:
+                                r_cnt = p_read if p_read is not None else max(0, seen - int(p_reused))
+                                pf_msg = f", prompt {seen} (reused {int(p_reused)}, read {int(r_cnt)}) in {float(p_ms):.0f} ms"
                             print(f"[strata] done: {n} tokens in {el:.0f} s ({rate_txt}) "
-                                  f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
+                                  f"({finish}, cancel={cancel.is_set()}){hit_msg}{pf_msg}", flush=True)
                             if finish == "length" and parser.state in ("reasoning", "rcall") and by_context:
                                 print(f"[strata] the reply reached the end of the context while still thinking, so it "
                                       f"has no answer: only {max_new} tokens were left of the {ctx}. A larger "
@@ -10928,6 +11164,8 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         loops = "recover"
     if loops is not False and loops not in ("stop", "recover"):
         raise ValueError(f"\"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", not {loops!r}")
+    plan_loops = flag("reasoning_plan_loop_recovery")   # opt-in: short planning loops are wrapped up to ask for action
+    content_loops = flag("content_loop_recovery")       # opt-in: an answer that repeats a planning loop is stopped early
     try:
         timeout = float(cfg.get("before_load_timeout_s") or BEFORE_LOAD_TIMEOUT_S)
     except (TypeError, ValueError):
@@ -10956,6 +11194,8 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "repeat_stop_tokens": rs,
         "reasoning_budget_tokens": budget if budget is not None else 0,
         "reasoning_loop_recovery": loops,
+        "reasoning_plan_loop_recovery": plan_loops,
+        "content_loop_recovery": content_loops,
         "idle_unload_s": over["idle_unload_s"] if "idle_unload_s" in over else
         number("idle_unload_s", float, "a number of seconds"),
         "min_free_vram_mib": over["min_free_vram_mib"] if "min_free_vram_mib" in over else
@@ -11010,7 +11250,11 @@ def start_model(cfg: dict, tok, lazy: bool = False):
         print(f"[strata] sampling defaults from the config: {pretty}", flush=True)
     for line in card_roles_lines(cfg):             # the card roles: said first; every card Off stops here, before anything touches a card
         print(line, flush=True)
-    if cfg.get("vision"):
+    inproc_vcfg = None
+    if isinstance(cfg.get("vision"), dict) and cfg["vision"].get("in_process") is True and poly_engine(cfg):
+        inproc_vcfg = dict(cfg["vision"])
+        print("[strata] images: using in-process streamed GPU vision inside strata-poly (0 MiB extra resident VRAM)", flush=True)
+    elif cfg.get("vision"):
         elastic = cfg["vision"].get("elastic") is True
         print("the vision encoder starts with the first picture (elastic) ..." if elastic else
               "loading the vision encoder ..." if not lazy else
@@ -11098,6 +11342,8 @@ def start_model(cfg: dict, tok, lazy: bool = False):
                              linux_desktop()) if not groups and not split else None
     if note:                                        # #560 #516: before --open starts a browser on that card
         print(note, flush=True)
+    if inproc_vcfg is not None:
+        vision = InProcessVision(engine, inproc_vcfg)
     return engine, vision, sampling_defaults, effort_end, groups
 
 
@@ -11560,7 +11806,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     mmt = cfg.get("min_max_tokens")
     svc.min_max_tokens = int(mmt) if isinstance(mmt, int) and not isinstance(mmt, bool) and mmt > 0 else 0
     if svc.min_max_tokens > 0:
-        print(f"[strata] min_max_tokens: {svc.min_max_tokens} (client requests with max_tokens >= 256 are raised to at least this floor)", flush=True)
+        print(f"[strata] min_max_tokens: {svc.min_max_tokens} (client requests with max_tokens > 2048 are raised to at least this floor; <= 2048 untouched)", flush=True)
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
         icfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
@@ -11667,6 +11913,20 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", "
                          f"not {recovery!r}")
     svc.reasoning_loop_recovery = recovery
+    plan_loops = cfg.get("reasoning_plan_loop_recovery", False)   # opt-in: short planning loops are wrapped up to ask for action
+    if not isinstance(plan_loops, bool):
+        raise SystemExit(f"[strata] config \"reasoning_plan_loop_recovery\" must be true or false, not {plan_loops!r}")
+    svc.reasoning_plan_loop_recovery = plan_loops
+    if plan_loops:
+        print("[strata] planning-loop guard: on (a reasoning turn that only restates a plan is closed and asked to "
+              "take the next action; reasoning_plan_loop_recovery)", flush=True)
+    content_loops = cfg.get("content_loop_recovery", False)   # opt-in: an answer that repeats a planning loop is stopped early
+    if not isinstance(content_loops, bool):
+        raise SystemExit(f"[strata] config \"content_loop_recovery\" must be true or false, not {content_loops!r}")
+    svc.content_loop_recovery = content_loops
+    if content_loops:
+        print("[strata] content-loop guard: on (an answer that only repeats a plan is stopped early; "
+              "content_loop_recovery)", flush=True)
     svc.gpu_index = monitored_gpu(gpu_list(cfg), env if a.engine == "strata" else None, cfg.get("backend"))   # the card the engine runs on (#51, #4640)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
     if a.engine == "strata" and groups:                 # replicas: every card of every group

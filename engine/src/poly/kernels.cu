@@ -20,6 +20,7 @@
 #endif
 
 #include <algorithm>
+#include <cfloat>
 #include <climits>
 #include <cmath>
 #include <cstddef>
@@ -1445,6 +1446,213 @@ store_q8_uva_ring_kv_v05_kernel(const float* __restrict__ x_k,
     }
 }
 
+// ---- Shale v0.8 rk4v4 4-bit KV: Sylvester FWHT-256 + G64 Lloyd-Max K + G32 INT4 V ----
+// Shared 1-warp (32 lanes x 8 floats = 256) normalized Sylvester Hadamard transform (scale 1/16).
+// Zero SMEM, zero local/stack spills; Q and K call the exact same butterfly sequence.
+__device__ __forceinline__ void fwht256_warp_reg8(float (&r)[8], int lane) {
+    // 3 in-register butterfly stages (strides 1, 2, 4)
+#pragma unroll
+    for (int i = 0; i < 8; i += 2) {
+        const float a = r[i], b = r[i + 1];
+        r[i]     = a + b;
+        r[i + 1] = a - b;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; i += 4) {
+        const float a0 = r[i + 0], b0 = r[i + 2];
+        const float a1 = r[i + 1], b1 = r[i + 3];
+        r[i + 0] = a0 + b0;
+        r[i + 2] = a0 - b0;
+        r[i + 1] = a1 + b1;
+        r[i + 3] = a1 - b1;
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float a = r[i], b = r[i + 4];
+        r[i]     = a + b;
+        r[i + 4] = a - b;
+    }
+    // 5 warp-shuffle butterfly stages (lane XOR masks 1, 2, 4, 8, 16)
+#pragma unroll
+    for (int m = 1; m <= 16; m <<= 1) {
+        const bool hi = (lane & m) != 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float other = __shfl_xor_sync(0xffffffffu, r[i], m);
+            r[i] = hi ? (other - r[i]) : (r[i] + other);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) r[i] *= 0.0625f;
+}
+
+// Branchless register-only Lloyd-Max reconstruction level lookup (0 local memory, 0 constant-cache replay).
+__device__ __forceinline__ float rk4_level_f32(int m) {
+    const float v0 = (m & 1) ? 0.3881f : 0.1284f;
+    const float v1 = (m & 1) ? 0.9424f : 0.6568f;
+    const float v2 = (m & 1) ? 1.6181f : 1.2562f;
+    const float v3 = (m & 1) ? 2.7326f : 2.0690f;
+    const float a  = (m & 2) ? v1 : v0;
+    const float b  = (m & 2) ? v3 : v2;
+    return (m & 4) ? b : a;
+}
+
+__global__ void __launch_bounds__(256)
+q_fwht256_inplace_kernel(float* __restrict__ q, int total_heads) {
+    const int wid = ((int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x) >> 5;
+    if (wid >= total_heads) return;
+    const int lane = (int) threadIdx.x & 31;
+    float* const base = q + (size_t) wid * 256u + (size_t) lane * 8u;
+    const float4 v0 = *reinterpret_cast<const float4*>(base);
+    const float4 v1 = *reinterpret_cast<const float4*>(base + 4);
+    float r[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+    fwht256_warp_reg8(r, lane);
+    *reinterpret_cast<float4*>(base)     = make_float4(r[0], r[1], r[2], r[3]);
+    *reinterpret_cast<float4*>(base + 4) = make_float4(r[4], r[5], r[6], r[7]);
+}
+
+template <bool HAS_UVA, bool HAS_RING>
+__global__ void __launch_bounds__(256)
+store_rk4v4_kv_kernel(const float* __restrict__ x_k,
+                      int8_t* __restrict__ k_codes, uint16_t* __restrict__ k_scales,
+                      int8_t* __restrict__ h_k_codes, uint16_t* __restrict__ h_k_scales,
+                      const float* __restrict__ x_v,
+                      int8_t* __restrict__ v_codes, uint16_t* __restrict__ v_scales,
+                      int8_t* __restrict__ h_v_codes, uint16_t* __restrict__ h_v_scales,
+                      int n, int rows, int n_heads, long long pos, const long long* __restrict__ at,
+                      int ring, int ring_mask,
+                      size_t k_cs, size_t k_ss, size_t v_cs, size_t v_ss,
+                      size_t h_k_cs, size_t h_k_ss, size_t h_v_cs, size_t h_v_ss) {
+    const int wid = ((int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x) >> 5;
+    const int total_per = n_heads * rows;
+    if (wid >= (total_per << 1)) return;
+    const int lane = (int) threadIdx.x & 31;
+    const bool is_v = (wid >= total_per);
+    const int gh   = is_v ? (wid - total_per) : wid;
+    const int trow = gh / n_heads;
+    const int h    = gh - trow * n_heads;
+
+    const float* const x = is_v ? x_v : x_k;
+    if (!x) return;
+
+    const long long raw_row = (at ? *at : pos) + trow;
+    long long ring_row = raw_row;
+    if constexpr (HAS_RING) {
+        ring_row = ring_mask ? (raw_row & (long long) ring_mask) : (raw_row % (long long) ring);
+    }
+
+    const float* const src = x + (size_t) trow * (size_t) n + (size_t) h * 256u + (size_t) lane * 8u;
+    const float4 v0 = *reinterpret_cast<const float4*>(src);
+    const float4 v1 = *reinterpret_cast<const float4*>(src + 4);
+    float r[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+
+    if (!is_v) {
+        // ---- K: FWHT-256 + G64 RMS + 16-level symmetric Lloyd-Max + least-squares FP16 scale ----
+        fwht256_warp_reg8(r, lane);
+
+        float sq = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sq = fmaf(r[i], r[i], sq);
+        sq += __shfl_xor_sync(0xffffffffu, sq, 1);
+        sq += __shfl_xor_sync(0xffffffffu, sq, 2);
+        sq += __shfl_xor_sync(0xffffffffu, sq, 4);
+        const float rms = sqrtf(sq * (1.0f / 64.0f) + 1e-12f);
+        const float inv_rms = (rms >= 1e-7f) ? (1.0f / rms) : 0.0f;
+
+        float num = 0.0f, den = 0.0f;
+        uint32_t word = 0u;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float z = r[i] * inv_rms;
+            const float a = fabsf(z);
+            const int m = (a > 0.25825f) + (a > 0.52245f) + (a > 0.79960f) +
+                          (a > 1.09930f) + (a > 1.43715f) + (a > 1.84355f) + (a > 2.40080f);
+            const int sign = (z < 0.0f) ? 1 : 0;
+            const uint32_t idx = (uint32_t) ((sign << 3) | m);
+            word |= idx << (i * 4);
+            const float lv = rk4_level_f32(m);
+            const float qf = sign ? -lv : lv;
+            num = fmaf(r[i], qf, num);
+            den = fmaf(qf, qf, den);
+        }
+        num += __shfl_xor_sync(0xffffffffu, num, 1);
+        num += __shfl_xor_sync(0xffffffffu, num, 2);
+        num += __shfl_xor_sync(0xffffffffu, num, 4);
+        den += __shfl_xor_sync(0xffffffffu, den, 1);
+        den += __shfl_xor_sync(0xffffffffu, den, 2);
+        den += __shfl_xor_sync(0xffffffffu, den, 4);
+        const float s_ls = (rms < 1e-7f) ? 0.0f : (num / (den + 1e-12f));
+
+        // Coalesced 128-bit uint4 stores (8 x 16 B = 128 B per head)
+        const uint32_t w1 = __shfl_down_sync(0xffffffffu, word, 1);
+        const uint32_t w2 = __shfl_down_sync(0xffffffffu, word, 2);
+        const uint32_t w3 = __shfl_down_sync(0xffffffffu, word, 3);
+        if ((lane & 3) == 0) {
+            const uint4 pk = make_uint4(word, w1, w2, w3);
+            const size_t c_off = (size_t) h * 128u + (size_t) (lane >> 2) * 16u;
+            *reinterpret_cast<uint4*>(k_codes + (size_t) ring_row * k_cs + c_off) = pk;
+            if constexpr (HAS_UVA) {
+                if (h_k_codes) *reinterpret_cast<uint4*>(h_k_codes + (size_t) raw_row * h_k_cs + c_off) = pk;
+            }
+        }
+        // Coalesced 64-bit uint2 store for 4 G64 FP16 scales per head
+        const uint32_t sc_u16 = (uint32_t) __half_as_ushort(__float2half(s_ls));
+        const uint32_t sc0 = __shfl_sync(0xffffffffu, sc_u16, 0);
+        const uint32_t sc1 = __shfl_sync(0xffffffffu, sc_u16, 8);
+        const uint32_t sc2 = __shfl_sync(0xffffffffu, sc_u16, 16);
+        const uint32_t sc3 = __shfl_sync(0xffffffffu, sc_u16, 24);
+        if (lane == 0) {
+            const uint2 s4 = make_uint2(sc0 | (sc1 << 16), sc2 | (sc3 << 16));
+            *reinterpret_cast<uint2*>(k_scales + (size_t) ring_row * k_ss + (size_t) h * 4u) = s4;
+            if constexpr (HAS_UVA) {
+                if (h_k_scales) *reinterpret_cast<uint2*>(h_k_scales + (size_t) raw_row * h_k_ss + (size_t) h * 4u) = s4;
+            }
+        }
+    } else {
+        // ---- V: unrotated G32 absmax INT4 (stored as uint4 nibble q + 8 in [1, 15]) ----
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(r[i]));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        const float sc  = amax * (1.0f / 7.0f);
+        const float inv = (amax > 1e-12f) ? (7.0f / amax) : 0.0f;
+
+        uint32_t word = 0u;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int q = __float2int_rn(r[i] * inv);
+            q = (q < -7) ? -7 : ((q > 7) ? 7 : q);
+            word |= ((uint32_t) (q + 8)) << (i * 4);
+        }
+
+        const uint32_t w1 = __shfl_down_sync(0xffffffffu, word, 1);
+        const uint32_t w2 = __shfl_down_sync(0xffffffffu, word, 2);
+        const uint32_t w3 = __shfl_down_sync(0xffffffffu, word, 3);
+        if ((lane & 3) == 0) {
+            const uint4 pk = make_uint4(word, w1, w2, w3);
+            const size_t c_off = (size_t) h * 128u + (size_t) (lane >> 2) * 16u;
+            *reinterpret_cast<uint4*>(v_codes + (size_t) ring_row * v_cs + c_off) = pk;
+            if constexpr (HAS_UVA) {
+                if (h_v_codes) *reinterpret_cast<uint4*>(h_v_codes + (size_t) raw_row * h_v_cs + c_off) = pk;
+            }
+        }
+        // Coalesced 128-bit uint4 store for 8 G32 FP16 scales per head
+        const uint32_t sc_u16 = (uint32_t) __half_as_ushort(__float2half(sc));
+        const uint32_t s0 = __shfl_sync(0xffffffffu, sc_u16, 0)  | (__shfl_sync(0xffffffffu, sc_u16, 4)  << 16);
+        const uint32_t s1 = __shfl_sync(0xffffffffu, sc_u16, 8)  | (__shfl_sync(0xffffffffu, sc_u16, 12) << 16);
+        const uint32_t s2 = __shfl_sync(0xffffffffu, sc_u16, 16) | (__shfl_sync(0xffffffffu, sc_u16, 20) << 16);
+        const uint32_t s3 = __shfl_sync(0xffffffffu, sc_u16, 24) | (__shfl_sync(0xffffffffu, sc_u16, 28) << 16);
+        if (lane == 0) {
+            const uint4 sv = make_uint4(s0, s1, s2, s3);
+            *reinterpret_cast<uint4*>(v_scales + (size_t) ring_row * v_ss + (size_t) h * 8u) = sv;
+            if constexpr (HAS_UVA) {
+                if (h_v_scales) *reinterpret_cast<uint4*>(h_v_scales + (size_t) raw_row * h_v_ss + (size_t) h * 8u) = sv;
+            }
+        }
+    }
+}
+
 // Q4_0: d = (max value of |x|) / -8; q = clamp(trunc(x/d + 8.5), 0, 15).
 __global__ void store_q4_kernel(const float* __restrict__ x, block_q4_0* __restrict__ out,
                                 int n, int rows, int nb) {
@@ -2055,6 +2263,17 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
             pick[k] = e < n_expert ? p[k] + (bias ? bias[e] : 0.0f) : -INFINITY;
         }
     }
+    // Guard against non-finite or -inf router scores (#444): keep every valid expert strictly above -INFINITY so the
+    // selection loop below always picks distinct valid expert IDs in [0, n_expert) instead of leaving `at == n_expert`.
+    // Finite scores (> -INFINITY) are untouched, keeping the normal path bit-identical.
+#pragma unroll
+    for (int k = 0; k < PER; ++k) {
+        const int e = lane + k * WARP;
+        if (e < n_expert && !(pick[k] > -INFINITY)) {
+            pick[k] = -FLT_MAX;
+            p[k] = 0.0f;
+        }
+    }
     float sum = 0.0f, mine = 0.0f;
     int my_id = 0;
     for (int j = 0; j < n_used; ++j) {
@@ -2069,11 +2288,15 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
             const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
             if (b > best || (b == best && a < at)) best = b, at = a;
         }
+        if (at >= n_expert) at = j < n_expert ? j : 0;
         float pw = 0.0f;
+        if (at < n_expert) {
 #pragma unroll
-        for (int k = 0; k < PER; ++k)
-            if (lane + k * WARP == at) pw = p[k], pick[k] = -INFINITY;
-        pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+            for (int k = 0; k < PER; ++k)
+                if (lane + k * WARP == at) pw = p[k], pick[k] = -INFINITY;
+            pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+            if (!isfinite(pw)) pw = 0.0f;
+        }
         sum += pw;
         if (lane == j) mine = pw, my_id = at;
     }
@@ -4349,6 +4572,12 @@ void* blas_create(void* stream) {
     // M13: Warm up F16-output FP16TC kernel library during load (0 B extra VRAM) to avoid 82 ms cuLibraryLoadData stall in batch 0.
     cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n, n, n, &one, a, CUDA_R_16F, n, a + n * n, CUDA_R_16F, n, &zero,
                  (half*) (a + 2 * n * n), CUDA_R_16F, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    // SHALE_V07_PREFILL_TURBO_F16ACC: Warm up CUBLAS_COMPUTE_16F library during load (0 B extra VRAM) to avoid batch-0 JIT/load stall.
+    {
+        const __half h_one = __float2half(1.0f), h_zero = __float2half(0.0f);
+        cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n, n, n, &h_one, a, CUDA_R_16F, n, a + n * n, CUDA_R_16F, n, &h_zero,
+                     (half*) (a + 2 * n * n), CUDA_R_16F, n, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    }
 #endif
 #if defined(STRATA_USE_HIP)
     // hipBLASLt loads a product type's kernels at its first call: on Windows the first single-precision product took
@@ -4781,6 +5010,98 @@ void store_q8_uva_ring_kv(const float* x_k, int8_t* k_codes, uint16_t* k_scales,
         x_k, k_codes, (half*) k_scales, h_k_codes, (half*) h_k_scales,
         x_v, v_codes, (half*) v_scales, h_v_codes, (half*) h_v_scales,
         n, rows, nb, (long long) pos, at, ring - 1, rs ? rs : (size_t) n, h_rs ? h_rs : (size_t) n);
+}
+
+void q_fwht256_inplace(float* q, int rows, int n_head, void* stream) {
+    if (!q || rows <= 0 || n_head <= 0) return;
+    const int total_heads = rows * n_head;
+    const unsigned bdim = (total_heads <= 128) ? 32u : 256u;
+    const unsigned warps_per_blk = bdim >> 5;
+    const unsigned gdim = (unsigned) (((size_t) total_heads + warps_per_blk - 1u) / warps_per_blk);
+    q_fwht256_inplace_kernel<<<gdim, bdim, 0, cs(stream)>>>(q, total_heads);
+}
+
+void store_rk4v4(const float* x_k, int8_t* k_codes, uint16_t* k_scales,
+                 const float* x_v, int8_t* v_codes, uint16_t* v_scales,
+                 int n, int64_t pos, int rows, void* stream,
+                 size_t k_cs, size_t k_ss, size_t v_cs, size_t v_ss) {
+    if ((n & 255) != 0) throw std::invalid_argument("store_rk4v4: n must be a multiple of 256");
+    if (rows <= 0 || n <= 0) return;
+    const int n_heads = n >> 8;
+    const size_t total_warps = (size_t) n_heads * (size_t) rows * 2u;
+    const unsigned bdim = (total_warps <= 256u) ? 32u : 256u;
+    const unsigned warps_per_blk = bdim >> 5;
+    const unsigned gdim = (unsigned) ((total_warps + warps_per_blk - 1u) / warps_per_blk);
+    const size_t eff_k_cs = k_cs ? k_cs : (size_t) (n >> 1);
+    const size_t eff_k_ss = k_ss ? k_ss : (size_t) (n >> 6);
+    const size_t eff_v_cs = v_cs ? v_cs : (size_t) (n >> 1);
+    const size_t eff_v_ss = v_ss ? v_ss : (size_t) (n >> 5);
+    store_rk4v4_kv_kernel<false, false><<<gdim, bdim, 0, cs(stream)>>>(
+        x_k, k_codes, k_scales, nullptr, nullptr,
+        x_v, v_codes, v_scales, nullptr, nullptr,
+        n, rows, n_heads, (long long) pos, nullptr, 0, 0,
+        eff_k_cs, eff_k_ss, eff_v_cs, eff_v_ss, 0, 0, 0, 0);
+}
+
+void store_rk4v4_at(const float* x_k, int8_t* k_codes, uint16_t* k_scales,
+                    const float* x_v, int8_t* v_codes, uint16_t* v_scales,
+                    int n, const long long* at, int rows, int ring, void* stream,
+                    size_t k_cs, size_t k_ss, size_t v_cs, size_t v_ss) {
+    if ((n & 255) != 0) throw std::invalid_argument("store_rk4v4_at: n must be a multiple of 256");
+    if (rows <= 0 || n <= 0) return;
+    const int n_heads = n >> 8;
+    const size_t total_warps = (size_t) n_heads * (size_t) rows * 2u;
+    const unsigned bdim = (total_warps <= 256u) ? 32u : 256u;
+    const unsigned warps_per_blk = bdim >> 5;
+    const unsigned gdim = (unsigned) ((total_warps + warps_per_blk - 1u) / warps_per_blk);
+    const size_t eff_k_cs = k_cs ? k_cs : (size_t) (n >> 1);
+    const size_t eff_k_ss = k_ss ? k_ss : (size_t) (n >> 6);
+    const size_t eff_v_cs = v_cs ? v_cs : (size_t) (n >> 1);
+    const size_t eff_v_ss = v_ss ? v_ss : (size_t) (n >> 5);
+    if (ring > 0) {
+        const int rmask = ((ring & (ring - 1)) == 0) ? (ring - 1) : 0;
+        store_rk4v4_kv_kernel<false, true><<<gdim, bdim, 0, cs(stream)>>>(
+            x_k, k_codes, k_scales, nullptr, nullptr,
+            x_v, v_codes, v_scales, nullptr, nullptr,
+            n, rows, n_heads, 0, at, ring, rmask,
+            eff_k_cs, eff_k_ss, eff_v_cs, eff_v_ss, 0, 0, 0, 0);
+    } else {
+        store_rk4v4_kv_kernel<false, false><<<gdim, bdim, 0, cs(stream)>>>(
+            x_k, k_codes, k_scales, nullptr, nullptr,
+            x_v, v_codes, v_scales, nullptr, nullptr,
+            n, rows, n_heads, 0, at, 0, 0,
+            eff_k_cs, eff_k_ss, eff_v_cs, eff_v_ss, 0, 0, 0, 0);
+    }
+}
+
+void store_rk4v4_uva_ring_kv(const float* x_k, int8_t* k_codes, uint16_t* k_scales, int8_t* h_k_codes, uint16_t* h_k_scales,
+                             const float* x_v, int8_t* v_codes, uint16_t* v_scales, int8_t* h_v_codes, uint16_t* h_v_scales,
+                             int n, int64_t pos, const long long* at, int rows, int ring, void* stream,
+                             size_t k_cs, size_t k_ss, size_t v_cs, size_t v_ss,
+                             size_t h_k_cs, size_t h_k_ss, size_t h_v_cs, size_t h_v_ss) {
+    if ((n & 255) != 0) throw std::invalid_argument("store_rk4v4_uva_ring_kv: n must be a multiple of 256");
+    if (ring <= 0 || (ring & (ring - 1)) != 0)
+        throw std::invalid_argument("store_rk4v4_uva_ring_kv: ring must be a positive power of 2");
+    if (rows <= 0 || n <= 0) return;
+    const int n_heads = n >> 8;
+    const size_t total_warps = (size_t) n_heads * (size_t) rows * 2u;
+    const unsigned bdim = (total_warps <= 256u) ? 32u : 256u;
+    const unsigned warps_per_blk = bdim >> 5;
+    const unsigned gdim = (unsigned) ((total_warps + warps_per_blk - 1u) / warps_per_blk);
+    const size_t eff_k_cs   = k_cs   ? k_cs   : (size_t) (n >> 1);
+    const size_t eff_k_ss   = k_ss   ? k_ss   : (size_t) (n >> 6);
+    const size_t eff_v_cs   = v_cs   ? v_cs   : (size_t) (n >> 1);
+    const size_t eff_v_ss   = v_ss   ? v_ss   : (size_t) (n >> 5);
+    const size_t eff_h_k_cs = h_k_cs ? h_k_cs : (size_t) (n >> 1);
+    const size_t eff_h_k_ss = h_k_ss ? h_k_ss : (size_t) (n >> 6);
+    const size_t eff_h_v_cs = h_v_cs ? h_v_cs : (size_t) (n >> 1);
+    const size_t eff_h_v_ss = h_v_ss ? h_v_ss : (size_t) (n >> 5);
+    store_rk4v4_kv_kernel<true, true><<<gdim, bdim, 0, cs(stream)>>>(
+        x_k, k_codes, k_scales, h_k_codes, h_k_scales,
+        x_v, v_codes, v_scales, h_v_codes, h_v_scales,
+        n, rows, n_heads, (long long) pos, at, ring, ring - 1,
+        eff_k_cs, eff_k_ss, eff_v_cs, eff_v_ss,
+        eff_h_k_cs, eff_h_k_ss, eff_h_v_cs, eff_h_v_ss);
 }
 
 void store_q4(const float* x, block_q4_0* out, int n, int64_t pos, int rows, void* stream) {
@@ -5278,6 +5599,7 @@ route_and_group_sm75_kernel(const float* __restrict__ logits, int n_expert, int 
                 const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
                 if (b > best || (b == best && a < at)) best = b, at = a;
             }
+            if (at >= n_expert) at = j;  // SHALE_V07_FIX_MTP_QSA_ROUTER_NAN: clamp NaN fallback so expert_id stays < n_expert
             float pw = 0.0f;
 #pragma unroll
             for (int k = 0; k < 8; ++k)
@@ -5414,6 +5736,7 @@ route_and_group_lpt_sm75_kernel(const float* __restrict__ logits, int n_expert, 
                 const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
                 if (b > best || (b == best && a < at)) best = b, at = a;
             }
+            if (at >= n_expert) at = j;  // SHALE_V07_FIX_MTP_QSA_ROUTER_NAN: clamp NaN fallback so expert_id stays < n_expert
             float pw = 0.0f;
 #pragma unroll
             for (int k = 0; k < 8; ++k)
@@ -5566,6 +5889,7 @@ route_and_group_lpt_v05_sm75_kernel(const float* __restrict__ logits, int n_expe
                 const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
                 if (b > best || (b == best && a < at)) best = b, at = a;
             }
+            if (at >= n_expert) at = j;  // SHALE_V07_FIX_MTP_QSA_ROUTER_NAN: clamp NaN fallback so expert_id stays < n_expert
             float pw = 0.0f;
 #pragma unroll
             for (int k = 0; k < 8; ++k)
@@ -7308,17 +7632,63 @@ f32_to_f16_v4_kernel(const float* __restrict__ src, __half* __restrict__ dst, si
     out.y = *reinterpret_cast<const uint32_t*>(&h23);
     reinterpret_cast<uint2*>(dst)[i] = out;
 }
+
+// SHALE_V07_PREFILL_TURBO_F16ACC: 0-spill vectorized FP16 -> FP32 expansion for CUBLAS_COMPUTE_16F staged outputs
+__global__ void __launch_bounds__(256)
+f16_to_f32_v4_kernel(const __half* __restrict__ src, float* __restrict__ dst, size_t n4) {
+    const size_t i = (size_t) blockIdx.x * 256u + (size_t) threadIdx.x;
+    if (i >= n4) return;
+    const uint2 v = __ldg(reinterpret_cast<const uint2*>(src) + i);
+    const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
+    const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
+    reinterpret_cast<float4*>(dst)[i] = make_float4(f01.x, f01.y, f23.x, f23.y);
+}
+
+#if !defined(STRATA_USE_HIP)
+inline int pf_f16acc_sm75_mask() {
+    static const int mask = [] {
+        const char* v = std::getenv("STRATA_PF_F16ACC_SM75");
+        if (v == nullptr || v[0] == '\0') return 0;   // default 0 (bit-exact FP32 acc); 1=y_f16, 2=y_f32 staged, 3=both
+        const int x = std::atoi(v);
+        return x <= 0 ? 0 : x;
+    }();
+    return mask;
+}
+
+inline int pf_f16acc_min_n() {
+    static const int min_n = [] {
+        const char* v = std::getenv("STRATA_PF_F16ACC_MIN_N");
+        if (v == nullptr || v[0] == '\0') return 256;
+        const int x = std::atoi(v);
+        return x < 16 ? 16 : x;
+    }();
+    return min_n;
+}
+
+inline void pf_f16acc_log_once(int mask, int min_n) {
+    static bool logged = false;
+    if (!logged) {
+        std::fprintf(stderr,
+                     "strata-poly: Prefill Turbo sm_75 CUBLAS_COMPUTE_16F enabled "
+                     "(STRATA_PF_F16ACC_SM75=%d, min_n=%d, 0 B extra VRAM)\n",
+                     mask, min_n);
+        logged = true;
+    }
+}
+#endif
 }  // namespace
 
 bool gemm_bf16_f16tc_sm75(void* blas, const uint16_t* w_bf16, const float* x_f32, float* y_f32,
-                          void* w_f16_buf, void* x_f16_buf, bool x_cached, int n_in, int n_out, int rows) {
+                          void* w_f16_buf, void* x_f16_buf, bool x_cached, int n_in, int n_out, int rows,
+                          bool y_is_f16 = false, void* y_tmp_f16 = nullptr) {
 #if defined(STRATA_USE_HIP)
     (void) blas; (void) w_bf16; (void) x_f32; (void) y_f32;
     (void) w_f16_buf; (void) x_f16_buf; (void) x_cached; (void) n_in; (void) n_out; (void) rows;
+    (void) y_is_f16; (void) y_tmp_f16;
     return false;
 #else
     if (!blas || !w_bf16 || !x_f32 || !y_f32 || !w_f16_buf || !x_f16_buf) return false;
-    if (rows < 256 || n_out < 16 || (n_in & 7) != 0 || (n_out & 7) != 0) return false;
+    if (rows < 256 || n_out < 16 || (n_in & 7) != 0 || (n_out & 3) != 0) return false;
     const size_t w_elems = (size_t) n_in * (size_t) n_out;
     const size_t x_elems = (size_t) rows * (size_t) n_in;
 
@@ -7335,10 +7705,38 @@ bool gemm_bf16_f16tc_sm75(void* blas, const uint16_t* w_bf16, const float* x_f32
         f32_to_f16_v4_kernel<<<(unsigned) ((x_n4 + 255u) >> 8), 256, 0, stream>>>(x_f32, x_h, x_n4);
     }
 
+    const int f16acc = pf_f16acc_sm75_mask();
+    const int min_n  = pf_f16acc_min_n();
+    const bool aligned_16f = ((n_out & 7) == 0) && (rows >= min_n);
+    if (y_is_f16 && (f16acc & 1) && aligned_16f) {
+        pf_f16acc_log_once(f16acc, min_n);
+        const __half h_one = __float2half(1.0f), h_zero = __float2half(0.0f);
+        blas_ck(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n_out, rows, n_in, &h_one,
+                             w_h, CUDA_R_16F, n_in, x_h, CUDA_R_16F, n_in, &h_zero,
+                             y_f32, CUDA_R_16F, n_out,
+                             CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                "bf16 f16tc gemm (16f direct)");
+        return true;
+    }
+    if (!y_is_f16 && (f16acc & 2) && aligned_16f && y_tmp_f16 != nullptr) {
+        pf_f16acc_log_once(f16acc, min_n);
+        const __half h_one = __float2half(1.0f), h_zero = __float2half(0.0f);
+        blas_ck(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n_out, rows, n_in, &h_one,
+                             w_h, CUDA_R_16F, n_in, x_h, CUDA_R_16F, n_in, &h_zero,
+                             y_tmp_f16, CUDA_R_16F, n_out,
+                             CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                "bf16 f16tc gemm (16f staged)");
+        const size_t y_n4 = ((size_t) rows * (size_t) n_out) >> 2;
+        f16_to_f32_v4_kernel<<<(unsigned) ((y_n4 + 255u) >> 8), 256, 0, stream>>>(
+            reinterpret_cast<const __half*>(y_tmp_f16), y_f32, y_n4);
+        return true;
+    }
+
     const float one = 1.0f, zero = 0.0f;
     blas_ck(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n_out, rows, n_in, &one,
                          w_h, CUDA_R_16F, n_in, x_h, CUDA_R_16F, n_in, &zero,
-                         y_f32, CUDA_R_32F, n_out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                         y_f32, y_is_f16 ? CUDA_R_16F : CUDA_R_32F, n_out,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
             "bf16 f16tc gemm");
     return true;
 #endif
@@ -7346,10 +7744,11 @@ bool gemm_bf16_f16tc_sm75(void* blas, const uint16_t* w_bf16, const float* x_f32
 
 bool gemm_f16w_f16tc_sm75(void* blas, const void* w_f16_buf, const float* x_f32, float* y_f32,
                           void* x_f16_buf, bool x_cached, int n_in, int n_out, int rows,
-                          bool y_is_f16 = false) {
+                          bool y_is_f16 = false, void* y_tmp_f16 = nullptr) {
 #if defined(STRATA_USE_HIP)
     (void) blas; (void) w_f16_buf; (void) x_f32; (void) y_f32;
-    (void) x_f16_buf; (void) x_cached; (void) n_in; (void) n_out; (void) rows; (void) y_is_f16;
+    (void) x_f16_buf; (void) x_cached; (void) n_in; (void) n_out; (void) rows;
+    (void) y_is_f16; (void) y_tmp_f16;
     return false;
 #else
     if (!blas || !w_f16_buf || !x_f32 || !y_f32 || !x_f16_buf) return false;
@@ -7364,6 +7763,33 @@ bool gemm_f16w_f16tc_sm75(void* blas, const void* w_f16_buf, const float* x_f32,
         const size_t x_n4 = ((size_t) rows * (size_t) n_in) >> 2;
         f32_to_f16_v4_kernel<<<(unsigned) ((x_n4 + 255u) >> 8), 256, 0, stream>>>(x_f32, x_h, x_n4);
     }
+
+    const int f16acc = pf_f16acc_sm75_mask();
+    const int min_n  = pf_f16acc_min_n();
+    if (y_is_f16 && (f16acc & 1) && rows >= min_n) {
+        pf_f16acc_log_once(f16acc, min_n);
+        const __half h_one = __float2half(1.0f), h_zero = __float2half(0.0f);
+        blas_ck(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n_out, rows, n_in, &h_one,
+                             w_h, CUDA_R_16F, n_in, x_h, CUDA_R_16F, n_in, &h_zero,
+                             y_f32, CUDA_R_16F, n_out,
+                             CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                "dequant f16tc gemm (16f direct)");
+        return true;
+    }
+    if (!y_is_f16 && (f16acc & 2) && rows >= min_n && y_tmp_f16 != nullptr) {
+        pf_f16acc_log_once(f16acc, min_n);
+        const __half h_one = __float2half(1.0f), h_zero = __float2half(0.0f);
+        blas_ck(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n_out, rows, n_in, &h_one,
+                             w_h, CUDA_R_16F, n_in, x_h, CUDA_R_16F, n_in, &h_zero,
+                             y_tmp_f16, CUDA_R_16F, n_out,
+                             CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                "dequant f16tc gemm (16f staged)");
+        const size_t y_n4 = ((size_t) rows * (size_t) n_out) >> 2;
+        f16_to_f32_v4_kernel<<<(unsigned) ((y_n4 + 255u) >> 8), 256, 0, stream>>>(
+            reinterpret_cast<const __half*>(y_tmp_f16), y_f32, y_n4);
+        return true;
+    }
+
     const float one = 1.0f, zero = 0.0f;
     blas_ck(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n_out, rows, n_in, &one,
                          w_h, CUDA_R_16F, n_in, x_h, CUDA_R_16F, n_in, &zero,

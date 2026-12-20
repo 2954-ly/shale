@@ -59,7 +59,7 @@ struct KvFull : std::runtime_error {
 /// so a model has one or the other rather than a choice between them.  Auto is resolved from model
 /// geometry before allocation on Metal; other backends default to fp16.  q4_0 is 4-bit block_q4_0.  fp8 is Inkling
 /// 2's: E4M3 codes and a float scale a head and row.
-enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4, kFp8 = 5 };
+enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4, kFp8 = 5, kRk4v4 = 6 };
 
 struct Options {
 #if defined(STRATA_GPU_METAL)
@@ -67,6 +67,7 @@ struct Options {
     bool metal_balanced = true;
 #endif
     std::string model;
+    std::string ple_gguf;         ///< optional external GGUF holding extra tensors (e.g. per_layer_token_embd.weight) mounted zero-copy (--ple-gguf)
     int max_context = 8192;
     int threads = 0;              ///< 0: the CPUs this process may use
     int vram_reserve_mib = -1;    ///< left free after the expert cache is filled; below 0: by the card's size
@@ -390,6 +391,18 @@ public:
     /// in one from the picture and not from its token, so their rows must stay where they are while tokens are
     /// read.  A sequence that is come back to must get the pictures it was read with.
     void images(const Image* im, int n);
+
+    /// Route C (C1+C2): Idle prompt-buffer GPU arena borrowed between requests for zero-VRAM in-process vision.
+    struct VisionArena {
+        void* base = nullptr;
+        size_t bytes = 0;
+        void* blas = nullptr;
+        int device = 0;
+        bool took_prompt = false;
+    };
+    int device_id() const { return device_; }
+    VisionArena acquire_vision_arena();
+    void release_vision_arena(const VisionArena& arena, bool keep_mapped = true);
     /// Of m rows from row `at`, how many the next eval() takes.  An architecture whose pictures' rows see each
     /// other takes a picture in a call of its own, which can be more than m.
     virtual int64_t whole(int64_t at, int64_t m) const { (void) at; return m; }
@@ -413,6 +426,11 @@ public:
     /// breaker and set_df2_active(false) must only act when this is true; otherwise a pure lookup3 block
     /// guess (no --dflash2) is mistaken for DFlash2 rounds and its block drafting is killed after the window.
     virtual bool has_dflash2() const { return false; }
+    /// True when output_.p is directly row-sliced at runtime as AoS (e.g. DFlash2 head or unsliced draft head),
+    /// in which case output_.p must NOT be repacked to Dual-Plane SoA (whose scale plane offset depends on full n_out).
+    virtual bool output_is_sliced_at_runtime() const {
+        return has_dflash2() || (draft_ && opt_.window > 1 && !draft_head_.p && draft_rows() < n_vocab_);
+    }
     /// The same for the next eval() of one token with its logits, or the next window(): picked(i) is row i's most
     /// likely token, and logits() / logits_of() are not copied to the host (Inkling 2's 201,024 scores are 0.8 MB to
     /// copy and to search a token).  On a layer split the last card picks: it has the logits.
@@ -428,6 +446,13 @@ public:
     const kernels::DraftDistSlot* draft_slots() const {
         return next_ ? next_->draft_slots() : (gpu_sample_.ready ? gpu_sample_.d_draft_slots : nullptr);
     }
+    struct BlockDraftSpec {
+        float   temperature = 0.0f;
+        float   top_p       = 1.0f;
+        float   min_p       = 0.0f;
+        int32_t top_k       = 0;
+        float   u[8]        = {};
+    };
     void set_draft_spec(const kernels::DraftSpecParams& p) {
         if (next_) {
             next_->set_draft_spec(p);
@@ -435,11 +460,21 @@ public:
             *gpu_sample_.h_draft_spec = p;
         }
     }
+    void set_block_draft_spec(const BlockDraftSpec& p) {
+        if (next_) {
+            next_->set_block_draft_spec(p);
+        } else {
+            block_draft_spec_ = p;
+        }
+    }
     void clear_draft_spec() {
         if (next_) {
             next_->clear_draft_spec();
-        } else if (gpu_sample_.ready && gpu_sample_.h_draft_spec) {
-            *gpu_sample_.h_draft_spec = kernels::DraftSpecParams{};
+        } else {
+            if (gpu_sample_.ready && gpu_sample_.h_draft_spec) {
+                *gpu_sample_.h_draft_spec = kernels::DraftSpecParams{};
+            }
+            block_draft_spec_ = BlockDraftSpec{};
         }
     }
     void eval_sample(const kernels::GpuSampleParams& params) {
@@ -682,6 +717,12 @@ protected:
     virtual void on_before_capture() {}
     virtual void on_end_capture() {}
     virtual void on_graph_launch() {}
+    /// Optional hook called after load() finishes sizing expert caches, RAM expert budgets, cold LUTs and mirrors.
+    virtual void on_loaded() {}
+    /// Available physical host RAM in bytes (cgroup-aware on Linux; 0 if unavailable).
+    size_t host_ram_available() const;
+    /// Estimated bytes of cold routed experts still to be faulted into RAM after load() (summed across split cards).
+    size_t pending_cold_expert_ram_bytes() const;
     /// A layer from its input to its router's copy (a layer without routed experts: to its end).
     virtual void layer_head(Layer& L, int il, int n) = 0;
     /// The routed experts' sum (fo_) into the layer's output.
@@ -916,6 +957,8 @@ protected:
                float (*fix)(float) = nullptr);
     Dev upload_as(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
                   float (*fix)(float));
+    // SHALE_V07_WAVE1_GR_Q8_SOA: Two-pass dense_-arena-safe BF16 -> Dual-Plane Q8_0 SoA (type=8, soa=2) uploader
+    Dev upload_bf16_as_q8_soa(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out);
     float global_scale(const TensorInfo& t) const;
     const TensorInfo* tensor(int il, const char* name) const;
     const Shards& home(const TensorInfo& t) const;
@@ -953,16 +996,32 @@ protected:
     void lin_xn_prompt(const Dev& w, float* y, int n);
     void clear_xh_f16() { xh_f16_x_ = nullptr; xh_f16_n_ = 0; xh_f16_k_ = 0; xh_f16_off_ = 0; }
     void clear_mq_i8m() { mq_i8m_x_ = nullptr; mq_i8m_n_ = 0; mq_i8m_k_ = 0; clear_xh_f16(); }
-    /// Top-aligned FP16 activation cache inside existing wf_ (64 MiB): w_f16 sits at [0, w_bytes), x_f16 at [total - x_aligned, total).
+    /// Returns the largest contiguous prompt-time FP16TC scratch workspace (reuses idle 64 MiB dx_ outside moe_rows(),
+    /// falling back to wf_ when dx_ is unavailable or smaller; 0 B extra VRAM).
+    void* fp16tc_base(size_t* out_bytes = nullptr) const {
+        const size_t wf_bytes = (wf_ && bf16_max_ > 0) ? (bf16_max_ * sizeof(float)) : 0u;
+        if (dx_ && !prompt_lent_ && dx_bytes_ > wf_bytes) {
+            if (out_bytes) *out_bytes = dx_bytes_;
+            return dx_;
+        }
+        if (wf_bytes > 0) {
+            if (out_bytes) *out_bytes = wf_bytes;
+            return wf_;
+        }
+        if (out_bytes) *out_bytes = 0;
+        return nullptr;
+    }
+    /// Top-aligned FP16 activation cache inside fp16tc_base(): w_f16 sits at [0, w_bytes), x_f16 at [total - x_aligned, total).
     void* xh_f16_buf(size_t need_bytes, size_t w_bytes = 0, size_t* out_off = nullptr) const {
-        if (!wf_ || bf16_max_ == 0 || need_bytes == 0) return nullptr;
-        const size_t total     = bf16_max_ * sizeof(float);
+        size_t total = 0;
+        void* const base = fp16tc_base(&total);
+        if (!base || total == 0 || need_bytes == 0) return nullptr;
         const size_t x_aligned = (need_bytes + 255u) & ~size_t(255);
         const size_t w_aligned = (w_bytes + 255u) & ~size_t(255);
         if (w_aligned + x_aligned > total) return nullptr;
         const size_t off = total - x_aligned;
         if (out_off) *out_off = off;
-        return static_cast<uint8_t*>(static_cast<void*>(wf_)) + off;
+        return static_cast<uint8_t*>(base) + off;
     }
     bool can_fp16tc_prompt(const Dev& w, int n) const;
     bool try_lin_fp16tc(const Dev& w, const float* x, float* y, int n, bool y_is_f16 = false);
@@ -1131,6 +1190,8 @@ protected:
     /// The buffers only a prompt's calls use (alloc()): mapped apart, and the expert cache's between prompts.
     Mapped prompt_map_;
     size_t prompt_bytes_ = 0;
+    void* prompt_arena_base_ = nullptr;
+    size_t prompt_arena_bytes_ = 0;
     bool prompt_lends_ = false, prompt_lent_ = false;
     /// The prompt products' work memory (Mmq::give()) where the prompt's buffers are lent: lent with them, and
     /// from the start (alloc()).
@@ -1553,6 +1614,8 @@ protected:
     size_t h_mark_bytes_ = 0;         ///< the size of each of them
     size_t marks_wanted_ = 0;         ///< the most checkpoints after the first that a read has had
     bool in_read_ = false;            ///< true while Engine::read() / read_groups() holds staged mark pointers
+    int64_t read_end_ = -1;           ///< end position of current Engine::read() call (-1 outside read())
+    BlockDraftSpec block_draft_spec_{};
     bool host_pages_dropped_ = false; ///< latch preventing repeated drop_pages() spam when kept_ is empty
     uint64_t host_min_free_bytes_ = uint64_t(2560) << 20;   ///< target free host RAM headroom for F2 shrink / mark_buffers
     void state_out(const uint8_t* from, uint8_t* to);
@@ -1579,6 +1642,7 @@ protected:
     // A prompt batch's MoE (moe_rows).  A row is a token and one of the experts it routes to.
     std::unique_ptr<Mmq> mmq_;   ///< null when the card has no MMQ tile for the experts' types
     float *gu_ = nullptr, *hx_ = nullptr, *dx_ = nullptr;   ///< the rows' gate|up, hidden and down values
+    size_t dx_bytes_ = 0;                                   ///< byte capacity of dx_ (also idle FP16TC scratch outside moe_rows())
     float* hf_ = nullptr;   ///< the power of two a row was divided by for its half sums (guard_half_sums())
     void *mq_ = nullptr, *mq2_ = nullptr;                   ///< the rows quantized for the two products
     void* mqu_ = nullptr;   ///< the rows quantized for up's product, in a layer whose up is not gate's type
