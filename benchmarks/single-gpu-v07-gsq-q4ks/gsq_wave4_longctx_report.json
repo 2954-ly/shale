@@ -1,0 +1,96 @@
+{
+  "timestamp": "2026-12-20 09:07:16",
+  "bin": "/home/qingxuan/models-qwen4/research/build-v07-q4km/strata-poly",
+  "runs": [
+    {
+      "tag": "w4_borrow1_cs40960",
+      "cold_rows": 40960,
+      "borrow": 1,
+      "tiers": [
+        {
+          "tier": "128K",
+          "prompt_tokens": 130560,
+          "tail_n": 511,
+          "pf_tok_s": 4032.6,
+          "prompt_s": 32.38,
+          "dec_tok_s": 181.3,
+          "ms_per_round": 14.65,
+          "acc_pct": 62.5,
+          "niah": "3/3",
+          "rep8": 0.1508,
+          "wall_s": 34.5,
+          "vram_mib": 21857,
+          "temp_c": 65,
+          "preview": "The user wants the needle values extracted. Let me find them.\\n\\nNEEDLE_ALPHA = SHALE_KS_W4_128K_ALPHA_9173\\nNEEDLE_BETA = SHALE_KS_W4_128K_BETA_4826\\nNEEDLE_GAMMA = SHALE_KS_W4_128K_GAMMA_6351\\n\\nThen a concise 3-sentence Chinese technical summa"
+        },
+        {
+          "tier": "256K",
+          "prompt_tokens": 261632,
+          "tail_n": 511,
+          "pf_tok_s": 3440.9,
+          "prompt_s": 76.04,
+          "dec_tok_s": 171.0,
+          "ms_per_round": 15.21,
+          "acc_pct": 60.2,
+          "niah": "3/3",
+          "rep8": 0.1597,
+          "wall_s": 78.2,
+          "vram_mib": 21784,
+          "temp_c": 75,
+          "preview": "The user wants the three needle values extracted. Let me find them in the archive.\\n\\nNEEDLE_ALPHA = SHALE_KS_W4_256K_ALPHA_9173\\nNEEDLE_BETA = SHALE_KS_W4_256K_BETA_4826\\nNEEDLE_GAMMA = SHALE_KS_W4_256K_GAMMA_6351\\n\\nThen a 3-sentence Chinese te"
+        },
+        {
+          "tier": "512K",
+          "prompt_tokens": 523776,
+          "tail_n": 511,
+          "pf_tok_s": 2636.1,
+          "prompt_s": 198.7,
+          "dec_tok_s": 168.1,
+          "ms_per_round": 16.08,
+          "acc_pct": 64.4,
+          "niah": "3/3",
+          "rep8": 0.1257,
+          "wall_s": 201.0,
+          "vram_mib": 21798,
+          "temp_c": 77,
+          "preview": "The user wants the needle values extracted. From the archive:\\n\\n[ARCH_RECORD] ALPHA => NEEDLE_ALPHA = SHALE_KS_W4_512K_ALPHA_9173\\n[ARCH_RECORD] BETA => NEEDLE_BETA = SHALE_KS_W4_512K_BETA_4826\\n[ARCH_RECORD] GAMMA => NEEDLE_GAMMA = SHALE_KS_W"
+        }
+      ],
+      "all_3of3": true,
+      "stderr_log": "/home/qingxuan/游戏研究/v07_gsq_q4ks/wave4_logs/w4_borrow1_cs40960.stderr.log",
+      "load_s": 10.98,
+      "health": {
+        "wave1_logged": false,
+        "card_free_before_pool_mib": 17360,
+        "vpool_min_mib": 196,
+        "vpool_end_mib": 196,
+        "arena_initial_mib": 16610,
+        "arena_min_mib": 16610,
+        "arena_end_mib": 16610,
+        "arena_shrunk": false,
+        "experts_loaded": "10496/10496",
+        "experts_min": 10496,
+        "persistent_layers": "39/40",
+        "output_soa": 1,
+        "evict_count": 0,
+        "expert_drop_detected": false,
+        "zero_evict_gate_pass": true,
+        "highlights": [
+          "strata-poly: qwen4: Split-2/2 draft head 80512/248320 rows (src type 14, 88.5 MiB; target output.weight untouched)",
+          "strata-poly: Arch 5A/5C repacked 13 K-quant/IQ4_XS (output.soa=1) + 360 Q8_0 Dual-Plane SoA matrices (0 B padding, <=32 MiB transient scratch)",
+          "strata-poly: VRAM pool: 17104 MiB claimed for the run (the card had 17360 MiB free; margin left outside it 256 MiB, of the card's free VRAM; the most the model can use: 17320 MiB)",
+          "strata-poly: iq3_soa repack: 40 gu_layers, 41 d_layers, persistent_layers=39/40 (3906.1 ms, scratch=18.0 MiB, load_peak_vram=21.25 GiB, post_load_vram=21.21 GiB, persistent=1, det=1)",
+          "strata-poly: loaded in 10.9 s; 10496 of 10496 routed experts in VRAM (16.2 GiB), 22 CPU threads",
+          "strata-poly: VRAM pressure guard: dxgi=0/0 MiB cuda_free=237 MiB -> arena=16610 MiB vpool=474 MiB released=20 MiB",
+          "strata-poly: the expert cache 10496 -> 10496 experts (16.22 GiB) for the VRAM free now, 257 MiB left",
+          "strata-poly: Prefill Turbo sm_75 CUBLAS_COMPUTE_16F enabled (STRATA_PF_F16ACC_SM75=1, min_n=256, 0 B extra VRAM)",
+          "strata-poly: VRAM pressure guard: dxgi=0/0 MiB cuda_free=140 MiB -> arena=16610 MiB vpool=238 MiB released=116 MiB",
+          "strata-poly: the expert cache 10496 -> 10496 experts (16.22 GiB) for the VRAM free now, 256 MiB left",
+          "strata-poly: VRAM pressure guard: dxgi=0/0 MiB cuda_free=214 MiB -> arena=16610 MiB vpool=196 MiB released=42 MiB",
+          "strata-poly: the expert cache 10496 -> 10496 experts (16.22 GiB) for the VRAM free now, 256 MiB left"
+        ]
+      },
+      "borrow_log": "strata-poly: Wave 4 zero-VRAM prefill cold-KV borrow active (124.1 MiB idle gu_..mqx_ -> 119460 rows / 29865 blocks vs 40960 perm rows, 0 B extra VRAM)"
+    }
+  ]
+}

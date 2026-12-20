@@ -1,0 +1,47 @@
+{
+  "timestamp": "2026-12-20 09:01:35",
+  "bin": "/home/qingxuan/models-qwen4/research/build-v07-q4km/strata-poly",
+  "http_health": {
+    "status": "ok",
+    "max_context": 131072,
+    "model": "qwen4-gsq-q4ks-single",
+    "images": true,
+    "api_key": true,
+    "image_generation": false,
+    "api_monitor": false,
+    "loaded": true,
+    "service": "strata"
+  },
+  "part3_iq": {
+    "passed": 2,
+    "total": 2,
+    "vram_vision_before_mib": 21769,
+    "vram_vision_after_mib": 21741,
+    "items": [
+      {
+        "id": "Q01_L1_EASY_ARITH",
+        "level": "L1-Easy",
+        "passed": true,
+        "wall_s": 1.45,
+        "completion_tokens": 362,
+        "reasoning_chars": 121,
+        "finish": "stop",
+        "rep8": "0.000/0.000",
+        "detail": "matched=108",
+        "preview": "## 解题过程\\n\\n**设未知量**\\n\\n设鸡有 $x$ 只，兔有 $y$ 只。\\n\\n**列方程**\\n\\n头的总数：\\n$$x + y = 60$$\\n\\n腿的总数（鸡 2 条腿，兔 4 条腿）：\\n$$2x + 4y = 168$$\\n\\n**求解**\\n\\n由第一式得 $y = 60 - x$，代入第二式：\\n\\n$$2x + 4(60 - x) = 168$$\\n$$2x + 240 - 4x = 168$$\\n$$-2x = -72$$\\n$$x = 36$$\\n"
+      },
+      {
+        "id": "Q10_MM_GPU_VISION",
+        "level": "Multimodal",
+        "passed": true,
+        "wall_s": 0.91,
+        "completion_tokens": 144,
+        "reasoning_chars": 136,
+        "finish": "stop",
+        "rep8": "0.000/0.000",
+        "detail": "colors=True/True/True shapes=True/True/True | vram=21769->21741(-28MiB)",
+        "preview": "这张白底图片中包含三个几何图形：\\n\\n1. **左上角**：一个**绿色的圆形**。\\n2. **右上角**：一个**红色的正方形**。\\n3. **下方中央**：一个**蓝色的三角形**（底边水平朝下，顶点朝上）。\\n\\n三个图形均为实心填充，背景为纯白色。"
+      }
+    ]
+  }
+}
