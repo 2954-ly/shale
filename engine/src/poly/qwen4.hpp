@@ -364,6 +364,8 @@ private:
     bool gr_deferred_moe_det_ = false;
     std::atomic<bool> ple_warm_stop_{false};
     std::thread ple_warmer_;
+    bool ple_locked_ = false;
+    size_t ple_lock_bytes_ = 0;
     int prev_b6_rows_ = -1;
 
     // Image rotary axes
