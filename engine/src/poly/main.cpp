@@ -2515,6 +2515,7 @@ void usage() {
     std::fprintf(stderr,
                  "usage: strata-poly --model FILE.gguf (--serve | --tokens ID,ID,... [--max-new N])\n"
                  "  --ple-gguf FILE        mount an external GGUF zero-copy (e.g. per_layer_token_embd.weight shard)\n"
+                 "  --ple-lock             preload and lock the PLE table in RAM until unload\n"
                  "  --max-context N        tokens the attention caches hold (default 8192)\n"
                  "  --threads N            CPU threads for the experts that are not in VRAM (default: 70%% of the usable\n"
                  "                         CPUs; all of them in a container with a CPU quota)\n"
@@ -2755,6 +2756,7 @@ int main(int argc, char** argv) {
         };
         if (a == "--model") o.model = val();
         else if (a == "--ple-gguf") o.ple_gguf = val();
+        else if (a == "--ple-lock") o.ple_lock = true;
         else if (a == "--serve") want_serve = true;
 #if defined(STRATA_GPU_METAL)
         else if (a == "--metal-optimize") o.metal_optimize = true;

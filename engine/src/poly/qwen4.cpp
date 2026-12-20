@@ -34,6 +34,7 @@ void q4_draft_head_split22_pick_lse(const void* split22_head, const float* x, vo
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -2247,30 +2248,81 @@ void Qwen4::start_ple_warmer() {
     const size_t pending_cold = pending_cold_expert_ram_bytes();
     // Only warm once load() has finished sizing VRAM/RAM experts and only when the host comfortably
     // holds the entire PLE table alongside pending cold routed experts plus >= 4 GiB headroom.
-    if (!should_warm_ple_table(avail, total, pending_cold)) return;
-    ple_warm_stop_.store(false, std::memory_order_relaxed);
+    if (!should_warm_ple_table(avail, total, pending_cold)) {
+        if (opt_.ple_lock)
+            std::fprintf(stderr, "strata-poly: --ple-lock requested but only %.1f GiB is available for a %.1f GiB PLE table; keeping the unlocked mmap\n",
+                         (double) avail / double(1ull << 30), (double) total / double(1ull << 30));
+        return;
+    }
     const uint8_t* base = ple_table_;
-    ple_warmer_ = std::thread([this, base, total] {
-        constexpr size_t kChunk = size_t(4) << 20;
-        volatile uint8_t sink = 0;
-        for (size_t off = 0; off < total; off += kChunk) {
-            if (ple_warm_stop_.load(std::memory_order_relaxed)) break;
-            const size_t len = std::min(kChunk, total - off);
+    auto warm = [base, total] {
+        constexpr uintptr_t kChunk = size_t(4) << 20;
+        const uintptr_t begin = (uintptr_t) base;
+        const uintptr_t end = begin + total;
+        const uintptr_t pieces = (end - begin + kChunk - 1) / kChunk;
+        const unsigned threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+        std::atomic<uintptr_t> next{0};
+        auto touch = [&] {
+            volatile uint8_t sink = 0;
+            for (;;) {
+                const uintptr_t piece = next.fetch_add(1, std::memory_order_relaxed);
+                if (piece >= pieces) break;
+                const uintptr_t at = begin + piece * kChunk;
+                const size_t len = (size_t) std::min<uintptr_t>(kChunk, end - at);
 #if defined(__linux__)
-            const uintptr_t a = (uintptr_t) (base + off) & ~uintptr_t(4095);
-            const uintptr_t b = (uintptr_t) (base + off + len);
-            if (b > a) (void) madvise((void*) a, b - a, MADV_WILLNEED);
+                const uintptr_t a = at & ~uintptr_t(4095);
+                const uintptr_t b = at + len;
+                if (b > a) (void) madvise((void*) a, (size_t) (b - a), MADV_WILLNEED);
 #endif
-            for (size_t i = 0; i < len; i += 4096) sink ^= base[off + i];
-        }
-        (void) sink;
-    });
+                for (size_t i = 0; i < len; i += 4096) sink ^= base[piece * kChunk + i];
+            }
+            (void) sink;
+        };
+        std::vector<std::thread> pool;
+        for (unsigned t = 1; t < threads; ++t) pool.emplace_back(touch);
+        touch();
+        for (auto& t : pool) t.join();
+    };
+    if (!opt_.ple_lock) {
+        ple_warm_stop_.store(false, std::memory_order_relaxed);
+        ple_warmer_ = std::thread([this, warm] { warm(); });
+        return;
+    }
+    // Production profile: finish the warmup before the engine can answer, then pin the table until unload.
+    warm();
+#if defined(__linux__)
+    const uintptr_t page = 4096;
+    const uintptr_t a0 = (uintptr_t) base & ~(page - 1);
+    const uintptr_t a1 = ((uintptr_t) base + total + page - 1) & ~(page - 1);
+    if (::mlock((void*) a0, (size_t) (a1 - a0)) == 0) {
+        ple_locked_ = true;
+        ple_lock_bytes_ = (size_t) (a1 - a0);
+        std::fprintf(stderr, "strata-poly: PLE table preloaded and locked in RAM: %.1f GiB (released on unload)\n",
+                     (double) ple_lock_bytes_ / double(1ull << 30));
+    } else {
+        std::fprintf(stderr, "strata-poly: PLE table preloaded but mlock failed (%s); keeping it hot in the page cache without a lock\n",
+                     std::strerror(errno));
+    }
+#else
+    std::fprintf(stderr, "strata-poly: PLE table preloaded; this platform has no mlock, keeping it hot in the page cache\n");
+#endif
 #endif
 }
 
 void Qwen4::stop_ple_warmer() {
     ple_warm_stop_.store(true, std::memory_order_relaxed);
     if (ple_warmer_.joinable()) ple_warmer_.join();
+#if defined(__linux__)
+    if (ple_locked_ && ple_lock_bytes_ > 0) {
+        const uintptr_t page = 4096;
+        const uintptr_t a0 = (uintptr_t) ple_table_ & ~(page - 1);
+        (void) ::munlock((void*) a0, ple_lock_bytes_);
+        std::fprintf(stderr, "strata-poly: PLE table unlocked: %.1f GiB returned to the OS\n",
+                     (double) ple_lock_bytes_ / double(1ull << 30));
+        ple_locked_ = false;
+        ple_lock_bytes_ = 0;
+    }
+#endif
 }
 
 bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n) {

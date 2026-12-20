@@ -2818,6 +2818,9 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         (void) 0;
         e0->tp_peer_ = std::move(e1);
         ck(cudaSetDevice(dev0), "tp2 restore dev0");
+        // The TP=2 fast path bypasses Engine::load()'s generic on_loaded() call.
+        // Run post-load hooks explicitly so PLE residency/lock and cold-budget warmup apply.
+        e0->on_loaded();
         std::fprintf(stderr,
                      "strata-poly: Shale v0.8 TP=2 active (GPU %d + GPU %d, NVLink P2P, wire=%s): "
                      "GPU0 %d/%d experts (%.1f GiB), GPU1 %d/%d experts (%.1f GiB)\n",

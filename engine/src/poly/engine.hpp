@@ -73,6 +73,7 @@ struct Options {
 #endif
     std::string model;
     std::string ple_gguf;         ///< optional external GGUF holding extra tensors (e.g. per_layer_token_embd.weight) mounted zero-copy (--ple-gguf)
+    bool ple_lock = false;        ///< preload and lock the PLE table in RAM until unload (--ple-lock)
     int max_context = 8192;
     int threads = 0;              ///< 0: the CPUs this process may use
     int vram_reserve_mib = -1;    ///< left free after the expert cache is filled; below 0: by the card's size
