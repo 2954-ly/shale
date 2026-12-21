@@ -956,6 +956,30 @@ static bool try_gemv_rows_bf16_sm75(const uint16_t* w1, const uint16_t* w2, cons
     const int n_tot = n_out1 + n_out2;
     if ((poly_bf16_gemv_v06_mask() & 1) != 0 && n_in >= 1024) {
         const bool align16 = ((((uintptr_t) w1 | (uintptr_t) w2) & 15u) == 0u);
+        // STRATA_DENSE_V3_BF16_U4: route mid-size BF16 GEMV (rows 2..8, 16B-aligned weights, n_tot 97..2048)
+        // to the 4-output-row uint4 kernel with split-K (4x weight reuse across x rows, 128-bit loads) instead of the
+        // serial non-split-K rows kernel / 2-row sk kernel. Bitmask: 1=routers(97..320), 2=indexer(321..768), 4=kv-like(769..2048),
+        // 8=narrow GEMVs (n_tot<=96, e.g. ssm_beta_alpha [2048,64]: only 16 CTAs at K_WARPS=4 -> use u4_4r<8>, 256T/CTA).
+        // 0/unset = stock.
+        static const int dense_v3_bf16_u4 = [] {
+            const char* v = std::getenv("STRATA_DENSE_V3_BF16_U4");
+            if (v && v[0] != '\0') return std::atoi(v);
+            return 0;
+        }();
+        if (dense_v3_bf16_u4 != 0 && align16 && rows >= 2) {
+            const bool u4_router  = (dense_v3_bf16_u4 & 1) && n_tot > 96 && n_tot <= 320;
+            const bool u4_indexer = (dense_v3_bf16_u4 & 2) && n_tot > 320 && n_tot <= 768;
+            const bool u4_kv      = (dense_v3_bf16_u4 & 4) && n_tot > 768 && n_tot <= 2048;
+            const bool u4_narrow  = (dense_v3_bf16_u4 & 8) && n_tot <= 96;
+            if (u4_narrow) {
+                launch_gemv_bf16_v06_u4_4r<8>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows, s);
+                return true;
+            }
+            if (u4_router || u4_indexer || u4_kv) {
+                launch_gemv_bf16_v06_u4_4r<4>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows, s);
+                return true;
+            }
+        }
         // SHALE_V08_TP2_PHASE3_STEP3A: Route 256x2048 routers to 128-bit 4-row u4_4r<8> (64 CTAs x 256T, 4x x-reuse!) & wide shapes to HMMA
         // SHALE_V08_TP2_PHASE3_STEP3B: default 0 (Step 3A A/B winner)
         static const int bf16_v08_on = [] {
@@ -2137,6 +2161,38 @@ __global__ void store_q8_at_kernel(const float* __restrict__ x, int8_t* __restri
     }
 }
 
+// Shale v3 (decode latency family, env STRATA_STOREQ8_KV_FUSE=1): store_q8_at_kernel for the k and the v cache of
+// a step pair in one launch.  blockIdx.y selects the cache (0 = k, 1 = v); the two launches attn_rows() makes per
+// pair (k then v) are two ~2.7 us launch-floor kernels, so merging them removes one launch per pair.
+__global__ void store_q8_kv_at_kernel(const float* __restrict__ xk, int8_t* __restrict__ kcodes,
+                                     half* __restrict__ kscales, const float* __restrict__ xv,
+                                     int8_t* __restrict__ vcodes, half* __restrict__ vscales,
+                                     int n, int rows, int nb, const long long* __restrict__ at, int ring,
+                                     size_t rs) {
+    const int gb = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gb >= nb * rows) return;
+    const int trow = gb / nb, blk = gb % nb;
+    const long long row = ring > 0 ? (*at + trow) % ring : *at + trow;
+    const bool is_v = blockIdx.y != 0;
+    const float* x = is_v ? xv : xk;
+    int8_t* codes = is_v ? vcodes : kcodes;
+    half* scales = is_v ? vscales : kscales;
+    const float* xr = x + (size_t) trow * n + blk * 32;
+    float amax = 0.f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(xr[j]));
+    const float d = amax / 127.0f;
+    const float id = d > 0.f ? 1.0f / d : 0.0f;
+    scales[(size_t) row * (rs / 32) + blk] = __float2half(d);
+    int8_t* cr = codes + (size_t) row * rs + blk * 32;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        float q = rintf(xr[j] * id);
+        q = fminf(fmaxf(q, -127.0f), 127.0f);
+        cr[j] = (int8_t) q;
+    }
+}
+
 // How many cache rows token `tok` of a call from position pos attends to: every row up to its own while it is
 // dense, then its list.
 __host__ __device__ inline int dsa_keys(int tok, long long pos, int dense_rows, int top_rows, int kpool) {
@@ -2819,6 +2875,73 @@ __global__ void head_norm_rope_kernel(const float* __restrict__ x, int x_stride,
             (void) yarn;
             yr[i] = i < half ? x0 * cosf(theta) - x1 * sinf(theta) : x0 * sinf(theta) + x1 * cosf(theta);
         }
+    }
+}
+
+// Shale v3 (decode latency family, env STRATA_HEADNORM_FUSE=1): head_norm_rope_kernel for every q head, k head and
+// indexer-q head of a decode step in ONE launch.  attn_rows() otherwise pays 3-5 separate launches per QSA layer
+// (indexer q for all rows; q and k per pair of rows), and every one of them sits at the ~2.5-3 us launch floor on
+// this rig; one launch of n_rows*(n_head + n_kv + idx_heads) CTAs over 68 SMs does the same work in one wave.
+// Block layout: [0, n_rows*n_head) q heads (row r = b / n_head, head = b % n_head), then n_rows*n_kv k heads, then
+// n_rows*idx_heads indexer-q heads (only when idx_raw != nullptr).  Text rows only: the position a row turns by is
+// at[2*r + 1] (== at[2*r] without images), which is what head_norm_rope_rows() and the pair calls read.  The body
+// is head_norm_rope_kernel<false>'s arithmetic line for line, so results are bit-identical.
+__global__ void head_norm_rope_qk_idx_kernel(const float* __restrict__ qg, const float* __restrict__ kraw,
+                                             const float* __restrict__ idx_raw,
+                                             const float* __restrict__ wq, const float* __restrict__ wk,
+                                             const float* __restrict__ widx,
+                                             float* __restrict__ q, float* __restrict__ k, float* __restrict__ idx_q,
+                                             int head_dim, int idx_dim, int n_head, int n_kv, int idx_heads,
+                                             int n_rot, float theta_scale, float eps, int n_rows,
+                                             const long long* __restrict__ at) {
+    __shared__ float part[8];
+    const int b = (int) blockIdx.x;
+    const int nq = n_rows * n_head;
+    const int nk = n_rows * n_kv;
+    const float* xr;
+    float* yr;
+    const float* w;
+    int dim, r;
+    if (b < nq) {
+        r = b / n_head;
+        const int h = b - r * n_head;
+        xr = qg + ((size_t) r * n_head + h) * (size_t) (2 * head_dim);
+        yr = q + ((size_t) r * n_head + h) * (size_t) head_dim;
+        w = wq;
+        dim = head_dim;
+    } else if (b < nq + nk) {
+        const int t = b - nq;
+        r = t / n_kv;
+        const int h = t - r * n_kv;
+        xr = kraw + ((size_t) r * n_kv + h) * (size_t) head_dim;
+        yr = k + ((size_t) r * n_kv + h) * (size_t) head_dim;
+        w = wk;
+        dim = head_dim;
+    } else {
+        const int t = b - nq - nk;
+        r = t / idx_heads;
+        const int h = t - r * idx_heads;
+        xr = idx_raw + ((size_t) r * idx_heads + h) * (size_t) idx_dim;
+        yr = idx_q + ((size_t) r * idx_heads + h) * (size_t) idx_dim;
+        w = widx;
+        dim = idx_dim;
+    }
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) ss += xr[i] * xr[i];
+    ss = block_sum(ss, part);
+    const float scale = 1.0f / sqrtf(ss / float(dim) + eps);
+    const long long own = at[2 * r + 1];
+    const int half = n_rot / 2;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        if (i >= n_rot) {
+            yr[i] = w ? xr[i] * scale * w[i] : xr[i] * scale;
+            continue;
+        }
+        const int j = i < half ? i : i - half;
+        const float turn = float(own) * powf(theta_scale, float(j));
+        const float x0 = w ? xr[j] * scale * w[j] : xr[j] * scale;
+        const float x1 = w ? xr[j + half] * scale * w[j + half] : xr[j + half] * scale;
+        yr[i] = i < half ? x0 * cosf(turn) - x1 * sinf(turn) : x0 * sinf(turn) + x1 * cosf(turn);
     }
 }
 
@@ -5361,6 +5484,19 @@ void store_q8_at(const float* x, int8_t* codes, uint16_t* scales, int n, const l
                                                                rs ? rs : (size_t) n);
 }
 
+// Shale v3 (env STRATA_STOREQ8_KV_FUSE=1): one launch for the k and the v cache of a step pair (see
+// store_q8_kv_at_kernel).  Same arguments and the same bytes as two store_q8_at() calls.
+void store_q8_kv_at(const float* xk, int8_t* kcodes, uint16_t* kscales, const float* xv, int8_t* vcodes,
+                    uint16_t* vscales, int n, const long long* at, int rows, int ring, void* stream, size_t rs) {
+    if ((n & 31) != 0 || (rs & 31) != 0)
+        throw std::invalid_argument("store_q8_kv_at: n or rs is not a multiple of 32");
+    const int nb = n >> 5;
+    const size_t all = (size_t) nb * rows;
+    if (!all) return;
+    store_q8_kv_at_kernel<<<dim3(grid(all, 256), 2), 256, 0, cs(stream)>>>(
+        xk, kcodes, (half*) kscales, xv, vcodes, (half*) vscales, n, rows, nb, at, ring, rs ? rs : (size_t) n);
+}
+
 void store_q8_uva_ring(const float* x, int8_t* codes, uint16_t* scales, int8_t* h_codes, uint16_t* h_scales,
                        int n, int64_t pos, const long long* at, int rows, int ring, void* stream,
                        size_t rs, size_t h_rs) {
@@ -6790,6 +6926,20 @@ void head_norm_rope_rows(const float* x, int x_stride, const float* w, float* y,
                          float theta_scale, int rows, float eps, void* stream, int sections, const long long* turns) {
     head_norm_rope_kernel<false><<<rows * heads, dim >= 256 ? 256 : 128, 0, cs(stream)>>>(
         x, x_stride, w, y, dim, heads, n_rot, theta_scale, nullptr, 0LL, eps, nullptr, sections, turns, 2, RopeYarn{});
+}
+
+// Shale v3 (env STRATA_HEADNORM_FUSE=1): one launch for the q, k and (when idx_raw != nullptr) indexer-q
+// RMSNorm+RoPE of every row of a step (see head_norm_rope_qk_idx_kernel).  Text rows only; bit-identical to the
+// head_norm_rope()/head_norm_rope_rows() calls it replaces.
+void head_norm_rope_qk_idx(const float* qg, const float* kraw, const float* idx_raw, const float* wq,
+                           const float* wk, const float* widx, float* q, float* k, float* idx_q,
+                           int head_dim, int idx_dim, int n_head, int n_kv, int idx_heads, int n_rot,
+                           float theta_scale, float eps, int n_rows, const long long* at, void* stream) {
+    const int blocks = n_rows * (n_head + n_kv + (idx_raw ? idx_heads : 0));
+    if (blocks <= 0) return;
+    head_norm_rope_qk_idx_kernel<<<blocks, 256, 0, cs(stream)>>>(
+        qg, kraw, idx_raw, wq, wk, widx, q, k, idx_q, head_dim, idx_dim, n_head, n_kv, idx_heads, n_rot,
+        theta_scale, eps, n_rows, at);
 }
 
 void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int64_t pos, int rows, float* score,

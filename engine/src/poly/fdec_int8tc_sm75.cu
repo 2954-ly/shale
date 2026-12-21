@@ -1360,6 +1360,39 @@ bool launch_dense_dim(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
     }
 }
 
+// Shale v3 (decode latency family, env-gated) -- sparse-QSA Split-KV occupancy tuning.
+// Frozen default (every env unset/0) returns -1 and the caller keeps the v2.1 expression byte-for-byte: at 4-way
+// decode (rows=2, kv_heads=2) it launches n_splits=16 -> grid (16,2,2) = 64 CTAs on 68 SMs (1 CTA/SM, 4 warps/SM,
+// 3 BK=64 iterations per CTA).  Each iteration is a chain of dependent scattered loads (K 8x uint4, K scales 4x,
+// V 8x, V scales 4x per thread) and the kernel holds 139 registers at __launch_bounds__(128), so the phase is
+// latency-bound, not bandwidth-bound: ~2-4 MB of selected K/V rows are read per call in 41.2 us (~51-110 GB/s).
+// STRATA_FDEC_TARGET_CTAS=136 picks n_splits so n_splits*kv_heads*rows fills 2 CTAs/SM (rows=2 -> 34 splits ->
+// 64 keys/CTA -> 1 iteration, grid 136; rows=1 -> 68 splits; rows=4 -> 17 splits), raising resident warps per SM
+// from 4 to 8 and cutting each CTA's dependent-load chain.  STRATA_FDEC_SPLITS=<n> forces an exact split count.
+// STRATA_FDEC_MIN_KEYS=<k> bounds splits by sel_cap/k so tiny selections do not over-split (0 disables; ignored
+// when STRATA_FDEC_SPLITS is given).  The result is always clamped to max_splits_mem (workspace budget) and 256,
+// and empty splits are already handled by the kernel/reduce (r_begin>=r_end -> -inf, reduce skips -inf).
+static int fdec_v3_sparse_splits(int kv_heads, int rows, int sel_cap, int max_splits_mem) {
+    static const int env_splits = [] {
+        const char* v = std::getenv("STRATA_FDEC_SPLITS");
+        return v != nullptr ? std::atoi(v) : 0;
+    }();
+    static const int env_target = [] {
+        const char* v = std::getenv("STRATA_FDEC_TARGET_CTAS");
+        return v != nullptr ? std::atoi(v) : 0;
+    }();
+    static const int env_minkeys = [] {
+        const char* v = std::getenv("STRATA_FDEC_MIN_KEYS");
+        return v != nullptr ? std::atoi(v) : 32;
+    }();
+    if (env_splits <= 0 && env_target <= 0) return -1;
+    const int denom = std::max(1, kv_heads * rows);
+    int n = env_splits > 0 ? env_splits : std::max(1, (env_target > 0 ? env_target : 136) / denom);
+    if (env_splits <= 0 && env_minkeys > 0) n = std::min(n, std::max(1, sel_cap / env_minkeys));
+    n = std::max(1, std::min(n, std::max(1, max_splits_mem)));
+    return std::min(n, 256);
+}
+
 template <int D, bool RK4V4 = false>
 bool launch_sparse_dim(const float* q, Kvq8 kq8, Kvq8 vq8,
                        const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
@@ -1381,7 +1414,10 @@ bool launch_sparse_dim(const float* q, Kvq8 kq8, Kvq8 vq8,
     const int target_ctas = 136;
     const int denom = std::max(1, kv_heads * rows);
     const int max_by_cap = std::max(1, sel_cap / 128);  // >= 2 BK=64 iterations per CTA
-    const int n_splits = std::max(1, std::min({max_splits_mem, std::max(4, target_ctas / denom), max_by_cap, 16}));
+    const int v3_splits = fdec_v3_sparse_splits(kv_heads, rows, sel_cap, max_splits_mem);
+    const int n_splits = v3_splits > 0
+                             ? v3_splits
+                             : std::max(1, std::min({max_splits_mem, std::max(4, target_ctas / denom), max_by_cap, 16}));
     const float scale_log2e = RK4V4 ? (scale * kLog2E * kRk4KScale) : (scale * kLog2E);
 
     const bool hybrid_uva = (kq8.h_codes && kq8.h_scales && vq8.h_codes && vq8.h_scales &&

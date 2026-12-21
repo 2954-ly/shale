@@ -4304,11 +4304,37 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
     }
 }
 
+// Shale v3 (env-gated) decode latency-family kernels, defined in poly/kernels.cu.  Declared here rather than in
+// include/strata/poly/kernels.hpp so this experiment patch only rebuilds qwen4.cpp and kernels.cu (53 files include
+// that header).  Both are bit-identical replacements for existing launches; see the kernels' comments.
+void head_norm_rope_qk_idx(const float* qg, const float* kraw, const float* idx_raw, const float* wq,
+                           const float* wk, const float* widx, float* q, float* k, float* idx_q,
+                           int head_dim, int idx_dim, int n_head, int n_kv, int idx_heads, int n_rot,
+                           float theta_scale, float eps, int n_rows, const long long* at, void* stream);
+void store_q8_kv_at(const float* xk, int8_t* kcodes, uint16_t* kscales, const float* xv, int8_t* vcodes,
+                    uint16_t* vscales, int n, const long long* at, int rows, int ring, void* stream, size_t rs);
+
 void Qwen4::attn_rows(Block& B, int il, int n, bool store_only) {
     const long long* at = at_;
     const bool q8 = opt_.kv_format == KvFmt::kQ8_0;
     const bool q4 = opt_.kv_format == KvFmt::kQ4_0;
     const bool rk4 = is_rk4v4();
+    // Shale v3: env-gated decode latency-family fusions.  Unset/0 keeps the v2.1 launches untouched.
+    //   STRATA_HEADNORM_FUSE=1    one head_norm_rope launch for the q, k and indexer-q heads of the step
+    //   STRATA_STOREQ8_KV_FUSE=1  one store_q8_at launch for the k and the v cache of a step pair
+    static const bool headnorm_fuse_on = [] {
+        const char* v = std::getenv("STRATA_HEADNORM_FUSE");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    static const bool storeq8_kv_fuse_on = [] {
+        const char* v = std::getenv("STRATA_STOREQ8_KV_FUSE");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    // Text rows only: at[2*r] == at[2*r+1] without images (the fused kernel turns by at[2*r+1]); rk4 needs the
+    // per-pair fwht after the q norm, and store_only skips qg_ entirely, so both keep the legacy path.
+    const bool hn_fuse = headnorm_fuse_on && !store_only && !rk4 && at != nullptr && images_.empty() &&
+                         head_dim_ == 256 && idx_dim_ == 128 && n_rot_ > 0 && n_rot_ <= idx_dim_ &&
+                         n >= 1 && n <= 8 && B.idx_block > 0;
     const bool codes = q8 || q4;
     const int ring = kv_ring();
     const size_t kv = (size_t) n_kv_ * head_dim_, hq = (size_t) n_head_ * head_dim_;
@@ -4413,8 +4439,9 @@ void Qwen4::attn_rows(Block& B, int il, int n, bool store_only) {
         }
         if (any_sparse) {
 #if !defined(STRATA_GPU_METAL)
-            head_norm_rope_rows(idx_qraw_, idx_dim_, fp(B.idx_q_norm), idx_q_, idx_dim_, idx_heads_, n_rot_,
-                                theta_scale_, n, rms_eps_, st_, sections_, at + 1);
+            if (!hn_fuse)
+                head_norm_rope_rows(idx_qraw_, idx_dim_, fp(B.idx_q_norm), idx_q_, idx_dim_, idx_heads_, n_rot_,
+                                    theta_scale_, n, rms_eps_, st_, sections_, at + 1);
 #else
             for (int i = 0, m; i < n; i += m) {
                 m = i + 1 < n && rows_of_[i + 1].seq == rows_of_[i].seq ? 2 : 1;
@@ -4424,6 +4451,13 @@ void Qwen4::attn_rows(Block& B, int il, int n, bool store_only) {
             }
 #endif
         }
+    }
+    // Shale v3: one launch for the q / k / indexer-q norms of every row of the step (replaces the indexer rows call
+    // above and the per-pair q and k calls below; both are skipped when hn_fuse).
+    if (hn_fuse) {
+        head_norm_rope_qk_idx(qg_, kraw_, any_sparse ? idx_qraw_ : nullptr, fp(B.q_norm), fp(B.k_norm),
+                              fp(B.idx_q_norm), q_, k_, idx_q_, head_dim_, idx_dim_, n_head_, n_kv_, idx_heads_,
+                              n_rot_, theta_scale_, rms_eps_, n, at, st_);
     }
 
     // ---- Batched sparse QSA (decode) ---------------------------------------------------------------------
@@ -4441,8 +4475,16 @@ void Qwen4::attn_rows(Block& B, int il, int n, bool store_only) {
         const char* v = std::getenv("STRATA_QSA_BATCH");
         return v != nullptr ? (int) std::strtol(v, nullptr, 10) : 15;
     }();
+    // Shale v3 (env STRATA_QSA_TOPK_BATCH=1, default off): re-enable one batched top-k launch per step (grid = rows,
+    // one CTA per row) instead of one launch per pair, moving the per-pair attention after it.  The v2.1 default
+    // keeps the per-pair path (qsa_batch_topk = false) exactly.
+    static const bool qsa_topk_batch_on = [] {
+        const char* v = std::getenv("STRATA_QSA_TOPK_BATCH");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
     bool qsa_all_sparse = !store_only && ring == 0 && B.idx_block > 0 && n >= 2 && n <= 8 && !topk_ws_on &&
-                          qsa_dec_score_ != nullptr && (qsa_batch_mask & 1) != 0;
+                          !rk4 && !score_f16_ && at != nullptr && qsa_dec_score_ != nullptr &&
+                          (qsa_batch_mask & 1) != 0;
     int qsa_M = 0;
     if (qsa_all_sparse) {
         for (int i = 0, m; i < n; i += m) {
@@ -4456,14 +4498,14 @@ void Qwen4::attn_rows(Block& B, int il, int n, bool store_only) {
                 qsa_all_sparse = false;
                 break;
             }
-            const int mb = (int) (std::min<int64_t>(r.pos + m, (int64_t) opt_.max_context) / B.idx_block);
+            // Room bound, the same value the per-pair loop below uses as max_blocks: safe under recorded step
+            // graphs (the graph key holds room_key(at[i]+1) per row), and the largest room is max_context, so
+            // mb <= 65536 blocks at idx_block=4, inside qsa_dec_score_'s 8 * ((max_context+8)/min_ratio+8).
+            const int mb = sized / B.idx_block;
             if (mb > qsa_M) qsa_M = mb;
         }
     }
-    // v2 merge: upstream per-row QSA top-k path is active; our batched top-k is disabled for now.
-    const bool qsa_batch_topk = false;
-    (void) qsa_all_sparse;
-    (void) qsa_M;
+    const bool qsa_batch_topk = qsa_topk_batch_on && qsa_all_sparse;
     (void) topk_ws_on;
 
     for (int i = 0, m; i < n; i += m) {
@@ -4471,12 +4513,15 @@ void Qwen4::attn_rows(Block& B, int il, int n, bool store_only) {
         const long long* ai = at + 2 * i;
         m = i + 1 < n && rows_of_[i + 1].seq == r.seq ? 2 : 1;
         if (!store_only) {
-            head_norm_rope(qg_ + 2 * (size_t) i * hq, 2 * head_dim_, fp(B.q_norm), q_ + (size_t) i * hq, head_dim_,
-                           n_head_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
+            if (!hn_fuse)
+                head_norm_rope(qg_ + 2 * (size_t) i * hq, 2 * head_dim_, fp(B.q_norm), q_ + (size_t) i * hq,
+                               head_dim_, n_head_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr,
+                               sections_, ai + 1);
             if (rk4) q_fwht256_inplace(q_ + (size_t) i * hq, m, n_head_, st_);
         }
-        head_norm_rope(kraw_ + (size_t) i * kv, head_dim_, fp(B.k_norm), k_ + (size_t) i * kv, head_dim_,
-                       n_kv_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
+        if (!hn_fuse)
+            head_norm_rope(kraw_ + (size_t) i * kv, head_dim_, fp(B.k_norm), k_ + (size_t) i * kv, head_dim_,
+                           n_kv_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
         if (ring > 0) {
             store_ring(B, r.pos, m, k_ + (size_t) i * kv, v_ + (size_t) i * kv);
             if (store_only) continue;
@@ -4507,8 +4552,16 @@ void Qwen4::attn_rows(Block& B, int il, int n, bool store_only) {
         } else if (q8) {
             kq = {(int8_t*) seq_buf(r.seq, B.k_codes), (uint16_t*) seq_buf(r.seq, B.k_scales), kv_rs_};
             vq = {(int8_t*) seq_buf(r.seq, B.v_codes), (uint16_t*) seq_buf(r.seq, B.v_scales), kv_rs_};
-            store_q8_at(k_ + (size_t) i * kv, (int8_t*) kq.codes, (uint16_t*) kq.scales, (int) kv, ai, m, 0, st_, kv_rs_);
-            store_q8_at(v_ + (size_t) i * kv, (int8_t*) vq.codes, (uint16_t*) vq.scales, (int) kv, ai, m, 0, st_, kv_rs_);
+            if (storeq8_kv_fuse_on) {
+                store_q8_kv_at(k_ + (size_t) i * kv, (int8_t*) kq.codes, (uint16_t*) kq.scales,
+                               v_ + (size_t) i * kv, (int8_t*) vq.codes, (uint16_t*) vq.scales,
+                               (int) kv, ai, m, 0, st_, kv_rs_);
+            } else {
+                store_q8_at(k_ + (size_t) i * kv, (int8_t*) kq.codes, (uint16_t*) kq.scales, (int) kv, ai, m, 0,
+                            st_, kv_rs_);
+                store_q8_at(v_ + (size_t) i * kv, (int8_t*) vq.codes, (uint16_t*) vq.scales, (int) kv, ai, m, 0,
+                            st_, kv_rs_);
+            }
         } else {
             kc = (uint16_t*) seq_buf(r.seq, B.keys);
             vc = (uint16_t*) seq_buf(r.seq, B.vals);
@@ -4543,6 +4596,23 @@ void Qwen4::attn_rows(Block& B, int il, int n, bool store_only) {
             }
             const void* pool = seq_buf(r.seq, B.idx_pool);
             const uint16_t* pool_s = idx_pool_i8_ ? static_cast<const uint16_t*>(seq_buf(r.seq, B.idx_pool_s)) : nullptr;
+            // Shale v3 batched top-k: score this pair into its rows of the uniform-stride qsa_dec_score_ buffer
+            // (rows i..i+m-1 at stride qsa_M) and leave the top-k and the attention to the single pass after the
+            // loop.  Same kernels, same arguments as the per-pair score calls below except the destination.
+            if (qsa_batch_topk) {
+                float* dst = qsa_dec_score_ + (size_t) i * (size_t) qsa_M;
+                if (idx_pool_i8_) {
+                    q4_qsa_score_i8(idx_q_ + (size_t) i * iq, static_cast<const int8_t*>(pool), pool_s,
+                                    dst, qsa_M, max_blocks, idx_heads_, idx_dim_, B.idx_block, r.pos, m, st_, ai);
+                } else if (idx_pool_f16_) {
+                    q4_qsa_score_f16(idx_q_ + (size_t) i * iq, (const uint16_t*) pool, dst, qsa_M, max_blocks,
+                                     idx_heads_, idx_dim_, B.idx_block, r.pos, m, st_, ai);
+                } else {
+                    q4_qsa_score(idx_q_ + (size_t) i * iq, (const float*) pool, dst, qsa_M, max_blocks,
+                                 idx_heads_, idx_dim_, B.idx_block, r.pos, m, st_, ai);
+                }
+                continue;
+            }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
             if (score_f16_) {
                 auto* sc16 = reinterpret_cast<uint16_t*>(score_);
