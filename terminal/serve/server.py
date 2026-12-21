@@ -4410,11 +4410,59 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if isinstance(pin_mib, int) and not isinstance(pin_mib, bool) and pin_mib > 0 and "--pin-cache-mib" not in args:
             args += ["--pin-cache-mib", str(pin_mib)]
         args += poly_basinkv_args(cfg, args)
+    args = conversation_cache_default_args(args, cfg, exe or cfg.get("exe"))
     args = conversation_cache_min_tokens_args(args, exe or cfg.get("exe"))
     return draft_costs_args(cfg, learned_profile_args(cfg, args), exe or cfg.get("exe"))
 
 
 CONVERSATION_CACHE_MIN_TOKENS_DEFAULT = 1024
+CONVERSATION_CACHE_DEFAULT_MIB = 8192  # 8 GiB, matching Strata's CONVERSATION_CACHE_GB = 8
+
+
+def conversation_cache_default_args(args: list[str], cfg: dict, exe: str | None = None) -> list[str]:
+    """Align with Strata's default: enable conversation cache by default (8 GiB) for CUDA engines.
+    
+    Strata enables conversation cache by default (inkling_family.CONVERSATION_CACHE_DEFAULT_ON = True, 
+    CONVERSATION_CACHE_GB = 8). This function adds the same default to Shale's strata-poly engine.
+    
+    The conversation cache trades a small amount of RAM for significant prefill time savings when 
+    conversations switch back and forth. In most use cases, this trade is worthwhile.
+    
+    Config key "conversation_cache_mib" overrides the default; 0 turns it off. An option already in 
+    the arguments (the person's own) wins. Only applied to CUDA backend and when the engine binary 
+    supports the flag."""
+    # Respect user's explicit choice
+    if "--conversation-cache-mib" in args:
+        return args
+    
+    # Only for CUDA backend (matching Strata's behavior)
+    backend = cfg.get("backend")
+    if backend and backend not in ("cuda", None):
+        return args
+    
+    # Check config override
+    mib = cfg.get("conversation_cache_mib")
+    if mib is None:
+        # Use default
+        mib = CONVERSATION_CACHE_DEFAULT_MIB
+    elif isinstance(mib, bool) or not isinstance(mib, (int, float)) or mib < 0:
+        return args
+    elif mib == 0:
+        # Explicitly disabled
+        return args
+    
+    # Check if engine binary supports the flag
+    if not exe:
+        return args
+    try:
+        with open(str(exe), "rb") as f:
+            known = b"--conversation-cache-mib" in f.read()
+    except (OSError, TypeError):
+        known = False
+    if not known:
+        return args
+    
+    return [*args, "--conversation-cache-mib", str(int(mib))]
 
 
 def conversation_cache_min_tokens_args(args: list[str], exe: str | None = None) -> list[str]:
