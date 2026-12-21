@@ -2598,6 +2598,24 @@ class OutputParser:
         inline code (`_in_code`)."""
         return not self.fence and not self.line.strip() and self.ticks % 2 == 0 and not self._in_indented_block()
 
+    def _inline_open(self, p: int):
+        """#10174 (recover): the `<tool_call>` at self.buf[p] stands in the middle of a line of the reasoning, and may still be the model's call: it is written
+        right behind its prose or behind a closed tag (`...in the tests:<tool_call>`, `<actokens>19</actokens><tool_call>`: a model that drops the line
+        break before its call), or after whitespace that follows a sentence's end (`.`, `:`, `!`, `?`).  Outside a code fence, inline code and an indented block, and the call's
+        own `<function=` must follow (a tag the prose only names is no call).  The other gates are the call's: a declared tool, closing tags,
+        nothing but whitespace or more calls after it, a natural stop (see `pending` and `finish`).  "A call mentioned in a sentence" (`I could run <tool_call>`: a word, then a
+        space) stays reasoning text.  -> True; False; None while what follows the tag has not arrived."""
+        snap = self._snap()
+        self._track(self.buf[:p])
+        line, in_code = self.line, self._in_code()
+        self._restore(snap)
+        if in_code or not line.strip():
+            return False
+        if line[-1:].isspace() and line.rstrip()[-1:] not in (".", ":", "!", "?"):
+            return False
+        kind = self._follower(self.buf[p + len(CALL_START):].lstrip())
+        return None if kind == "wait" else kind == "call"
+
     def _in_indented_block(self) -> bool:
         """#4703: the current line is part of an indented code block: four spaces or a tab, after a blank line or another such line."""
         return (self._prev_blank or self._indented) and self.line.startswith(("    ", "\t"))
@@ -2626,6 +2644,17 @@ class OutputParser:
         head = self.line + self.buf[:i]
         before = self.buf[i - 1] if i else self.line[-1:]
         after = self.buf[i + len(THINK_END):]
+        if self.schemas and after and before in ('"', "'", "`"):
+            # PR #10195: a call glued to the tag (`...code;` + tag + `<tool_call>` + `<function=`) is the real end of the thinking, not a quote of the tag:
+            # the span before it is closed, and the model went on to its call.  A partial opener is held until the next characters show whether it is one.
+            if after.startswith(CALL_START):
+                kind = self._follower(after[len(CALL_START):].lstrip())
+                if kind == "wait":
+                    return None
+                if kind == "call":
+                    return False
+            elif CALL_START.startswith(after):
+                return None
         # EMPTY-0229 (ported from Strata upstream): three or more backticks right before the tag are a code
         # fence the model closed (a draft block in the thinking, then `</think>` glued to its fence, then the
         # answer: GSQ-RCO-IQ3_XXS writes "```</think>```python ..." in about a quarter of the turns), not an
@@ -3163,7 +3192,45 @@ class OutputParser:
                         out.append(Event("reasoning", self._track(raw)))
                     self.buf = body[end + drop:]
                     self.state, self.rbare = "reasoning", False
-                elif think >= 0:                     # the thinking ended inside it: it never was a call
+                elif think >= 0:
+                    # The thinking ended inside the call markup.  Usually that means it never was a call (the model
+                    # was quoting the format in its reasoning).  But Qwen4 also closes its thinking in the middle of
+                    # a call it wrote in the reasoning: the parameters, then `</think>`, then the call's closing tags
+                    # (`</parameter>`, `</function>`, `</tool_call>`).  With that tag taken out, the body is the call
+                    # the model wrote, so the call goes out and the thinking ends at the tag.
+                    rest = body[:think] + body[think + len(THINK_END):]
+                    end2, drop2 = call_end(rest, hold=False), len(CALL_END)
+                    f2 = function_end(rest)
+                    if f2 >= 0 and (end2 < 0 or f2 < end2) and (_NEXT_WRAPPED_CALL_RE.match(rest[f2:].lstrip())
+                                                                or (self._final and not rest[f2:].strip())):
+                        end2, drop2 = f2, 0
+                    if self.rbare:
+                        end2, drop2 = f2, 0
+                    if end2 >= 0:
+                        call2 = None
+                        try:
+                            name = rest[:end2].strip()[len("<function="):].split(">", 1)[0].strip()
+                            name = self.aliases.get(name, name)
+                            if self._callable(name):
+                                call2 = parse_tool_call(rest[:end2], self.schemas.get(name), self.notes, recover=self.recover)
+                                call2.name = name
+                        except ValueError:
+                            pass
+                        if call2 is not None:
+                            out += self._release(False)
+                            out.append(Event("tool_call", call=call2))
+                            self.buf = rest[end2 + drop2:]
+                            self._reset_scan()
+                            self._reset_track()
+                            self.state, self.rbare, self.lead, self.after_think = "content", False, True, True
+                            continue
+                    elif not self._final and len(body) <= RCALL_MAX:
+                        tail = body[think + len(THINK_END):].lstrip()
+                        head = body[:think]
+                        if (not tail or any(p.startswith(tail) or tail.startswith(p)
+                                           for p in (PARAM_END, FUNC_END, CALL_END, PARAM_START, FUNC_START))
+                                or head.rfind(PARAM_START) > head.rfind(PARAM_END)):
+                            return out                     # held: the call's closing tags may still be coming
                     out += self._release(False)
                     out.append(Event("reasoning", self._track(self.buf[:lead + think])))
                     self.buf = body[think:]
@@ -3221,9 +3288,14 @@ class OutputParser:
                     self.state, self.rbare = "rcall", True
                     continue
                 if tool >= 0 and (i < 0 or tool < i):
+                    inline = False
+                    if self.recover and not self._ok_at(tool):
+                        inline = self._inline_open(tool)      # #10174: a call written right behind prose, on the same line
+                        if inline is None:
+                            return out                        # held, prose and tag, until its `<function=` has arrived
                     if tool:
                         out.append(Event("reasoning", self._track(self.buf[:tool])))
-                    if self._opener_ok():
+                    if inline or self._opener_ok():
                         self.buf = self.buf[tool:]
                         self.state = "rcall"
                     else:                            # mid-sentence, in a fence or in inline code: a quote
