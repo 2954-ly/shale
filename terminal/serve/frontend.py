@@ -3192,7 +3192,45 @@ class OutputParser:
                         out.append(Event("reasoning", self._track(raw)))
                     self.buf = body[end + drop:]
                     self.state, self.rbare = "reasoning", False
-                elif think >= 0:                     # the thinking ended inside it: it never was a call
+                elif think >= 0:
+                    # The thinking ended inside the call markup.  Usually that means it never was a call (the model
+                    # was quoting the format in its reasoning).  But Qwen4 also closes its thinking in the middle of
+                    # a call it wrote in the reasoning: the parameters, then `</think>`, then the call's closing tags
+                    # (`</parameter>`, `</function>`, `</tool_call>`).  With that tag taken out, the body is the call
+                    # the model wrote, so the call goes out and the thinking ends at the tag.
+                    rest = body[:think] + body[think + len(THINK_END):]
+                    end2, drop2 = call_end(rest, hold=False), len(CALL_END)
+                    f2 = function_end(rest)
+                    if f2 >= 0 and (end2 < 0 or f2 < end2) and (_NEXT_WRAPPED_CALL_RE.match(rest[f2:].lstrip())
+                                                                or (self._final and not rest[f2:].strip())):
+                        end2, drop2 = f2, 0
+                    if self.rbare:
+                        end2, drop2 = f2, 0
+                    if end2 >= 0:
+                        call2 = None
+                        try:
+                            name = rest[:end2].strip()[len("<function="):].split(">", 1)[0].strip()
+                            name = self.aliases.get(name, name)
+                            if self._callable(name):
+                                call2 = parse_tool_call(rest[:end2], self.schemas.get(name), self.notes, recover=self.recover)
+                                call2.name = name
+                        except ValueError:
+                            pass
+                        if call2 is not None:
+                            out += self._release(False)
+                            out.append(Event("tool_call", call=call2))
+                            self.buf = rest[end2 + drop2:]
+                            self._reset_scan()
+                            self._reset_track()
+                            self.state, self.rbare, self.lead, self.after_think = "content", False, True, True
+                            continue
+                    elif not self._final and len(body) <= RCALL_MAX:
+                        tail = body[think + len(THINK_END):].lstrip()
+                        head = body[:think]
+                        if (not tail or any(p.startswith(tail) or tail.startswith(p)
+                                           for p in (PARAM_END, FUNC_END, CALL_END, PARAM_START, FUNC_START))
+                                or head.rfind(PARAM_START) > head.rfind(PARAM_END)):
+                            return out                     # held: the call's closing tags may still be coming
                     out += self._release(False)
                     out.append(Event("reasoning", self._track(self.buf[:lead + think])))
                     self.buf = body[think:]

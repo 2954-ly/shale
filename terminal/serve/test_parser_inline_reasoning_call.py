@@ -183,5 +183,57 @@ class Answer(unittest.TestCase):
             self.assertEqual(kind(ev, "content"), "Now:", step)
 
 
+class ThinkingEndedInsideTheCall(Feeds):
+    """The model closes its thinking in the middle of a call it wrote in the reasoning: the parameters, then
+    `</think>`, then the call's closing tags.  The call is whole with that tag taken out, so the call goes out and
+    the thinking ends at the tag (the leftover closing tags are not the answer).  Qwen4 wrote it (the observed turn:
+    reasoning ending in the call markup, answer = `</parameter> </function> </tool_call>`, no tool_calls)."""
+
+    CALL = Variants.CALL
+    PROSE = "Reading it now:\n"
+    WANT = ("read", {"path": "a.py"})
+
+    def check(self, text, want=(WANT,), reasoning=PROSE, content=""):
+        norm = [(n, {k: (v.strip() if isinstance(v, str) else v) for k, v in a.items()}) for n, a in want]
+        for where, ev, p in self.each(text):
+            self.assertEqual([(n, {k: (v.strip() if isinstance(v, str) else v) for k, v in a.items()})
+                              for n, a in calls(ev)], norm, (where, text))
+            self.assertEqual(kind(ev, "reasoning"), reasoning, (where, text))
+            self.assertEqual(kind(ev, "content"), content, (where, text))
+
+    def test_the_thinking_closed_after_the_last_parameter(self):
+        self.check(self.PROSE + self.CALL.replace('<parameter=path>\na.py\n</parameter>',
+                                                  '<parameter=path>\na.py\n</think>\n</parameter>'))
+
+    def test_the_thinking_closed_between_parameters(self):
+        call = '<tool_call>\n<function=read>\n</think>\n<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call>'
+        self.check(self.PROSE + call)
+
+    def test_the_thinking_closed_after_a_parameter_opener(self):
+        call = '<tool_call>\n<function=read>\n<parameter=path>\n</think>\na.py\n</parameter>\n</function>\n</tool_call>'
+        self.check(self.PROSE + call)
+
+    def test_the_thinking_closed_after_the_function(self):
+        call = '<tool_call>\n<function=read>\n<parameter=path>\na.py\n</parameter>\n</function>\n</think>\n</tool_call>'
+        self.check(self.PROSE + call)
+
+    def test_an_inline_call_after_prose(self):
+        self.check("Reading it now:" + self.CALL.replace('<parameter=path>\na.py\n</parameter>',
+                                                           '<parameter=path>\na.py\n</think>\n</parameter>'),
+                   reasoning="Reading it now:")
+
+    def test_the_answer_after_the_call_is_content(self):
+        self.check(self.PROSE + self.CALL.replace('<parameter=path>\na.py\n</parameter>',
+                                                  '<parameter=path>\na.py\n</think>\n</parameter>') + "\n\nHere is the answer.",
+                   content="Here is the answer.")
+
+    def test_the_thinking_closed_inside_a_token_of_an_undeclared_tool_stays_reasoning(self):
+        call = self.CALL.replace("read", "unknown_tool").replace('<parameter=path>\na.py\n</parameter>',
+                                                                   '<parameter=path>\na.py\n</think>\n</parameter>')
+        cut = call.find("</think>")
+        self.check(self.PROSE + call, want=(), reasoning=self.PROSE + call[:cut],
+                   content=call[cut:].replace("</think>\n", ""))
+
+
 if __name__ == "__main__":
     unittest.main()
