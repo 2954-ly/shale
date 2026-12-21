@@ -1421,6 +1421,9 @@ protected:
     void* ev_pass_[2] = {nullptr, nullptr};         ///< one lane's pass D2H is done
     float* h_r_lane_[2] = {nullptr, nullptr};       ///< pinned; each lane's step input rows (overlapping launches)
     long long* h_at_lane_[2] = {nullptr, nullptr};  ///< pinned; each lane's step input positions
+    float* h_r_last_ = nullptr;       ///< pinned; the last card's pipeline step input rows: the shared h_r_ is what a
+                                      ///< draft's copies read asynchronously, so the step's staging has its own
+    long long* h_at_last_ = nullptr;  ///< pinned; the last card's pipeline step input positions, with h_r_last_
     double lane_t0_ms_[2] = {0.0, 0.0};             ///< step_launch()'s clock (STRATA_POLY_STEP_TIME)
     double lane_launch_ms_[2] = {0.0, 0.0};
     int lane_R_[2] = {0, 0};

@@ -5714,6 +5714,10 @@ void Engine::alloc() {
                                            "pinned memory");
         h_at_lane_[lane] = (long long*) hmalloc((size_t) most_step * 2 * sizeof(long long), "pinned memory");
     }
+    // the last card's pipeline step stages into its own pinned rows: step_last_launch() fills them while the other
+    // group's draft copies may still be reading h_r_/h_at_ (which draft_rows_of() protects with ev_hr_)
+    h_r_last_ = (float*) hmalloc((size_t) most_step * (size_t) streams() * n_embd_ * sizeof(float), "pinned memory");
+    h_at_last_ = (long long*) hmalloc((size_t) most_step * 2 * sizeof(long long), "pinned memory");
     h_rl_ = (float*) hmalloc(n * n_expert_ * sizeof(float), "pinned memory");
     // the doorbell's input and answer (bells()): the card writes h_x_ and reads h_cpu_ while the host works on them
     h_x_ = (float*) hmalloc(n * n_embd_ * sizeof(float), "pinned memory", bells());
@@ -11979,9 +11983,26 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row;
     const float scale = embed_scale();
     // a lane's card0 launch reads the lane's own pinned input rows: the host fills the next lane's while this one's
-    // copies are still queued behind the other lane's kernels
-    float* const h_r_in = lane >= 0 ? h_r_lane_[lane & 1] : h_r_;
-    long long* const h_at_in = lane >= 0 ? h_at_lane_[lane & 1] : h_at_;
+    // copies are still queued behind the other lane's kernels.  The last card's pipeline step (last_lane) stages
+    // into its own rows too: the shared h_r_/h_at_ are what a draft's asynchronous copies may still be reading
+    // when step_last_launch() runs right behind pipe_draft_enq() (draft_rows_of() only waits ev_hr_ before its own
+    // next use), and writing them under those copies put the draft's rows at the other group's positions.
+    float* const h_r_in = lane >= 0 ? h_r_lane_[lane & 1] : (last_lane >= 0 ? h_r_last_ : h_r_);
+    long long* const h_at_in = lane >= 0 ? h_at_lane_[lane & 1] : (last_lane >= 0 ? h_at_last_ : h_at_);
+    {   // STRATA_STAGE_DIAG: count the rounds where the draft's copies are still pending at this point (the old
+        // staging would have overwritten their rows in flight)
+        static const bool stage_diag = std::getenv("STRATA_STAGE_DIAG") != nullptr;
+        if (stage_diag && lane < 0 && last_lane >= 0 && ev_hr_) {
+            static int n_race = 0, n_stage = 0;
+            ++n_stage;
+            const bool not_ready = cudaEventQuery((cudaEvent_t) ev_hr_) == cudaErrorNotReady;
+            if (not_ready) ++n_race;
+            if (not_ready && n_race <= 20)
+                std::fprintf(stderr, "STAGE_RACE lane=%d R=%d n_race=%d n_stage=%d\n", last_lane, R, n_race, n_stage);
+            else if (n_stage % 1000 == 0)
+                std::fprintf(stderr, "STAGE_DIAG staging=%d pending=%d\n", n_stage, n_race);
+        }
+    }
     if (pass_) std::memcpy(h_r_in, pass_, (size_t) R * r_row * sizeof(float));   // a later card
     for (int i = 0; i < R; ++i) {
         use(rseq[(size_t) i]);
