@@ -4959,7 +4959,7 @@ void Engine::load(const Options& o) {
     if (opt_.window == 0) opt_.window = recurrent_floats() == 0 || snaps_spread() ? 8 : 4;
     opt_.window = std::min({opt_.window, opt_.prompt_batch, opt_.max_context});
     load_block_drafter();
-    if (!own_blocks()) build_draft_vocab_head();   // --draft-vocab-file: MTP's compact head, before the expert cache
+    if (!own_blocks() && output_.p != nullptr) build_draft_vocab_head();   // --draft-vocab-file: MTP's compact head, before the expert cache
     // A model that guesses its own block runs every layer for it, so on one card.  Off unless STRATA_BLOCK_GUESS=1:
     // a call of a few tokens costs about as much more as it has tokens, each with experts of its own, and the block is
     // one more such call a round.  With every expert on an RTX PRO 6000 Clover wrote 157 tokens/s after a 30K prompt
