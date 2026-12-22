@@ -1271,6 +1271,10 @@ struct Slot {
     Sampling s;
     std::mt19937_64 rng{std::random_device{}()};
     std::vector<int32_t> held;      // what its sequence has read: the prompt and the tokens fed since
+    std::vector<uint8_t> base_state; // the recurrent state at the end of its prompt: a prompt that comes back to the
+                                     // slot (the thinking budget's wrap) is taken up there when its tokens no longer
+                                     // start the slot's sequence (from_slot())
+    int64_t base_pos = -1;          // and where that is: the prompt's length
     std::vector<float> first;       // a prompt read ahead (BCO), all of it: the logits its first token is picked from
     Clock::time_point t0;
 };
@@ -2184,16 +2188,39 @@ int serve(Session& ss) {
             while (n < a.size() && n < ids.size() && a[n] == ids[n]) ++n;
             return n;
         };
-        size_t best = slots.size(), most = common(ss.kept.seq());
+        const size_t most = common(ss.kept.seq());
+        const size_t state_bytes = engine.state_bytes();
+        size_t best = slots.size();
+        int64_t at = 0;
+        bool base = false;
         for (size_t b = 0; b < slots.size(); ++b) {
             const std::vector<int32_t>& h = slots[b].held;
-            if (!h.empty() && h.size() < ids.size() && common(h) == h.size() && h.size() > most) best = b, most = h.size();
+            if (h.empty()) continue;
+            const int64_t c = (int64_t) common(h);
+            if (c == 0) continue;
+            // Its sequence is a prefix of this prompt: go on from its end.
+            if (h.size() < ids.size() && c == (int64_t) h.size()) {
+                if (c > at) best = b, at = c, base = false;
+                continue;
+            }
+            // Its sequence ran past this prompt: tokens generated before the server's stop reached it (the
+            // thinking budget's wrap, a guard's retry).  The prompt's end state still takes this prompt up where
+            // the prompt itself ended, when the prompt starts the slot's sequence all the way to there.
+            if (slots[b].base_pos > 0 && c >= slots[b].base_pos && (int64_t) h.size() >= slots[b].base_pos &&
+                slots[b].base_state.size() == state_bytes && slots[b].base_pos > at) {
+                best = b, at = slots[b].base_pos, base = true;
+            }
         }
-        if (best == slots.size()) return;
+        if (best == slots.size() || at <= (int64_t) most) return;
         engine.bind(0);
         ss.kept.leave();
         engine.copy_seq((int) best + 1, 0);
-        ss.kept.adopt(slots[best].held);
+        if (base) {
+            engine.load_state(slots[best].base_state.data(), at);
+            ss.kept.adopt(std::vector<int32_t>(slots[best].held.begin(), slots[best].held.begin() + at));
+        } else {
+            ss.kept.adopt(slots[best].held);
+        }
     };
     // Between two pieces of a prompt read (Session::generate()): BSTOPs that came meanwhile, a BYIELD <slot> that
     // stops the read there to wait in that slot (YIELDED <slot> <tokens read>), and the slots' tokens for half the
@@ -2857,6 +2884,19 @@ int serve(Session& ss) {
                 sl.s = s;
                 if (s.seed != 0) sl.rng.seed(s.seed + 1);
                 sl.t0 = Clock::now();
+                // The state at the prompt's end, for a request that comes back to the slot's prompt: the slot's
+                // sequence then starts with the prompt too, and from_slot() takes it up from here.
+                try {
+                    sl.base_state.resize(engine.state_bytes());
+                    engine.bind(admit + 1);
+                    engine.save_state(sl.base_state.data());
+                    engine.bind(0);
+                    sl.base_pos = n;
+                } catch (const std::exception& e) {
+                    sl.base_state.clear();
+                    sl.base_pos = -1;
+                    engine.bind(0);
+                }
             }
             std::printf("BADM %d %d\n", admit, goes_on ? 1 : 0);
             std::fflush(stdout);
