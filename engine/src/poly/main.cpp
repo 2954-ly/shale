@@ -88,6 +88,18 @@ constexpr int kCopyMatch = 8;
 // and this many calls while none does, as Strata's engine reads its chunks.
 constexpr int kPiece = 8;
 
+// Prefill priority (user 2026-12-22): while a prompt is being read, the batch slots do not write; the read runs
+// at its own rate (pieces of kPiece calls even when slots write) and the slots resume as soon as it is done.
+// STRATA_READ_DECODE_WINDOW=w > 0 restores the old behaviour: write for w of each piece's time and read a
+// single call per piece while slots write.
+static double read_decode_window() {
+    static const double v = [] {
+        const char* e = std::getenv("STRATA_READ_DECODE_WINDOW");
+        return e && *e ? std::atof(e) : 0.0;
+    }();
+    return v;
+}
+
 // After a BCOK the BGENs of the prompts it names come one after the other, each as soon as the server has the last
 // one's BADM: the slots wait this long for the next one before they write a step.  16 clients of Qwen3.6 at 12 GB
 // had a step of 35-50 ms between each two of them.
@@ -2212,17 +2224,20 @@ int serve(Session& ss) {
             gives_to = to;
             return false;
         }
-        const double piece_ms = ms_since(piece_t0);
-        const Clock::time_point t0 = Clock::now();
-        while (writing() && ms_since(t0) < 0.5 * piece_ms) {
-            if (!step()) {
-                failed = true;
-                throw std::runtime_error("a batch step failed");
+        const double dec_window = read_decode_window();
+        if (dec_window > 0.0) {
+            const double piece_ms = ms_since(piece_t0);
+            const Clock::time_point t0 = Clock::now();
+            while (writing() && ms_since(t0) < dec_window * piece_ms) {
+                if (!step()) {
+                    failed = true;
+                    throw std::runtime_error("a batch step failed");
+                }
+                ss.maybe_shrink_host_ram(false);
             }
-            ss.maybe_shrink_host_ram(false);
         }
         ss.maybe_shrink_host_ram(false);
-        ss.piece_calls = writing() ? 1 : kPiece;
+        ss.piece_calls = (dec_window > 0.0 && writing()) ? 1 : kPiece;
         piece_t0 = Clock::now();
         return true;
     };
@@ -2750,7 +2765,7 @@ int serve(Session& ss) {
                 engine.bind(0);
                 ids_n = n;
                 text = pictures.at.empty();
-                ss.piece_calls = writing() ? 1 : kPiece;
+                ss.piece_calls = (read_decode_window() > 0.0 && writing()) ? 1 : kPiece;
                 piece_t0 = Clock::now();
                 const int had = engine.cached_experts();
                 if (engine.mind_vram())
