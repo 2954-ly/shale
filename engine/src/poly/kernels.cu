@@ -4908,6 +4908,133 @@ gdn_state_seqs_wide_kernel(const float* __restrict__ qkv, const float* __restric
         for (int kk = 0; kk < PER; ++kk) colp[cc][lane + kk * WARP] = c[cc][kk];
 }
 
+// q3-opt stage 2 (gdn-stage2.md): the sequences' step with its norm (gdn_norm_kernel) and gates (gdn_gates_kernel)
+// done in the state's own blocks: one launch where the step spent three, and no q/k or gate round trip through
+// memory.  A block is a value head's 64 columns of one sequence as in gdn_state_seqs_wide_kernel; it also norms its
+// key head's q and k in shared memory (the same sums: a warp 32 lanes, then part[0..dim/32-1] in order) and its
+// value head's decay and share (gdn_gates_kernel's expressions on alpha, beta, dt and a).  The state, snap and
+// output bits are the wide kernel's.  The caller's qkv, alpha and beta are left as they came in: gdn_step_seqs'
+// callers (qwen4.cpp, qwen35.cpp) read none of the three after the step.  dim is a multiple of 64; rows at most 2.
+template <int PER, int COL = 4>
+__global__ void __launch_bounds__(512)
+gdn_state_seqs_wide_norm_kernel(const float* __restrict__ qkv, const float* __restrict__ alpha,
+                                const float* __restrict__ beta, const float* __restrict__ dt,
+                                const float* __restrict__ a, const SeqStates seqs, float* __restrict__ out, int dim,
+                                int n_head, int k_heads, float norm_eps) {
+    __shared__ float qn[2][256], kn[2][256], pq[2][8], pk[2][8], gdec[2], gshr[2];
+    const int k = blockIdx.y;
+    const int warps = int(blockDim.x / WARP);
+    const int per_head = dim / (warps * COL);
+    const int h = blockIdx.x / per_head, hk = h % k_heads;
+    const int base = (blockIdx.x % per_head) * (warps * COL) + int(threadIdx.x / WARP) * COL;
+    const int lane = threadIdx.x & (WARP - 1);
+    const int t = int(threadIdx.x);
+    const int nw = dim / WARP;
+    const int R = seqs.rows[k];
+    const size_t row0 = size_t(seqs.first[k]);
+    const size_t keys = size_t(dim) * k_heads, d_inner = size_t(dim) * n_head, row_n = 2 * keys + d_inner;
+    const float* qkv0 = qkv + row0 * row_n;
+    float* out0 = out + row0 * d_inner;
+    const size_t hm = size_t(h) * dim;
+    float* colp[COL];
+    float c[COL][PER];
+    // The norm's warps (threads < dim) ask for their q and k first, the first idle threads the gates, and only then
+    // the column reads go out: the barrier waits on two (four) loads a thread, not behind the state's bytes, and the
+    // columns are in flight while the norm reduces.  Two barriers later the state's warps read both from shared.
+    float qv0 = 0.0f, kv0 = 0.0f, qv1 = 0.0f, kv1 = 0.0f;
+    if (t < dim) {
+        qv0 = qkv0[size_t(hk) * dim + t];
+        kv0 = qkv0[keys + size_t(hk) * dim + t];
+        if (R > 1) {
+            const float* x1 = qkv0 + row_n;
+            qv1 = x1[size_t(hk) * dim + t];
+            kv1 = x1[keys + size_t(hk) * dim + t];
+        }
+    } else if (t < dim + R) {
+        const int r = t - dim, at = int(row0 + size_t(r)) * n_head + h;
+        const float g = alpha[at] + dt[h];
+        gdec[r] = expf((g > 20.0f ? g : logf(1.0f + expf(g))) * a[h]);
+        gshr[r] = sigmoid(beta[at]);
+    }
+#pragma unroll
+    for (int cc = 0; cc < COL; ++cc) {
+        colp[cc] = seqs.state[k] + (hm + base + cc) * dim;
+#pragma unroll
+        for (int kk = 0; kk < PER; ++kk) c[cc][kk] = colp[cc][lane + kk * WARP];
+    }
+    if (t < dim) {
+        float sq = warp_sum(qv0 * qv0), sk = warp_sum(kv0 * kv0);
+        if (lane == 0) { pq[0][t >> 5] = sq; pk[0][t >> 5] = sk; }
+        if (R > 1) {
+            sq = warp_sum(qv1 * qv1); sk = warp_sum(kv1 * kv1);
+            if (lane == 0) { pq[1][t >> 5] = sq; pk[1][t >> 5] = sk; }
+        }
+    }
+    __syncthreads();
+    const float q_scale = 1.0f / sqrtf(float(dim));
+    if (t < dim) {
+        float qs = 0.0f, ks = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) { if (w < nw) { qs += pq[0][w]; ks += pk[0][w]; } }
+        qn[0][t] = qv0 / sqrtf(qs + norm_eps) * q_scale;
+        kn[0][t] = kv0 / sqrtf(ks + norm_eps);
+        if (R > 1) {
+            qs = 0.0f; ks = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) { if (w < nw) { qs += pq[1][w]; ks += pk[1][w]; } }
+            qn[1][t] = qv1 / sqrtf(qs + norm_eps) * q_scale;
+            kn[1][t] = kv1 / sqrtf(ks + norm_eps);
+        }
+    }
+    __syncthreads();
+    float qa[PER], ka[PER], va[COL];
+    for (int row = 0; row < R; ++row) {
+        const float* x = qkv0 + size_t(row) * row_n;
+#pragma unroll
+        for (int k2 = 0; k2 < PER; ++k2) {
+            qa[k2] = qn[row][lane + k2 * WARP];
+            ka[k2] = kn[row][lane + k2 * WARP];
+        }
+#pragma unroll
+        for (int cc = 0; cc < COL; ++cc) va[cc] = x[2 * keys + hm + base + cc];
+        const float dc = gdec[row], sh = gshr[row];
+        float* m[COL];
+#pragma unroll
+        for (int cc = 0; cc < COL; ++cc) {
+            m[cc] = snap_of(seqs.snap[k], 0, seqs.snap[k] ? 1u : 0u, row);
+            if (m[cc]) m[cc] += (hm + base + cc) * dim;
+        }
+#pragma unroll
+        for (int cc = 0; cc < COL; ++cc) {
+            const int j = base + cc;
+            float sk = 0.0f;
+#pragma unroll
+            for (int k2 = 0; k2 < PER; ++k2) sk = __fmaf_rn(__fmul_rn(dc, c[cc][k2]), ka[k2], sk);
+            sk = warp_sum(sk);
+            const float d = __fmul_rn(__fsub_rn(va[cc], sk), sh);
+            float o = 0.0f;
+#pragma unroll
+            for (int k2 = 0; k2 < PER; ++k2) {
+                const int i = lane + k2 * WARP;
+                const float n = __fmaf_rn(dc, c[cc][k2], __fmul_rn(ka[k2], d));
+                c[cc][k2] = n;
+#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
+                if (m[cc]) __stcs(m[cc] + i, n);
+#else
+                if (m[cc]) m[cc][i] = n;
+#endif
+                o = __fmaf_rn(n, qa[k2], o);
+            }
+            o = warp_sum(o);
+            if (lane == 0) out0[size_t(row) * d_inner + hm + j] = o;
+        }
+    }
+#pragma unroll
+    for (int cc = 0; cc < COL; ++cc)
+#pragma unroll
+        for (int kk = 0; kk < PER; ++kk) colp[cc][lane + kk * WARP] = c[cc][kk];
+}
+
 // One block a token and value head: the output's norm, its weights and the gate.
 // When QUANT_I8M == true (requires dim % 32 == 0), fuses 0-ULP planar i8m quantization directly into out_i8m
 // (matching gemm_iq_i8_quantize / i8m_quantize4_kernel bit-for-bit) and optionally skips dead FP32 writeback.
@@ -8409,6 +8536,16 @@ void conv4_silu_seqs(const float* x, const SeqStates& seqs, const float* w, floa
     conv4_silu_seqs_kernel<<<dim3(grid(channels, 256), seqs.n), 256, 0, cs(stream)>>>(x, seqs, w, out, channels);
 }
 
+// q3-opt stage 2: the sequences' step with its norm and gates in the state's blocks; STRATA_GDN_SEQS_FUSE=0
+// restores the three launches.  The state's and the output's bits are the same either way (gdn-stage2.md).
+static bool gdn_seqs_fuse_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_GDN_SEQS_FUSE");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
+
 template <bool SIGMOID>
 static void gdn_step_seqs_impl(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
                                const SeqStates& seqs, const float* z, const float* o_norm, float* out, int dim,
@@ -8417,6 +8554,19 @@ static void gdn_step_seqs_impl(float* qkv, float* alpha, float* beta, const floa
     if (seqs.n < 1 || seqs.n > SeqStates::kMax) throw std::invalid_argument("gdn_step_seqs: 1 to 32 sequences");
     const size_t row_n = (2 * size_t(k_heads) + n_head) * dim;
     const int gates = rows * n_head, columns = std::min(dim, 1024 / WARP);
+    // q3-opt stage 2: one launch for the norm, the gates and the state when the wide kernel's split fits and no
+    // sequence has more than two rows (Qwen4's and Qwen3.5's step()); else the three launches as before.
+    bool fuse = gdn_seqs_fuse_on() && dim >= 64 && dim % 64 == 0;
+    for (int k = 0; fuse && k < seqs.n; ++k) if (seqs.rows[k] > 2) fuse = false;
+    if (fuse) {
+        const dim3 blocks(unsigned(n_head * (dim / 64)), unsigned(seqs.n));
+        switch (dim / WARP) {
+        case 2: gdn_state_seqs_wide_norm_kernel<2><<<blocks, 512, 0, cs(stream)>>>(qkv, alpha, beta, dt, a, seqs, out, dim, n_head, k_heads, norm_eps); break;
+        case 4: gdn_state_seqs_wide_norm_kernel<4><<<blocks, 512, 0, cs(stream)>>>(qkv, alpha, beta, dt, a, seqs, out, dim, n_head, k_heads, norm_eps); break;
+        case 6: gdn_state_seqs_wide_norm_kernel<6><<<blocks, 512, 0, cs(stream)>>>(qkv, alpha, beta, dt, a, seqs, out, dim, n_head, k_heads, norm_eps); break;
+        case 8: gdn_state_seqs_wide_norm_kernel<8><<<blocks, 512, 0, cs(stream)>>>(qkv, alpha, beta, dt, a, seqs, out, dim, n_head, k_heads, norm_eps); break;
+        }
+    } else {
     gdn_norm_kernel<<<rows * k_heads, dim, 0, cs(stream)>>>(qkv, dim, k_heads, row_n, norm_eps);
     gdn_gates_kernel<<<grid(gates, 256), 256, 0, cs(stream)>>>(alpha, beta, dt, a, n_head, gates);
     // 4 columns a warp, 16 warps a block (64 columns) when a head is a multiple of 64 values: same bits, a third of
@@ -8439,6 +8589,7 @@ static void gdn_step_seqs_impl(float* qkv, float* alpha, float* beta, const floa
         case 8: gdn_state_seqs_kernel<8><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
         default: gdn_state_seqs_kernel<0><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads);
         }
+    }
     }
     gdn_out_kernel<SIGMOID><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
 }
