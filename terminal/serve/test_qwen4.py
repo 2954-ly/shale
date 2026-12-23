@@ -128,7 +128,10 @@ class Qwen4TemplateAndTokenizer(unittest.TestCase):
             "supports_system_role": True,
             "supports_parallel_tool_calls": True,
             "supports_preserve_reasoning": True,
+            "reasoning_effort_levels": ["low", "high", "xhigh"],
         })
+        # Qwen3.8 takes high and xhigh as the same level; aliases collapse to the highest one.
+        self.assertEqual(self.q38_tpl.caps["reasoning_effort_levels"], ["low", "medium", "xhigh"])
 
     def test_compact_think_and_tool_role_rendering(self):
         svc = Service(MockEngine(self.tok, "ok", max_context=8192), self.tok, self.tpl, model_name="qwen4-35b-a3b")

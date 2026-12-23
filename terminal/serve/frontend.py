@@ -149,9 +149,40 @@ class ChatTemplate:
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 
-    def _detect_caps(self) -> dict[str, bool]:
+    def _detect_reasoning_effort_levels(self) -> list[str]:
+        """The reasoning_effort levels this template honors, lowest first (llama.cpp's
+        chat_template_caps.reasoning_effort_levels, ggml-org/llama.cpp#31271): a front end offers these levels
+        and sends the chosen one back as chat_template_kwargs.reasoning_effort.  A candidate the template
+        rejects, or renders exactly like the unknown-level fallback, is not honored; levels sharing a render
+        are aliases and the highest one is kept."""
+        candidates = ("minimal", "low", "medium", "high", "xhigh", "max")
+        user = [{"role": "user", "content": "strata_caps_effort"}]
+
+        def render(level):
+            try:
+                return self.render(user, enable_thinking=True, reasoning_effort=level)
+            except Exception:                       # noqa: BLE001 - a probe: a rejected level is just not supported
+                return None
+
+        unknown = render("strata_caps_unknown_effort")
+        levels: list[str] = []
+        renders: list[str] = []
+        for level in candidates:
+            rendered = render(level)
+            if rendered is None or rendered == unknown:
+                continue
+            if rendered in renders:
+                levels[renders.index(rendered)] = level
+            else:
+                renders.append(rendered)
+                levels.append(level)
+        return levels
+
+    def _detect_caps(self) -> dict[str, object]:
         """llama.cpp's capability names, checked at load time against this template and PolyStrata's tool-call format.
         These are rendering hints, not a guarantee that the model will follow a request."""
+        efforts = self._detect_reasoning_effort_levels()
+
         def render(messages, tools=None):
             try:
                 return self.render(messages, tools=tools)
@@ -200,14 +231,16 @@ class ChatTemplate:
                     "supports_tool_calls": hy4_calls(1),
                     "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
                     "supports_parallel_tool_calls": hy4_calls(2),
-                    "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
+                    "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools),
+                    "reasoning_effort_levels": efforts}
         return {"supports_tools": all(s in tool_prompt for s in
                                       ("strata_caps_call_0", "strata_caps_description", "<tool_call>", "<function=")),
                 "supports_tool_calls": calls_supported(1),
                 "supports_system_role": "strata_caps_system" in render(
                     [{"role": "system", "content": "strata_caps_system"}, user]),
                 "supports_parallel_tool_calls": calls_supported(2),
-                "supports_preserve_reasoning": "strata_caps_reasoning" in render(history)}
+                "supports_preserve_reasoning": "strata_caps_reasoning" in render(history),
+                "reasoning_effort_levels": efforts}
 
 
 # ------------------------------------------------------------------------------------------------ requests
