@@ -4717,8 +4717,8 @@ void Engine::load(const Options& o) {
     if ((!opt_.kv_grow || opt_.batch > 0) && opt_.kv_resident > 0) opt_.kv_resident = 0;
     asked_reserve_mib_ = o.vram_reserve_mib;
     if (opt_.max_context < 16) throw std::runtime_error("the context must be at least 16 tokens");
-    if (opt_.prompt_batch < 1 || opt_.prompt_batch > 4096)
-        throw std::runtime_error("a prompt batch is 1 to 4096 tokens");
+    if (opt_.prompt_batch < 1 || opt_.prompt_batch > 16384)
+        throw std::runtime_error("a prompt batch is 1 to 16384 tokens");
     if (opt_.stage_mib < 0) throw std::runtime_error("the staging buffer must be at least 1 MiB (0: the default)");
     if (opt_.stage_ahead < 0) throw std::runtime_error("the batch size to stage ahead from cannot be negative");
     if (opt_.expert_swaps < -1 || opt_.expert_swaps > 256)
