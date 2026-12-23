@@ -2544,7 +2544,7 @@ __global__ void __launch_bounds__(128, 6) persistent_slice_fused_moe_s8_kernel(
     int n_slices,
     float* __restrict__ out_f32,
     int32_t* __restrict__ out_i32,
-    int is_grp128 = 0) { // SHALE_V08_TP2_PHASE4B_W16
+    int is_grp128 = 0, int m3_on = 1) { // SHALE_V08_TP2_PHASE4B_W16 + SHALE_Q3_MOE_MTOK3
     static_assert(moe_soa_type_any(GU_T) && moe_soa_type_any(DN_T));
     constexpr bool kSameFmt = (GU_T == DN_T);
     constexpr int  kGridGu  = SoaTraits<GU_T>::kGridWords;
@@ -2816,6 +2816,37 @@ __global__ void __launch_bounds__(128, 6) persistent_slice_fused_moe_s8_kernel(
                     cur   = nxt;
                 }
                 emit_dn2(row_0, cur);
+            } else if constexpr (M_TOK == 3) {
+                // SHALE_Q3_MOE_MTOK3: 3-token specialization (cur_m==3: single16 rows=3, MTP m=3 groups).
+                // Before, cur_m==3 ran the M_TOK=4 path and computed a 4th token that was discarded (25% waste).
+                // Down: same 2-stage DnRaw pipeline as M=2; row order unchanged, exactly one atomicAdd per
+                // (token,row) -> identical per-row reduction order / bit-exact under DET_INT32.
+                int it0   = it_shift & 15;
+                int t64_0 = it0 * 2 + w_hi;
+                int row_0 = t64_0 * 64 + lr64;
+                DnRaw<DN_T> cur = load_dn_raw<DN_T>(dn_base + t64_0, lr64, d_ptr, row_0, sl & 3);
+                auto emit_dn3 = [&](int row_out, const DnRaw<DN_T>& raw) {
+                    float acc[3];
+                    eval_dn_raw<DN_T, 3>(raw, s_dn_grid, s_hq4, s_hd, 0, 1, kSliceSb * 2, kSliceSb, acc,
+                                         soa_has_min(DN_T) ? s_hsx : nullptr);
+#pragma unroll
+                    for (int t = 0; t < 3; ++t) {
+                        const float val = rw_r[t] * acc[t];
+                        if constexpr (DET_INT32) atomicAdd(out_i32 + (size_t) tok_r[t] * kDownOut + row_out, __float2int_rn(val * kMoeDetFixScale));
+                        else                     atomicAdd(out_f32 + (size_t) tok_r[t] * kDownOut + row_out, val);
+                    }
+                };
+#pragma unroll 1
+                for (int it_raw = 0; it_raw < 15; ++it_raw) {
+                    const int it1   = (it_raw + 1 + it_shift) & 15;
+                    const int t64_1 = it1 * 2 + w_hi;
+                    const int row_1 = t64_1 * 64 + lr64;
+                    const DnRaw<DN_T> nxt = load_dn_raw<DN_T>(dn_base + t64_1, lr64, d_ptr, row_1, sl & 3);
+                    emit_dn3(row_0, cur);
+                    row_0 = row_1;
+                    cur   = nxt;
+                }
+                emit_dn3(row_0, cur);
             } else {
 #pragma unroll 1
                 for (int it_raw = 0; it_raw < 16; ++it_raw) {
@@ -2841,6 +2872,7 @@ __global__ void __launch_bounds__(128, 6) persistent_slice_fused_moe_s8_kernel(
 
         if      (cur_m == 1) run_slice(std::integral_constant<int, 1>{});
         else if (cur_m == 2) run_slice(std::integral_constant<int, 2>{});
+        else if (cur_m == 3 && m3_on) run_slice(std::integral_constant<int, 3>{});
         else                 run_slice(std::integral_constant<int, 4>{});
     }
 }
@@ -3703,6 +3735,12 @@ void launch_persistent_s8(const void* const* table, size_t down_offset, const Mo
         if (v != nullptr && v[0] != '\0') return std::atoi(v);
         return 1;
     }();
+    // SHALE_Q3_MOE_MTOK3: defaults ON; STRATA_MOE_MTOK3=0 restores the old cur_m==3 -> M_TOK=4 path
+    // (escape hatch only: the M_TOK=3 code is still instantiated, so this is a runtime rollback, not -code-size).
+    static const int m3_on = [] {
+        const char* v = std::getenv("STRATA_MOE_MTOK3");
+        return (v != nullptr && v[0] != '\0' && std::atoi(v) == 0) ? 0 : 1;
+    }();
     static int cached_sms[64] = {};
     int sm_count = 68;
 #if !defined(__HIPCC__)
@@ -3772,7 +3810,7 @@ void launch_persistent_s8(const void* const* table, size_t down_offset, const Mo
     persistent_slice_fused_moe_s8_kernel<GU_T, DN_T, DET_INT32><<<n_ctas, dim3(32, 4), 0, st>>>(
         table, down_offset, grp, wts, xq, clamp_limit, n_used, n_slices,
         DET_INT32 ? nullptr : reinterpret_cast<float*>(out_buf),
-        DET_INT32 ? reinterpret_cast<int32_t*>(out_buf) : nullptr, is_grp128);
+        DET_INT32 ? reinterpret_cast<int32_t*>(out_buf) : nullptr, is_grp128, m3_on);
 }
 
 }  // namespace

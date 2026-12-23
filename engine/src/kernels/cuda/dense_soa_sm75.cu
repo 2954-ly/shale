@@ -512,6 +512,173 @@ __device__ __forceinline__ void eval_superblock_dp4a(
     }
 }
 
+// PRELOAD variant (task-6): load ALL 8 kc weight chunks of the superblock into registers up-front, then compute
+// in the exact same order as eval_superblock_dp4a (same per-kc arithmetic, same acc/sb reduction order) => bit-identical.
+// On 2080 Ti this gives more memory-level parallelism for the weight stream; measured faster only for Q4_K NCOLS>=6 (draft M=8).
+template<int TY, int NCOLS>
+__device__ __forceinline__ void eval_superblock_dp4a_preloaded(const typename SoaTileOf<TY>::Type* __restrict__ T, int lane, int qb_base,
+                                                   const int4 (&sx_qs)[128][NCOLS][2], const float (&sx_d8)[128][NCOLS],
+                                                   const int (&sx_s16)[256][NCOLS], float (&acc)[NCOLS]) {
+    constexpr bool LOW_REG = (NCOLS >= 6);
+    if constexpr (TY == 14) {
+        const uint4 sc_vec = __ldcs(&T->sc[lane]);
+        const uint16_t d_bits = __ldcs(&T->d[lane]);
+        const float dw = __half2float(*reinterpret_cast<const half*>(&d_bits));
+        uint4 ql[8]; uint2 qh[8];
+#pragma unroll
+        for (int kc = 0; kc < 8; ++kc) { ql[kc] = __ldcs(&T->ql[kc][lane]); qh[kc] = __ldcs(&T->qh[kc][lane]); }
+        float sb_acc[LOW_REG ? 1 : NCOLS];
+        if constexpr (!LOW_REG) {
+#pragma unroll
+            for (int m = 0; m < NCOLS; ++m) sb_acc[m] = 0.0f;
+        }
+#pragma unroll
+        for (int kc = 0; kc < 8; ++kc) {
+            const int qb = qb_base + kc;
+            const uint32_t scw = (kc < 2) ? sc_vec.x : ((kc < 4) ? sc_vec.y : ((kc < 6) ? sc_vec.z : sc_vec.w));
+            const int sh = (kc & 1) ? 16 : 0;
+            const int sc0 = int(int8_t((scw >> (sh + 0)) & 0xFFu));
+            const int sc1 = int(int8_t((scw >> (sh + 8)) & 0xFFu));
+            const uint32_t u0 = ql[kc].x, u1 = ql[kc].y, u2 = ql[kc].z, u3 = ql[kc].w;
+            const uint32_t h0 = qh[kc].x, h1 = qh[kc].y;
+            const int q0 = int((u0 & 0x0f0f0f0fu) | ((h0 << 4) & 0x30303030u));
+            const int q1 = int(((u0 >> 4) & 0x0f0f0f0fu) | ((h0 << 2) & 0x30303030u));
+            const int q2 = int((u1 & 0x0f0f0f0fu) | (h0 & 0x30303030u));
+            const int q3 = int(((u1 >> 4) & 0x0f0f0f0fu) | ((h0 >> 2) & 0x30303030u));
+            const int q4 = int((u2 & 0x0f0f0f0fu) | ((h1 << 4) & 0x30303030u));
+            const int q5 = int(((u2 >> 4) & 0x0f0f0f0fu) | ((h1 << 2) & 0x30303030u));
+            const int q6 = int((u3 & 0x0f0f0f0fu) | (h1 & 0x30303030u));
+            const int q7 = int(((u3 >> 4) & 0x0f0f0f0fu) | ((h1 >> 2) & 0x30303030u));
+#pragma unroll
+            for (int m = 0; m < NCOLS; ++m) {
+                const int4 xlo = sx_qs[qb][m][0];
+                const int4 xhi = sx_qs[qb][m][1];
+                int d0 = -32 * sx_s16[qb * 2 + 0][m];
+                d0 = STRATA_DP4A(q0, xlo.x, d0); d0 = STRATA_DP4A(q1, xlo.y, d0);
+                d0 = STRATA_DP4A(q2, xlo.z, d0); d0 = STRATA_DP4A(q3, xlo.w, d0);
+                int d1 = -32 * sx_s16[qb * 2 + 1][m];
+                d1 = STRATA_DP4A(q4, xhi.x, d1); d1 = STRATA_DP4A(q5, xhi.y, d1);
+                d1 = STRATA_DP4A(q6, xhi.z, d1); d1 = STRATA_DP4A(q7, xhi.w, d1);
+                if constexpr (LOW_REG) {
+                    acc[m] = fmaf(dw * sx_d8[qb][m], __int2float_rn(d0 * sc0 + d1 * sc1), acc[m]);
+                } else {
+                    sb_acc[m] += sx_d8[qb][m] * __int2float_rn(d0 * sc0 + d1 * sc1);
+                }
+            }
+        }
+        if constexpr (!LOW_REG) {
+#pragma unroll
+            for (int m = 0; m < NCOLS; ++m) acc[m] += dw * sb_acc[m];
+        }
+    } else if constexpr (TY == 13 || TY == 12) {
+        const uint4 dm_sc = __ldcs(&T->dm_sc[lane]);
+        const float2 dmf = __half22float2(*reinterpret_cast<const half2*>(&dm_sc.x));
+        uint4 qs[8]; uint32_t qh[8];
+#pragma unroll
+        for (int kc = 0; kc < 8; ++kc) {
+            qs[kc] = __ldcs(&T->qs[kc][lane]);
+            if constexpr (TY == 13) qh[kc] = __ldcs(&T->qh[kc][lane]);
+        }
+        float sb_d[LOW_REG ? 1 : NCOLS], sb_m[LOW_REG ? 1 : NCOLS];
+        if constexpr (!LOW_REG) {
+#pragma unroll
+            for (int m = 0; m < NCOLS; ++m) { sb_d[m] = 0.0f; sb_m[m] = 0.0f; }
+        }
+#pragma unroll
+        for (int kc = 0; kc < 8; ++kc) {
+            const int qb = qb_base + kc;
+            int sc = 0, mn = 0;
+            k4_scale_min(dm_sc, kc, sc, mn);
+            const uint32_t u0 = qs[kc].x, u1 = qs[kc].y, u2 = qs[kc].z, u3 = qs[kc].w;
+            int q0 = int(u0 & 0x0f0f0f0fu);
+            int q1 = int((u0 >> 4) & 0x0f0f0f0fu);
+            int q2 = int(u1 & 0x0f0f0f0fu);
+            int q3 = int((u1 >> 4) & 0x0f0f0f0fu);
+            int q4 = int(u2 & 0x0f0f0f0fu);
+            int q5 = int((u2 >> 4) & 0x0f0f0f0fu);
+            int q6 = int(u3 & 0x0f0f0f0fu);
+            int q7 = int((u3 >> 4) & 0x0f0f0f0fu);
+            if constexpr (TY == 13) {
+                const uint32_t qhw = qh[kc];
+                q0 |= int(((qhw >> 0) & 0x01010101u) << 4);
+                q1 |= int(((qhw >> 1) & 0x01010101u) << 4);
+                q2 |= int(((qhw >> 2) & 0x01010101u) << 4);
+                q3 |= int(((qhw >> 3) & 0x01010101u) << 4);
+                q4 |= int(((qhw >> 4) & 0x01010101u) << 4);
+                q5 |= int(((qhw >> 5) & 0x01010101u) << 4);
+                q6 |= int(((qhw >> 6) & 0x01010101u) << 4);
+                q7 |= int(((qhw >> 7) & 0x01010101u) << 4);
+            }
+#pragma unroll
+            for (int m = 0; m < NCOLS; ++m) {
+                const int4 xlo = sx_qs[qb][m][0];
+                const int4 xhi = sx_qs[qb][m][1];
+                int dot = 0;
+                dot = STRATA_DP4A(q0, xlo.x, dot); dot = STRATA_DP4A(q1, xlo.y, dot);
+                dot = STRATA_DP4A(q2, xlo.z, dot); dot = STRATA_DP4A(q3, xlo.w, dot);
+                dot = STRATA_DP4A(q4, xhi.x, dot); dot = STRATA_DP4A(q5, xhi.y, dot);
+                dot = STRATA_DP4A(q6, xhi.z, dot); dot = STRATA_DP4A(q7, xhi.w, dot);
+                const float d8 = sx_d8[qb][m];
+                const int s32 = sx_s16[qb * 2 + 0][m] + sx_s16[qb * 2 + 1][m];
+                if constexpr (LOW_REG) {
+                    acc[m] = fmaf(dmf.x * d8, __int2float_rn(dot * sc), fmaf(-dmf.y * d8, __int2float_rn(s32 * mn), acc[m]));
+                } else {
+                    sb_d[m] += d8 * __int2float_rn(dot * sc);
+                    sb_m[m] += d8 * __int2float_rn(s32 * mn);
+                }
+            }
+        }
+        if constexpr (!LOW_REG) {
+#pragma unroll
+            for (int m = 0; m < NCOLS; ++m) acc[m] += fmaf(dmf.x, sb_d[m], -dmf.y * sb_m[m]);
+        }
+    } else {
+        const uint2 d_sc = __ldcs(&T->d_sc[lane]);
+        const uint16_t d_bits = uint16_t(d_sc.x & 0xFFFFu);
+        const float dw = __half2float(*reinterpret_cast<const half*>(&d_bits));
+        const uint32_t sc_h = d_sc.x >> 16;
+        const uint32_t sc_l = d_sc.y;
+        uint4 qs[8];
+#pragma unroll
+        for (int kc = 0; kc < 8; ++kc) qs[kc] = __ldcs(&T->qs[kc][lane]);
+        float sb_acc[LOW_REG ? 1 : NCOLS];
+        if constexpr (!LOW_REG) {
+#pragma unroll
+            for (int m = 0; m < NCOLS; ++m) sb_acc[m] = 0.0f;
+        }
+#pragma unroll
+        for (int kc = 0; kc < 8; ++kc) {
+            const int qb = qb_base + kc;
+            const int ls = int(((sc_l >> (4 * (kc & 1) + 8 * (kc >> 1))) & 15u) | (((sc_h >> (2 * kc)) & 3u) << 4)) - 32;
+            uint32_t q0, q1, q2, q3, q4, q5, q6, q7;
+            iq4nl_table16(qs[kc].x, q0, q4);
+            iq4nl_table16(qs[kc].y, q1, q5);
+            iq4nl_table16(qs[kc].z, q2, q6);
+            iq4nl_table16(qs[kc].w, q3, q7);
+#pragma unroll
+            for (int m = 0; m < NCOLS; ++m) {
+                const int4 xlo = sx_qs[qb][m][0];
+                const int4 xhi = sx_qs[qb][m][1];
+                int dot = 0;
+                dot = STRATA_DP4A(int(q0), xlo.x, dot); dot = STRATA_DP4A(int(q1), xlo.y, dot);
+                dot = STRATA_DP4A(int(q2), xlo.z, dot); dot = STRATA_DP4A(int(q3), xlo.w, dot);
+                dot = STRATA_DP4A(int(q4), xhi.x, dot); dot = STRATA_DP4A(int(q5), xhi.y, dot);
+                dot = STRATA_DP4A(int(q6), xhi.z, dot); dot = STRATA_DP4A(int(q7), xhi.w, dot);
+                if constexpr (LOW_REG) {
+                    acc[m] = fmaf(dw * sx_d8[qb][m], __int2float_rn(dot * ls), acc[m]);
+                } else {
+                    sb_acc[m] += sx_d8[qb][m] * __int2float_rn(dot * ls);
+                }
+            }
+        }
+        if constexpr (!LOW_REG) {
+#pragma unroll
+            for (int m = 0; m < NCOLS; ++m) acc[m] += dw * sb_acc[m];
+        }
+    }
+}
+
+
 // Helper: cooperatively load [qb0, qb0 + n_load) Q8_1 blocks across NCOLS into SMEM
 template<int TY, int NCOLS, int QB_STRIDE>
 __device__ __forceinline__ void load_q81_smem(
@@ -915,6 +1082,59 @@ __global__ void dense_soa_dp4a_splitk16w_fullx_kernel(
         const auto* tile_base = tiles + size_t(rt) * n_sb;
         for (int sb = warp_id; sb < n_sb; sb += WARPS) {
             eval_superblock_dp4a<TY, NCOLS, MAX_QB, (NCOLS >= 6), PF>(tile_base + sb, lane, sb * 8, sm.c.sx_qs, sm.c.sx_d8, sm.c.sx_s16, acc);
+        }
+    }
+    __syncthreads();
+    if (warp_id > 0 && row < n_out) {
+#pragma unroll
+        for (int m = 0; m < NCOLS; ++m) sm.partial[warp_id - 1][m][lane] = acc[m];
+    }
+    __syncthreads();
+    if (warp_id == 0 && row < n_out) {
+#pragma unroll
+        for (int m = 0; m < NCOLS; ++m) {
+            float v = acc[m];
+#pragma unroll
+            for (int w = 0; w < WARPS - 1; ++w) v += sm.partial[w][m][lane];
+            y[size_t(m) * n_out + row] = v;
+        }
+    }
+}
+
+// PRELOAD variant of dense_soa_dp4a_splitk16w_fullx_kernel (STRATA_DENSE_SK16_PRELOAD). grid=n_tiles, 512T.
+// Same x SMEM layout, same warp->sb mapping, same reduce tree => bit-exact with the stock kernel.
+template<int TY, int NCOLS>
+__launch_bounds__(512, 1)
+__global__ void dense_soa_dp4a_splitk16w_preload_kernel(const typename SoaTileOf<TY>::Type* __restrict__ tiles,
+                                        const Q81Block* __restrict__ x, float* __restrict__ y,
+                                        int n_in, int n_out) {
+    constexpr int WARPS = 16;
+    constexpr int MAX_QB = 128;
+    const int warp_id = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int rt = int(blockIdx.x);
+    const int row = rt * 32 + lane;
+    const int n_sb = n_in >> 8;
+    const int n_q8 = n_in >> 5;
+    __shared__ union {
+        struct {
+            int4 sx_qs[MAX_QB][NCOLS][2];
+            float sx_d8[MAX_QB][NCOLS];
+            int sx_s16[MAX_QB * 2][NCOLS];
+        } c;
+        float partial[WARPS - 1][NCOLS][32];
+    } sm;
+    // Preload ALL weight chunks of this warp's superblock(s) into registers first (weights are independent of x).
+    // n_sb <= 16 in this pool -> one sb per warp. Generic path keeps loop over sbs (preload per sb after x load).
+    const auto* tile_base = tiles + size_t(rt) * n_sb;
+    float acc[NCOLS];
+#pragma unroll
+    for (int m = 0; m < NCOLS; ++m) acc[m] = 0.0f;
+    load_q81_smem<TY, NCOLS, MAX_QB>(x, n_q8, 0, n_q8, int(threadIdx.x), 512, sm.c.sx_qs, sm.c.sx_d8, sm.c.sx_s16);
+    __syncthreads();
+    if (row < n_out) {
+        for (int sb = warp_id; sb < n_sb; sb += WARPS) {
+            eval_superblock_dp4a_preloaded<TY, NCOLS>(tile_base + sb, lane, sb * 8, sm.c.sx_qs, sm.c.sx_d8, sm.c.sx_s16, acc);
         }
     }
     __syncthreads();
@@ -1839,6 +2059,16 @@ void launch_dense_soa_typed_m(const void* w_soa, const Q81Block* x, float* y,
         if (v && v[0] != '\0') return std::atoi(v);
         return 0;
     }();
+    // STRATA_DENSE_SK16_PRELOAD: splitk16w weight-preload variant (bit-identical results, see eval_superblock_dp4a_preloaded).
+    //   unset / -1 = AUTO: enabled only where measured faster on 2080 Ti (TY=12 Q4_K, NCOLS>=6 -> draft M=8);
+    //   0 = off (stock kernel); 1 = force on for all shapes that are compiled with the preload variant
+    //       (all TY at NCOLS==4, and TY=12 at NCOLS in 6..8).
+    // STRATA_DENSE_V3_PF2 bit0 (stock PF=2) still wins when set.
+    static const int dense_sk16_preload = [] {
+        const char* v = std::getenv("STRATA_DENSE_SK16_PRELOAD");
+        if (v && v[0] != '\0') return std::atoi(v);
+        return -1;
+    }();
 
     // Small-n_out / large-K (e.g. ssm_out/attn_output 2048x4096): deterministic 16-warp Full-X or 8-warp Split-K CTA
     if (n_tiles < 128 && n_sb >= 8) {
@@ -1864,6 +2094,22 @@ void launch_dense_soa_typed_m(const void* w_soa, const Q81Block* x, float* y,
                         init_sk16_pf2 = true;
                     }
                     dense_soa_dp4a_splitk16w_fullx_kernel<TY, NCOLS, 2><<<unsigned(n_tiles), 512, 0, st>>>(tiles, x, y, n_in, n_out);
+                    return;
+                }
+            }
+            // STRATA_DENSE_SK16_PRELOAD (task-6): weight-preload variant, bit-identical to the stock kernel.
+            // Auto (env unset): on only for TY=12 (Q4_K) with NCOLS>=6, where 2080 Ti A/B showed -10~12%.
+            if constexpr ((NCOLS == 4) || (TY == 12 && NCOLS >= 6)) {
+                const bool preload_on = (dense_sk16_preload == 1) ||
+                                        (dense_sk16_preload < 0 && TY == 12 && NCOLS >= 6);
+                if (preload_on) {
+                    static bool init_sk16_pl = false;
+                    if (!init_sk16_pl) {
+                        (void) cudaFuncSetAttribute(dense_soa_dp4a_splitk16w_preload_kernel<TY, NCOLS>,
+                                                    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                        init_sk16_pl = true;
+                    }
+                    dense_soa_dp4a_splitk16w_preload_kernel<TY, NCOLS><<<unsigned(n_tiles), 512, 0, st>>>(tiles, x, y, n_in, n_out);
                     return;
                 }
             }
