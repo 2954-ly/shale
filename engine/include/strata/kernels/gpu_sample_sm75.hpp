@@ -157,6 +157,17 @@ void gpu_sample_sm75_set_exec_params(GpuSampleState* st, const GpuSampleParams& 
 bool gpu_sample_sm75_launch_graphed(GpuSampleState* st, float* d_logits, int n_vocab, int n_rows, void* stream,
                                     bool with_penalty = false);
 
+/// Row stride of st->d_cand_val / st->d_cand_id (== kMaxCand in gpu_sample_sm75.cu).
+constexpr int kGpuSampleCandStride = 2048;
+
+/// Exact temp>0 pruned sampling: the caller has already filled st->d_cand_val / d_cand_id / d_cand_cnt
+/// with the exact top-K candidates of every row (e.g. by lmhead_prune_sm75_topk; cand_cnt[row] = top_k).
+/// Runs ONLY the unchanged select kernel (bitonic sort + exact top-k/top-p/min-p/temperature/spec-rejection)
+/// plus the 4-byte-per-row D2H copy.  Reads dynamic params from h_exec_params / d_exec_params exactly like
+/// gpu_sample_sm75_launch_graphed, so it is CUDA-Graph capturable and must be preceded by
+/// gpu_sample_sm75_set_exec_params (and, for captured graphs, the prune kernels writing the candidates).
+bool gpu_sample_sm75_launch_graphed_pruned(GpuSampleState* st, int n_vocab, int n_rows, void* stream);
+
 /// TP=2 graph-capturable shard pass: optional local sliding-window penalty + filter/refilter +
 /// 0-spill top-128 export D2H (~8.3 KiB/card for W=8). Rank 0 optionally copies d_draft_slots -> h_draft_slots.
 bool gpu_sample_sm75_launch_tp2_graphed(GpuSampleState* st, float* d_logits, int n_vocab_local, int n_rows,

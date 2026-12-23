@@ -41,6 +41,13 @@ protected:
         size_t bytes;
     };
     void run_row_copies(std::vector<RowCopy>& jobs);
+    // A parked conversation's rows saved without holding the main thread or the compute stream: the card copies
+    // chunks of rows into pinned staging on a non-blocking stream of their own (double buffered) and the calling
+    // (parker) thread turns them into dst.  A synchronous cudaMemcpy2D on the pageable dst was serializing with
+    // the main thread's launches and cost 8-11 ms a piece (55 pieces at 130K) inside decode's critical path.
+    void ensure_rows_stage();
+    void staged_d2h(const void* src, size_t spitch, uint8_t* dst, size_t dpitch, size_t width, size_t rows,
+                    const char* what);
 
     void load_geometry() override;
     void load_layer(int il) override;
@@ -425,6 +432,11 @@ private:
     void* kv_ev_[2] = {nullptr, nullptr};
     void* kv_use_ev_[2] = {nullptr, nullptr};
     void* kv_store_ev_ = nullptr;
+    // Pinned double buffer + copy stream of save_card_rows()'s parked (asynchronous) row copies.
+    void* rows_copy_stream_ = nullptr;
+    void* rows_stage_[2] = {nullptr, nullptr};
+    void* rows_stage_ev_[2] = {nullptr, nullptr};
+    size_t rows_stage_bytes_ = 0;
     int prefetched_il_ = -1;
     int prefetched_m_ = 0;
     float* part_out_ = nullptr;

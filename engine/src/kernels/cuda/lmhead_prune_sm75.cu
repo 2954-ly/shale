@@ -38,6 +38,10 @@ struct PackedActSB {
 
 constexpr int kMaxTok = 8;
 constexpr int kMaxSurv = 65536;
+constexpr int kMaxTopK = 32;              // temp>0 top-K path: supported top_k range
+constexpr int kSeedBlocks = 64;           // seed selection blocks per token-row
+constexpr int kSeedTilesPerBlock = 256;   // 4096 rows/block => 16 rows/thread (fits loc[16])
+constexpr int kSeedMaxLocal = 16;
 
 struct PruneWorkspace {
     uint64_t seed_packed[kMaxTok];
@@ -46,11 +50,17 @@ struct PruneWorkspace {
     float h_blk_norm[kMaxTok][8];
     uint32_t surv_cnt[kMaxTok];
     uint32_t overflow[kMaxTok];
+    float theta[kMaxTok];                 // exact temp>0 path: min exact over K seeds
 };
 
 __device__ __forceinline__ uint32_t f32_to_ordered_u32(float f) {
     uint32_t u = __float_as_uint(f);
     return u ^ ((u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u);
+}
+
+__device__ __forceinline__ float ordered_u32_to_f32(uint32_t u) {
+    u ^= ((u & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu);
+    return __uint_as_float(u);
 }
 
 __device__ __forceinline__ uint64_t pack_pick_max(float val, int32_t row) {
@@ -414,6 +424,7 @@ __global__ void __launch_bounds__(256) lmhead_stage1b_exact_seed_sm75_kernel(
     }
 }
 
+template <bool TOPK>
 __global__ void __launch_bounds__(256) lmhead_stage1c_filter_sm75_kernel(
     const half* __restrict__ ub_tile_out, PruneWorkspace* __restrict__ ws,
     int32_t* __restrict__ surv_ids, int n_out, int T) {
@@ -423,7 +434,7 @@ __global__ void __launch_bounds__(256) lmhead_stage1c_filter_sm75_kernel(
     const int tid = blockIdx.x * blockDim.x + threadIdx.x;
     const int stride = gridDim.x * blockDim.x;
     const int lane = threadIdx.x & 31;
-    const float tau = ws->tau[tk] - 1e-3f;
+    const float tau = (TOPK ? ws->theta[tk] : ws->tau[tk]) - 1e-3f;
     int32_t* out_ids = surv_ids + (size_t) tk * kMaxSurv;
 
     const int total_h2 = n_tiles * 8;
@@ -489,6 +500,264 @@ __global__ void lmhead_stage2b_finalize_picks_sm75_kernel(
     }
 }
 
+// ============================================================================
+// Exact temp > 0 top-K pruning (task-4).  Mathematical summary:
+//   stage1 gives a sound upper bound ub[r] >= exact[r] for every row r (same surrogate as temp==0).
+//   step A: pick top_k seed rows by ub (any top_k *distinct* rows would do), evaluate them exactly and let
+//           theta = min exact over the seeds.  Because the seeds are top_k distinct rows, theta <= t_K where
+//           t_K is the true K-th largest exact logit over all n_out rows (else top_k rows would exceed t_K).
+//   step B: survivors = { r : ub[r] >= theta - 1e-3 }.  Every row with exact >= t_K satisfies ub >= exact >=
+//           t_K >= theta, hence ALL true top-K rows are survivors, and every non-survivor has exact < t_K,
+//           so it cannot enter the top-K (ties included: non-survivors are strictly below t_K).
+//   step C: evaluate survivors exactly (0-ULP kernel) and select the exact top-K by (value, -id).
+// No approximation, no validation/fallback needed: the top-K (values AND ids) is bit-identical to the top-K
+// of the full-vocab logits.  Only top_k <= 32 and an overflow of the 65536-survivor buffer degrade to the
+// full-row exact scan inside stage2 (still exact, just slower).
+// ============================================================================
+
+// Stage 1d: block-local top-K seed rows by ub.  Block b owns tiles [b*nt/64, (b+1)*nt/64) (disjoint rows).
+// Each thread holds its <= kSeedMaxLocal rows in packed registers; top_k block-wide argmax passes (with
+// selection exclusion) produce the block's top-K rows.  Rows across blocks are disjoint, so the merge pass
+// needs no exclusion.
+__global__ void __launch_bounds__(256) lmhead_seed_topk_blocks_sm75_kernel(
+    const half* __restrict__ ub_tile_out, uint64_t* __restrict__ seed_pairs,
+    int n_out, int T, int top_k) {
+    const int tk = blockIdx.y;
+    const int b = blockIdx.x;
+    if (tk >= T) return;
+    const int tid = threadIdx.x;
+    const int n_tiles = (n_out + 15) >> 4;
+    const int t0 = (int) ((long long) b * n_tiles / kSeedBlocks);
+    const int t1 = (int) ((long long) (b + 1) * n_tiles / kSeedBlocks);
+    const int r0 = t0 * 16;
+    const int r1 = min(t1 * 16, n_out);
+    uint64_t loc[kSeedMaxLocal];
+#pragma unroll
+    for (int e = 0; e < kSeedMaxLocal; ++e) {
+        const int r = r0 + tid + e * 256;
+        uint64_t pk = 0ull;
+        if (r < r1) {
+            const float v = __half2float(__ldg(ub_tile_out + ((size_t) (r >> 4) * T + tk) * 16u + (r & 15)));
+            pk = pack_pick_max(v, r);
+        }
+        loc[e] = pk;
+    }
+    __shared__ uint64_t s_warp[8];
+    __shared__ int32_t s_sel[kMaxTopK];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    for (int p = 0; p < top_k; ++p) {
+        uint64_t best = 0ull;
+#pragma unroll
+        for (int e = 0; e < kSeedMaxLocal; ++e) {
+            if (loc[e] == 0ull) continue;
+            const int r = (int) (0xFFFFFFFFu - (uint32_t) (loc[e] & 0xFFFFFFFFull));
+            bool skip = false;
+            for (int q = 0; q < p; ++q) {
+                if (s_sel[q] == r) { skip = true; break; }
+            }
+            if (!skip && loc[e] > best) best = loc[e];
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const uint64_t oth = __shfl_xor_sync(0xffffffffu, best, o);
+            if (oth > best) best = oth;
+        }
+        if (lane == 0) s_warp[warp] = best;
+        __syncthreads();
+        uint64_t w = s_warp[0];
+        for (int q = 1; q < 8; ++q) {
+            if (s_warp[q] > w) w = s_warp[q];
+        }
+        if (tid == 0) {
+            s_sel[p] = (int32_t) (0xFFFFFFFFu - (uint32_t) (w & 0xFFFFFFFFull));
+            seed_pairs[(size_t) (tk * kSeedBlocks + b) * kMaxTopK + p] = w;
+        }
+        __syncthreads();
+    }
+}
+
+// Stage 1e: merge the 64 block-local top-K lists into one top-K seed list per row.
+__global__ void __launch_bounds__(256) lmhead_seed_topk_merge_sm75_kernel(
+    const uint64_t* __restrict__ seed_pairs, int32_t* __restrict__ seed_ids, int T, int top_k) {
+    const int tk = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (tk >= T) return;
+    const uint64_t* pairs = seed_pairs + (size_t) tk * kSeedBlocks * kMaxTopK;
+    __shared__ uint64_t s_warp[8];
+    __shared__ uint64_t s_sel[kMaxTopK];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int npairs = kSeedBlocks * top_k;
+    for (int p = 0; p < top_k; ++p) {
+        uint64_t best = 0ull;
+        for (int i = tid; i < npairs; i += 256) {
+            const int b = i / top_k;
+            const int q = i - b * top_k;
+            const uint64_t pk = __ldg(pairs + (size_t) b * kMaxTopK + q);
+            bool skip = false;
+            for (int e = 0; e < p; ++e) {
+                if (s_sel[e] == pk) { skip = true; break; }
+            }
+            if (!skip && pk > best) best = pk;
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const uint64_t oth = __shfl_xor_sync(0xffffffffu, best, o);
+            if (oth > best) best = oth;
+        }
+        if (lane == 0) s_warp[warp] = best;
+        __syncthreads();
+        uint64_t w = s_warp[0];
+        for (int q = 1; q < 8; ++q) {
+            if (s_warp[q] > w) w = s_warp[q];
+        }
+        if (tid == 0) {
+            s_sel[p] = w;
+            seed_ids[(size_t) tk * top_k + p] = (int32_t) (0xFFFFFFFFu - (uint32_t) (w & 0xFFFFFFFFull));
+        }
+        __syncthreads();
+    }
+}
+
+// Stage 1b' (temp>0): evaluate the top_k seed rows exactly in parallel and take
+// theta = min exact over the seeds  (<= true top_k-th largest exact logit, always a sound threshold).
+template <bool IS_SOA>
+__global__ void __launch_bounds__(1024) lmhead_stage1b_topk_sm75_kernel(
+    const uint8_t* __restrict__ q6k_orig, const Q81Block* __restrict__ xq,
+    const int32_t* __restrict__ seed_ids, PruneWorkspace* __restrict__ ws,
+    int n_sb, int T, int top_k) {
+    const int tk = blockIdx.x;
+    if (tk >= T) return;
+    const int w = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    __shared__ float s_val[kMaxTopK];
+    if (w < top_k) {
+        const int r = __ldg(seed_ids + (size_t) tk * top_k + w);
+        const float v = exact_q6k_row_dot_0ulp_warp<IS_SOA>(q6k_orig, xq, r, tk, n_sb, lane);
+        if (lane == 0) s_val[w] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float th = s_val[0];
+        for (int q = 1; q < top_k; ++q) th = fminf(th, s_val[q]);
+        ws->theta[tk] = th;
+    }
+}
+
+// Stage 2' (temp>0): exact 0-ULP evaluation of every survivor (or all rows when the survivor buffer
+// overflowed), storing the exact value at its survivor slot (index == row on overflow).
+template <bool IS_SOA>
+__global__ void __launch_bounds__(256) lmhead_stage2_topk_exact_sm75_kernel(
+    const uint8_t* __restrict__ q6k_orig, const Q81Block* __restrict__ xq,
+    const PruneWorkspace* __restrict__ ws, const int32_t* __restrict__ surv_ids,
+    float* __restrict__ exact_vals, int exact_stride, int n_out, int n_sb, int T) {
+    const int gwarp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int nwarps = (gridDim.x * blockDim.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    for (int tk = 0; tk < T; ++tk) {
+        const bool ovf = (ws->overflow[tk] != 0u);
+        const int count = ovf ? n_out : (int) ws->surv_cnt[tk];
+        const int32_t* ids = surv_ids + (size_t) tk * kMaxSurv;
+        float* dst = exact_vals + (size_t) tk * exact_stride;
+        for (int i = gwarp; i < count; i += nwarps) {
+            const int r = ovf ? i : __ldg(ids + i);
+            const float val = exact_q6k_row_dot_0ulp_warp<IS_SOA>(q6k_orig, xq, r, tk, n_sb, lane);
+            if (lane == 0) dst[i] = val;
+        }
+    }
+}
+
+// Stage 3' (temp>0): exact top-K selection over the evaluated values, ordered by (value desc, id asc)
+// exactly as gpu_sample_select_kernel's bitonic sort would order the full candidate set.  The top_k
+// outputs are written straight into the sampler's candidate buffers (cand_cnt[row] = top_k).
+__global__ void __launch_bounds__(256) lmhead_stage3_topk_select_sm75_kernel(
+    const PruneWorkspace* __restrict__ ws, const int32_t* __restrict__ surv_ids,
+    const float* __restrict__ exact_vals, int exact_stride,
+    float* __restrict__ cand_val, int32_t* __restrict__ cand_id, int32_t* __restrict__ cand_cnt,
+    int n_out, int T, int top_k, int cand_stride) {
+    const int tk = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (tk >= T) return;
+    const bool ovf = (ws->overflow[tk] != 0u);
+    const int count = ovf ? n_out : (int) ws->surv_cnt[tk];
+    const int32_t* ids = surv_ids + (size_t) tk * kMaxSurv;
+    const float* ex = exact_vals + (size_t) tk * exact_stride;
+    __shared__ uint64_t s_warp[8];
+    __shared__ int32_t s_sel[kMaxTopK];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    for (int p = 0; p < top_k; ++p) {
+        uint64_t best = 0ull;
+        for (int i = tid; i < count; i += 256) {
+            const int r = ovf ? i : __ldg(ids + i);
+            bool skip = false;
+            for (int q = 0; q < p; ++q) {
+                if (s_sel[q] == r) { skip = true; break; }
+            }
+            if (skip) continue;
+            const uint64_t pk = pack_pick_max(__ldg(ex + i), r);
+            if (pk > best) best = pk;
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const uint64_t oth = __shfl_xor_sync(0xffffffffu, best, o);
+            if (oth > best) best = oth;
+        }
+        if (lane == 0) s_warp[warp] = best;
+        __syncthreads();
+        uint64_t w = s_warp[0];
+        for (int q = 1; q < 8; ++q) {
+            if (s_warp[q] > w) w = s_warp[q];
+        }
+        if (tid == 0) {
+            const int wrow = (int32_t) (0xFFFFFFFFu - (uint32_t) (w & 0xFFFFFFFFull));
+            s_sel[p] = wrow;
+            cand_val[(size_t) tk * cand_stride + p] = ordered_u32_to_f32((uint32_t) (w >> 32));
+            cand_id[(size_t) tk * cand_stride + p] = wrow;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) cand_cnt[tk] = top_k;
+}
+
+static void launch_pruned_topk_raw(LmHeadPruneSm75State* st, const float* h,
+                                   float* cand_val, int32_t* cand_id, int32_t* cand_cnt,
+                                   int T, int top_k, int cand_stride, cudaStream_t cs) {
+    lmhead_stage0_quant_pack_sm75_kernel<<<kMaxTok, 256, 0, cs>>>(
+        h, (Q81Block*) st->d_xq, (PackedActSB*) st->d_pact, (PruneWorkspace*) st->d_ws, T, st->n_sb);
+    lmhead_stage1_coarse_scan_sm75_kernel<<<st->n_tiles, 128, 0, cs>>>(
+        (const PlaneATileSB*) st->planeA, (const PackedActSB*) st->d_pact, (PruneWorkspace*) st->d_ws,
+        (half*) st->d_ub, st->n_out, st->n_sb, T);
+    lmhead_seed_topk_blocks_sm75_kernel<<<dim3(kSeedBlocks, T), 256, 0, cs>>>(
+        (const half*) st->d_ub, (uint64_t*) st->d_seed_pairs, st->n_out, T, top_k);
+    lmhead_seed_topk_merge_sm75_kernel<<<T, 256, 0, cs>>>(
+        (const uint64_t*) st->d_seed_pairs, (int32_t*) st->d_seed, T, top_k);
+    if (st->is_soa) {
+        lmhead_stage1b_topk_sm75_kernel<true><<<T, top_k * 32, 0, cs>>>(
+            (const uint8_t*) st->q6k_orig, (const Q81Block*) st->d_xq, (const int32_t*) st->d_seed,
+            (PruneWorkspace*) st->d_ws, st->n_sb, T, top_k);
+    } else {
+        lmhead_stage1b_topk_sm75_kernel<false><<<T, top_k * 32, 0, cs>>>(
+            (const uint8_t*) st->q6k_orig, (const Q81Block*) st->d_xq, (const int32_t*) st->d_seed,
+            (PruneWorkspace*) st->d_ws, st->n_sb, T, top_k);
+    }
+    lmhead_stage1c_filter_sm75_kernel<true><<<dim3(64, T), 256, 0, cs>>>(
+        (const half*) st->d_ub, (PruneWorkspace*) st->d_ws, (int32_t*) st->d_surv, st->n_out, T);
+    if (st->is_soa) {
+        lmhead_stage2_topk_exact_sm75_kernel<true><<<256, 256, 0, cs>>>(
+            (const uint8_t*) st->q6k_orig, (const Q81Block*) st->d_xq, (const PruneWorkspace*) st->d_ws,
+            (const int32_t*) st->d_surv, (float*) st->d_exact, st->exact_stride, st->n_out, st->n_sb, T);
+    } else {
+        lmhead_stage2_topk_exact_sm75_kernel<false><<<256, 256, 0, cs>>>(
+            (const uint8_t*) st->q6k_orig, (const Q81Block*) st->d_xq, (const PruneWorkspace*) st->d_ws,
+            (const int32_t*) st->d_surv, (float*) st->d_exact, st->exact_stride, st->n_out, st->n_sb, T);
+    }
+    lmhead_stage3_topk_select_sm75_kernel<<<T, 256, 0, cs>>>(
+        (const PruneWorkspace*) st->d_ws, (const int32_t*) st->d_surv, (const float*) st->d_exact,
+        st->exact_stride, cand_val, cand_id, cand_cnt, st->n_out, T, top_k, cand_stride);
+}
+
 static void launch_pruned_picks_raw(LmHeadPruneSm75State* st, const float* h,
                                     strata::poly::Likeliest* d_picks, int T, cudaStream_t cs) {
     lmhead_stage0_quant_pack_sm75_kernel<<<kMaxTok, 256, 0, cs>>>(
@@ -503,7 +772,7 @@ static void launch_pruned_picks_raw(LmHeadPruneSm75State* st, const float* h,
         lmhead_stage1b_exact_seed_sm75_kernel<false><<<1, 256, 0, cs>>>(
             (const uint8_t*) st->q6k_orig, (const Q81Block*) st->d_xq, (PruneWorkspace*) st->d_ws, st->n_sb, T);
     }
-    lmhead_stage1c_filter_sm75_kernel<<<dim3(64, T), 256, 0, cs>>>(
+    lmhead_stage1c_filter_sm75_kernel<false><<<dim3(64, T), 256, 0, cs>>>(
         (const half*) st->d_ub, (PruneWorkspace*) st->d_ws, (int32_t*) st->d_surv, st->n_out, T);
     if (st->is_soa) {
         lmhead_stage2_exact_survivors_sm75_kernel<true><<<256, 256, 0, cs>>>(
@@ -519,6 +788,19 @@ static void launch_pruned_picks_raw(LmHeadPruneSm75State* st, const float* h,
 }
 
 }   // namespace
+
+// Opt-in (default OFF) experimental path: exact temp>0 top-K pruning using the 3-bit coarse upper bound.
+// Bit-exact top-K / sampling equivalence was verified on real output.weight with synthetic hidden states,
+// but the soundness bound's error floor is comparable to typical top-20 logit gaps, so survivor sets are
+// large (3.5K-248K rows measured; 248K = overflow) and the path is NOT profitable vs the dense kernel
+// (see results/night-opt/q3-opt/lmhead.md).  Enable only for experiments via STRATA_LMHEAD_PRUNE_TOPK_SM75=1.
+static bool lmhead_prune_sm75_topk_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_LMHEAD_PRUNE_TOPK_SM75");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
 
 bool lmhead_prune_sm75_enabled() {
     static const int on = []() -> int {
@@ -542,19 +824,34 @@ bool lmhead_prune_sm75_init(LmHeadPruneSm75State* st, const void* output_q6k, in
     const size_t ws_b = sizeof(PruneWorkspace);
     const size_t ub_b = (size_t) n_tiles * (size_t) kMaxTok * 16u * sizeof(half);
     const size_t surv_b = (size_t) kMaxTok * (size_t) kMaxSurv * sizeof(int32_t);
+    // temp>0 top-K buffers: seed ids + block top-K pairs + exact values of survivors + theta.
+    // exact_stride >= n_out so an overflow of the kMaxSurv survivor buffer can spill to a full-row scan.
+    const int exact_stride = (n_out > kMaxSurv) ? n_out : kMaxSurv;
+    const size_t seed_b = (size_t) kMaxTok * kMaxTopK * sizeof(int32_t);
+    const size_t spairs_b = (size_t) kMaxTok * kSeedBlocks * kMaxTopK * sizeof(uint64_t);
+    const size_t exact_b = (size_t) kMaxTok * (size_t) exact_stride * sizeof(float);
+    const size_t theta_b = (size_t) kMaxTok * sizeof(float);
+    const bool topk_geom = lmhead_prune_sm75_topk_enabled() &&
+                           n_tiles <= kSeedBlocks * kSeedTilesPerBlock && n_out >= kSeedBlocks * kMaxTopK;
 
     st->q6k_orig = output_q6k;
     st->n_out = n_out;
     st->n_in = n_in;
     st->n_sb = n_sb;
     st->n_tiles = n_tiles;
+    st->exact_stride = exact_stride;
+    st->topk_ready = topk_geom ? 1 : 0;
 
     if (cudaMalloc(&st->planeA, pA_b) != cudaSuccess ||
         cudaMalloc(&st->d_xq, xq_b) != cudaSuccess ||
         cudaMalloc(&st->d_pact, pact_b) != cudaSuccess ||
         cudaMalloc(&st->d_ws, ws_b) != cudaSuccess ||
         cudaMalloc(&st->d_ub, ub_b) != cudaSuccess ||
-        cudaMalloc(&st->d_surv, surv_b) != cudaSuccess) {
+        cudaMalloc(&st->d_surv, surv_b) != cudaSuccess ||
+        (topk_geom && (cudaMalloc(&st->d_seed, seed_b) != cudaSuccess ||
+                       cudaMalloc(&st->d_seed_pairs, spairs_b) != cudaSuccess ||
+                       cudaMalloc(&st->d_exact, exact_b) != cudaSuccess ||
+                       cudaMalloc(&st->d_theta, theta_b) != cudaSuccess))) {
         lmhead_prune_sm75_destroy(st);
         return false;
     }
@@ -587,12 +884,21 @@ void lmhead_prune_sm75_destroy(LmHeadPruneSm75State* st) {
         st->graphs[i] = {};
     }
     st->n_graphs = 0;
+    for (int i = 0; i < st->n_graphs_topk; ++i) {
+        if (st->graphs_topk[i].graph_exec) cudaGraphExecDestroy((cudaGraphExec_t) st->graphs_topk[i].graph_exec);
+        st->graphs_topk[i] = {};
+    }
+    st->n_graphs_topk = 0;
     if (st->planeA) cudaFree(st->planeA);
     if (st->d_xq) cudaFree(st->d_xq);
     if (st->d_pact) cudaFree(st->d_pact);
     if (st->d_ws) cudaFree(st->d_ws);
     if (st->d_ub) cudaFree(st->d_ub);
     if (st->d_surv) cudaFree(st->d_surv);
+    if (st->d_seed) cudaFree(st->d_seed);
+    if (st->d_seed_pairs) cudaFree(st->d_seed_pairs);
+    if (st->d_exact) cudaFree(st->d_exact);
+    if (st->d_theta) cudaFree(st->d_theta);
     *st = {};
 }
 
@@ -628,6 +934,49 @@ void lmhead_prune_sm75_picks(LmHeadPruneSm75State* st, const float* h,
         }
     }
     launch_pruned_picks_raw(st, h, d_picks, T, cs);
+}
+
+bool lmhead_prune_sm75_topk_ready(const LmHeadPruneSm75State* st) {
+    return st != nullptr && st->ready && st->topk_ready != 0 && st->d_seed != nullptr && st->d_exact != nullptr;
+}
+
+void lmhead_prune_sm75_topk(LmHeadPruneSm75State* st, const float* h, float* cand_val, int32_t* cand_id,
+                            int32_t* cand_cnt, int T, int top_k, int cand_stride, void* stream) {
+    if (!lmhead_prune_sm75_topk_ready(st) || !h || !cand_val || !cand_id || !cand_cnt || T < 1 || T > kMaxTok ||
+        top_k < 1 || top_k > kMaxTopK || cand_stride < top_k)
+        return;
+    cudaStream_t cs = (cudaStream_t) stream;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(cs, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+        launch_pruned_topk_raw(st, h, cand_val, cand_id, cand_cnt, T, top_k, cand_stride, cs);
+        return;
+    }
+    for (int i = 0; i < st->n_graphs_topk; ++i) {
+        auto& e = st->graphs_topk[i];
+        if (e.T == T && e.top_k == top_k && e.cand_stride == cand_stride && e.h_ptr == h &&
+            e.cand_val == (void*) cand_val && e.cand_id == (void*) cand_id && e.cand_cnt == (void*) cand_cnt) {
+            cudaGraphLaunch((cudaGraphExec_t) e.graph_exec, cs);
+            return;
+        }
+    }
+    if (st->n_graphs_topk < 16) {
+        cudaGraph_t gr = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+            launch_pruned_topk_raw(st, h, cand_val, cand_id, cand_cnt, T, top_k, cand_stride, cs);
+            if (cudaStreamEndCapture(cs, &gr) == cudaSuccess && gr != nullptr) {
+                if (cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0) == cudaSuccess && ge != nullptr) {
+                    cudaGraphDestroy(gr);
+                    st->graphs_topk[st->n_graphs_topk++] = {T, top_k, cand_stride, h, (void*) cand_val,
+                                                            (void*) cand_id, (void*) cand_cnt, (void*) ge};
+                    cudaGraphLaunch(ge, cs);
+                    return;
+                }
+                cudaGraphDestroy(gr);
+            }
+        }
+    }
+    launch_pruned_topk_raw(st, h, cand_val, cand_id, cand_cnt, T, top_k, cand_stride, cs);
 }
 
 }   // namespace strata::kernels

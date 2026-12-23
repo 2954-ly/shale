@@ -42,6 +42,7 @@ void q4_draft_head_split22_pick_lse(const void* split22_head, const float* x, vo
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -145,6 +146,12 @@ Qwen4::~Qwen4() {
     }
     if (kv_store_ev_) cudaEventDestroy((cudaEvent_t) kv_store_ev_);
     if (kv_stream_) cudaStreamDestroy(cs(kv_stream_));
+    if (rows_copy_stream_) cudaStreamSynchronize(cs(rows_copy_stream_));
+    for (int i = 0; i < 2; ++i) {
+        if (rows_stage_ev_[i]) cudaEventDestroy((cudaEvent_t) rows_stage_ev_[i]);
+        if (rows_stage_[i]) cudaFreeHost(rows_stage_[i]);
+    }
+    if (rows_copy_stream_) cudaStreamDestroy(cs(rows_copy_stream_));
     if (mtp_head_q4_) cudaFree(mtp_head_q4_);
     if (mtp_head_q4_act_) cudaFree(mtp_head_q4_act_);
     if (mtp_dvocab_) cudaFree(mtp_dvocab_);
@@ -2252,6 +2259,10 @@ void Qwen4::ple(Block& B, int n) {
 
 void Qwen4::on_loaded() {
     if (has_ple_ && runs(ple_layer_)) start_ple_warmer();
+    // The parked rows' pinned staging buffers are made here, at load, and not on the park thread: cudaMallocHost
+    // during a request held the CUDA runtime up for ~9 ms a buffer (the park thread's call made the decode
+    // thread's next graph launch or copy wait for it), and the request's tail then waited for the park too.
+    ensure_rows_stage();
 }
 
 void Qwen4::start_ple_warmer() {
@@ -6255,6 +6266,59 @@ void Qwen4::park_prepare_extra() {
     if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "park prepare kv_stream");
 }
 
+void Qwen4::ensure_rows_stage() {
+    if (rows_copy_stream_) return;
+    constexpr size_t kStage = size_t(16) << 20;
+    ck(cudaStreamCreateWithFlags((cudaStream_t*) &rows_copy_stream_, cudaStreamNonBlocking), "rows copy stream");
+    for (int i = 0; i < 2; ++i) {
+        ck(cudaEventCreateWithFlags((cudaEvent_t*) &rows_stage_ev_[i], cudaEventDisableTiming), "rows stage event");
+        if (cudaMallocHost(&rows_stage_[i], kStage) != cudaSuccess) {
+            cudaGetLastError();
+            throw std::runtime_error("rows staging: cudaMallocHost failed");
+        }
+    }
+    rows_stage_bytes_ = kStage;
+}
+
+// rows x width from a device array of pitch spitch into dst (row pitch dpitch), for a parked conversation while the
+// main thread is launching the reply: the card's copies go to a pinned staging buffer of our own (a non-blocking
+// stream, so they never order against the compute stream or hold the driver's context), and this thread turns the
+// staged rows into dst, the next chunk's DMA running beside the previous chunk's memcpy.
+void Qwen4::staged_d2h(const void* src, size_t spitch, uint8_t* dst, size_t dpitch, size_t width, size_t rows,
+                       const char* what) {
+    if (rows == 0 || width == 0) return;
+    ensure_rows_stage();
+    const size_t per = std::max<size_t>(1, rows_stage_bytes_ / width);
+    const auto flush = [&](int b, size_t r0, size_t cnt) {
+        if (dpitch == width) std::memcpy(dst + r0 * dpitch, rows_stage_[b], cnt * width);
+        else
+            for (size_t j = 0; j < cnt; ++j)
+                std::memcpy(dst + (r0 + j) * dpitch, (const uint8_t*) rows_stage_[b] + j * width, width);
+    };
+    int b = 0, pb = 0;
+    bool prev = false;
+    size_t pr0 = 0, pcnt = 0;
+    for (size_t r0 = 0; r0 < rows; r0 += per) {
+        const size_t cnt = std::min(per, rows - r0);
+        ck(cudaMemcpy2DAsync(rows_stage_[b], width, (const uint8_t*) src + r0 * spitch, spitch, width, cnt,
+                             cudaMemcpyDeviceToHost, cs(rows_copy_stream_)), what);
+        ck(cudaEventRecord((cudaEvent_t) rows_stage_ev_[b], cs(rows_copy_stream_)), what);
+        if (prev) {
+            ck(cudaEventSynchronize((cudaEvent_t) rows_stage_ev_[pb]), what);
+            flush(pb, pr0, pcnt);
+        }
+        prev = true;
+        pb = b;
+        pr0 = r0;
+        pcnt = cnt;
+        b ^= 1;
+    }
+    if (prev) {
+        ck(cudaEventSynchronize((cudaEvent_t) rows_stage_ev_[pb]), what);
+        flush(pb, pr0, pcnt);
+    }
+}
+
 void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     if (first < 0 || n < 0 || first + n > opt_.max_context)
         throw std::logic_error("save_rows: the rows are outside the context");
@@ -6270,6 +6334,7 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     }
     if (n == 0) return;
     const bool dbg_save = std::getenv("STRATA_DEBUG_STATE") != nullptr;
+    const bool parked_rows = t_skip_row_stream_sync;
     const auto sv0 = std::chrono::steady_clock::now();
     const auto sv_ms = [](std::chrono::steady_clock::time_point a) {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
@@ -6277,16 +6342,36 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
 
     // A parked conversation's rows go into a pageable buffer that was just made (or was given back to the OS and
     // is faulted again): the first write to every 4 KiB page faulted the page in during the copy, which made a
-    // 360 MiB park() take ~190 ms, almost all of it page faults.  Touch one byte of each page from the CPU
-    // workers first, so the faults are spread over the worker threads (~25 ms), and the copy into warm pages then
-    // runs at the card's link rate (~30 ms).
-    if (workers_ && (size_t) n * card_row_bytes() >= (1u << 20)) {
-        const size_t bytes = (size_t) n * card_row_bytes(), chunk = 1u << 20, page = 4096;
+    // 360 MiB park() take ~190 ms, almost all of it page faults.  Touch one byte of each page first, so the
+    // faults are spread over threads (a 1.6 GiB park takes ~50 ms) and the copy into warm pages then runs at the
+    // card's link rate.  These are threads of our own and not workers_: the decode loop's input() hands the PLE
+    // dequant of a batch to workers_ and waits for it, so touching there stalled decode (49 + 96 ms in a
+    // prompt-end park of a 130K prompt) every time a parked conversation was saved while the prompt was still
+    // being answered.
+    if ((size_t) n * card_row_bytes() >= (1u << 20)) {
+        const size_t bytes = (size_t) n * card_row_bytes(), page = 4096, chunk = 1u << 20;
+#if defined(__linux__)
+        // One 4 KiB first touch per page costs ~130 ms for 1.4 GiB.  With transparent huge pages asked for, the
+        // first write in each 2 MiB page faults one huge page and the same range is warm in ~40 ms; a host that
+        // gives none of them still faults every page (only slower), so the loop below needs no other change.
+        {
+            const uintptr_t a = (uintptr_t) dst & ~(uintptr_t) 4095;
+            const uintptr_t b = ((uintptr_t) dst + bytes + 4095) & ~(uintptr_t) 4095;
+            if (b > a) (void) madvise((void*) a, (size_t) (b - a), MADV_HUGEPAGE);
+        }
+#endif
         const int pieces = (int) ((bytes + chunk - 1) / chunk);
-        on_threads(pieces, [&](int i) {
-            const size_t a = (size_t) i * chunk, b = std::min(bytes, a + chunk);
+        const int nt = std::min(pieces, 16);
+        const size_t part = (bytes + (size_t) nt - 1) / (size_t) nt;
+        auto touch = [&](int i) {
+            const size_t a = (size_t) i * part, b = std::min(bytes, a + part);
             for (size_t k = a; k < b; k += page) dst[k] = 0;
-        });
+        };
+        std::vector<std::thread> th;
+        th.reserve((size_t) nt - 1);
+        for (int i = 1; i < nt; ++i) th.emplace_back(touch, i);
+        touch(0);
+        for (std::thread& t : th) t.join();
     }
     const double sv_touch = sv_ms(sv0);
 
@@ -6321,6 +6406,9 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
             if (ring > 0) {
                 std::memcpy(dst, (const uint8_t*) B.h_k_q4 + at, bytes); dst += bytes;
                 std::memcpy(dst, (const uint8_t*) B.h_v_q4 + at, bytes); dst += bytes;
+            } else if (parked_rows) {
+                staged_d2h((const uint8_t*) B.k_q4 + at, q4_row, dst, q4_row, q4_row, (size_t) n, "save rows k_q4"); dst += bytes;
+                staged_d2h((const uint8_t*) B.v_q4 + at, q4_row, dst, q4_row, q4_row, (size_t) n, "save rows v_q4"); dst += bytes;
             } else {
                 ck(cudaMemcpy(dst, (const uint8_t*) B.k_q4 + at, bytes, cudaMemcpyDeviceToHost), "save rows k_q4"); dst += bytes;
                 ck(cudaMemcpy(dst, (const uint8_t*) B.v_q4 + at, bytes, cudaMemcpyDeviceToHost), "save rows v_q4"); dst += bytes;
@@ -6355,6 +6443,8 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
         std::vector<RowCopy> jobs;
         const auto save = [&](const void* cache, bool host, size_t at, size_t pitch, size_t width) {
             if (host) jobs.push_back({(const uint8_t*) cache + at, dst, (size_t) n * width});
+            else if (parked_rows)
+                staged_d2h((const uint8_t*) cache + at, pitch, dst, width, width, (size_t) n, "save rows");
             else copy_rows(dst, width, (const uint8_t*) cache + at, pitch, width, (size_t) n, cudaMemcpyDeviceToHost, "save rows");
             dst += (size_t) n * width;
         };
@@ -6383,6 +6473,9 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
             if (ring > 0) {
                 std::memcpy(dst, (const uint8_t*) B.h_keys + at, bytes); dst += bytes;
                 std::memcpy(dst, (const uint8_t*) B.h_vals + at, bytes); dst += bytes;
+            } else if (parked_rows) {
+                staged_d2h((const uint8_t*) B.keys + at, row, dst, row, row, (size_t) n, "save rows"); dst += bytes;
+                staged_d2h((const uint8_t*) B.vals + at, row, dst, row, row, (size_t) n, "save rows"); dst += bytes;
             } else {
                 ck(cudaMemcpy(dst, (const uint8_t*) B.keys + at, bytes, cudaMemcpyDeviceToHost), "save rows"); dst += bytes;
                 ck(cudaMemcpy(dst, (const uint8_t*) B.vals + at, bytes, cudaMemcpyDeviceToHost), "save rows"); dst += bytes;
@@ -6403,16 +6496,28 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
                 const size_t qb = (size_t) idx_dim_;
                 const size_t sb = sizeof(uint16_t);
                 uint8_t* d0 = dst + (size_t) (b0 * r + r - 1 - first) * key_b;
-                ck(cudaMemcpy2D(d0, (size_t) r * key_b,
-                                static_cast<const uint8_t*>(B.idx_pool) + (size_t) b0 * qb, qb, qb, (size_t) (b1 - b0),
-                                cudaMemcpyDeviceToHost), "save idx_pool_q");
-                ck(cudaMemcpy2D(d0 + qb, (size_t) r * key_b,
-                                B.idx_pool_s + (size_t) b0, sb, sb, (size_t) (b1 - b0),
-                                cudaMemcpyDeviceToHost), "save idx_pool_s");
+                if (parked_rows) {
+                    staged_d2h(static_cast<const uint8_t*>(B.idx_pool) + (size_t) b0 * qb, qb, d0, (size_t) r * key_b, qb,
+                               (size_t) (b1 - b0), "save idx_pool_q");
+                    staged_d2h(B.idx_pool_s + (size_t) b0, sb, d0 + qb, (size_t) r * key_b, sb, (size_t) (b1 - b0),
+                               "save idx_pool_s");
+                } else {
+                    ck(cudaMemcpy2D(d0, (size_t) r * key_b,
+                                    static_cast<const uint8_t*>(B.idx_pool) + (size_t) b0 * qb, qb, qb, (size_t) (b1 - b0),
+                                    cudaMemcpyDeviceToHost), "save idx_pool_q");
+                    ck(cudaMemcpy2D(d0 + qb, (size_t) r * key_b,
+                                    B.idx_pool_s + (size_t) b0, sb, sb, (size_t) (b1 - b0),
+                                    cudaMemcpyDeviceToHost), "save idx_pool_s");
+                }
             } else {
-                ck(cudaMemcpy2D(dst + (size_t) (b0 * r + r - 1 - first) * key_b, (size_t) r * key_b,
-                                (const uint8_t*) B.idx_pool + (size_t) b0 * key_b, key_b, key_b, (size_t) (b1 - b0),
-                                cudaMemcpyDeviceToHost), "save idx_pool");
+                if (parked_rows)
+                    staged_d2h((const uint8_t*) B.idx_pool + (size_t) b0 * key_b, key_b,
+                               dst + (size_t) (b0 * r + r - 1 - first) * key_b, (size_t) r * key_b, key_b,
+                               (size_t) (b1 - b0), "save idx_pool");
+                else
+                    ck(cudaMemcpy2D(dst + (size_t) (b0 * r + r - 1 - first) * key_b, (size_t) r * key_b,
+                                    (const uint8_t*) B.idx_pool + (size_t) b0 * key_b, key_b, key_b, (size_t) (b1 - b0),
+                                    cudaMemcpyDeviceToHost), "save idx_pool");
             }
         }
         dst += (size_t) n * key_b;

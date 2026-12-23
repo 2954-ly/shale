@@ -12096,6 +12096,12 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     if (R > rows_) throw std::logic_error("step: more rows than a call takes");
     const bool do_sample = !picks && want_sample && gpu_sample_.ready && step_sample_params_.temperature > 0.0f &&
                            R >= 1 && R <= std::min(8, gpu_sample_.max_rows);
+    // Exact temp>0 pruned sampling (top_k <= 32, no penalty): LM head emits only the exact top-K candidates per row
+    // into the sampler candidate buffers; the unchanged select kernel does top-k/top-p/min-p/temperature.
+    const bool pruned_batch = do_sample && !tp2() && step_sample_params_.n_pen == 0 && lmhead_prune_.ready &&
+                              output_.scale == 1.0f && step_sample_params_.top_k >= 1 &&
+                              step_sample_params_.top_k <= 32 &&
+                              kernels::lmhead_prune_sm75_topk_ready(&lmhead_prune_);
     picks_ = picks;
     graph_room();
 
@@ -12211,6 +12217,16 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
             ck(cudaMemcpyAsync(h_picks_ + r0, d_picks_ + r0, (size_t) m * sizeof(Likeliest), cudaMemcpyDeviceToHost,
                                cs(st_)),
                "logits");
+        } else if (pruned_batch) {
+            const int k = step_sample_params_.top_k;
+            for (int c0 = 0; c0 < m; c0 += 8) {
+                const int cm = std::min(8, m - c0);
+                kernels::lmhead_prune_sm75_topk(
+                    &lmhead_prune_, xn_ + (size_t) c0 * n_embd_,
+                    gpu_sample_.d_cand_val + (size_t) (r0 + c0) * kernels::kGpuSampleCandStride,
+                    gpu_sample_.d_cand_id + (size_t) (r0 + c0) * kernels::kGpuSampleCandStride,
+                    gpu_sample_.d_cand_cnt + (r0 + c0), cm, k, kernels::kGpuSampleCandStride, st_);
+            }
         } else {
             lin(output_, xn_, lg, m);
             finish_logits(lg, m);
@@ -12637,7 +12653,13 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         if (!(out_done[0] && out_done[1])) logits_rows(0, R);
         if (do_sample) {
             // batch GPU sampling: all R rows are in wlogits_ on the card; sample them there, 4 B a row back
-            if (kernels::gpu_sample_sm75_launch(&gpu_sample_, wlogits_, n_vocab_, R, step_sample_params_, st_)) {
+            if (pruned_batch) {
+                // exact temp>0 pruned path: candidates already in d_cand_* (logits_rows); select kernel only
+                kernels::gpu_sample_sm75_set_exec_params(&gpu_sample_, step_sample_params_);
+                sampled_ok_ = kernels::gpu_sample_sm75_launch_graphed_pruned(&gpu_sample_, n_vocab_, R, st_);
+                sampled_penalized_ = false;
+                sampled_n_ = R;
+            } else if (kernels::gpu_sample_sm75_launch(&gpu_sample_, wlogits_, n_vocab_, R, step_sample_params_, st_)) {
                 sampled_ok_ = true;
                 sampled_penalized_ = false;
                 sampled_n_ = R;
@@ -13310,6 +13332,21 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
                 kernels::lmhead_prune_sm75_picks(&lmhead_prune_, h + (size_t) (m - 1) * n_embd_, d_picks_, 1, st_);
                 ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)), "logits");
                 return;
+            }
+            if (do_sample && !tp2() && gpu_sample_.ready && eval_sample_params_.n_pen == 0 && lmhead_prune_.ready &&
+                output_.scale == 1.0f && eval_sample_params_.top_k >= 1 && eval_sample_params_.top_k <= 32 &&
+                kernels::lmhead_prune_sm75_topk_ready(&lmhead_prune_)) {
+                // exact temp>0 pruned sampling: LM head emits the exact top-K candidates; select kernel samples
+                kernels::lmhead_prune_sm75_topk(&lmhead_prune_, h + (size_t) (m - 1) * n_embd_, gpu_sample_.d_cand_val,
+                                                gpu_sample_.d_cand_id, gpu_sample_.d_cand_cnt, 1,
+                                                eval_sample_params_.top_k, kernels::kGpuSampleCandStride, st_);
+                kernels::gpu_sample_sm75_set_exec_params(&gpu_sample_, eval_sample_params_);
+                if (kernels::gpu_sample_sm75_launch_graphed_pruned(&gpu_sample_, n_vocab_, 1, st_)) {
+                    sampled_ok_ = true;
+                    sampled_penalized_ = false;
+                    sampled_n_ = 1;
+                    return;
+                }
             }
             lin(output_, h + (size_t) (m - 1) * n_embd_, logits_, 1);
             finish_logits(logits_, 1);
@@ -14555,6 +14592,12 @@ void Engine::window(const int32_t* tokens, int t) {
     picks_ = picks;
     const bool do_sample = !picks && std::exchange(eval_sample_, false) && gpu_sample_.ready &&
                            eval_sample_params_.temperature > 0.0f && t >= 1 && t <= gpu_sample_.max_rows;
+    // exact temp>0 pruned sampling (t <= 8, 1 <= top_k <= 32, no penalty): LM head emits the exact top-K
+    // candidates and the unchanged select kernel does top-k/top-p/min-p/temperature/spec rejection.
+    const bool lmh_topk = do_sample && !tp2() && gpu_sample_.ready && eval_sample_params_.n_pen == 0 &&
+                          lmhead_prune_.ready && output_.scale == 1.0f && t >= 1 && t <= 8 &&
+                          eval_sample_params_.top_k >= 1 && eval_sample_params_.top_k <= 32 &&
+                          kernels::lmhead_prune_sm75_topk_ready(&lmhead_prune_);
     sampled_ok_ = false;
     sampled_penalized_ = false;
     sampled_n_ = 0;
@@ -14578,13 +14621,14 @@ void Engine::window(const int32_t* tokens, int t) {
                                 tp_vocab_n_ <= 131072;
         if (picks && t <= 8 && lmhead_prune_.ready && output_.scale == 1.0f) tail_mode = 2;
         else if (picks) tail_mode = 3;
+        else if (lmh_topk) tail_mode = 7;
         else if (do_sample && eval_sample_params_.n_pen == 0) tail_mode = tp2_fast32 ? 5 : 1;
         else if (do_sample && eval_sample_params_.n_pen > 0 &&
                  eval_sample_params_.n_pen <= kernels::kGpuSampleMaxPen &&
                  kernels::gpu_penalty_v05_enabled()) tail_mode = tp2_fast32 ? 6 : 4;
     }
     if (tail_mode != 0) {
-        if (tail_mode == 1 || tail_mode == 4 || tail_mode == 5 || tail_mode == 6) {
+        if (tail_mode == 1 || tail_mode == 4 || tail_mode == 5 || tail_mode == 6 || tail_mode == 7) {
             kernels::gpu_sample_sm75_set_exec_params(&gpu_sample_, eval_sample_params_);
             sampled_ok_ = true;
             sampled_penalized_ = (tail_mode == 4 || tail_mode == 6);
@@ -14617,6 +14661,12 @@ void Engine::window(const int32_t* tokens, int t) {
                         ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost,
                                            cs(st_)),
                            "logits");
+                    } else if (tail_mode == 7) {
+                        // exact temp>0 pruned sampling: exact top-K candidates -> unchanged select kernel
+                        kernels::lmhead_prune_sm75_topk(&lmhead_prune_, h, gpu_sample_.d_cand_val,
+                                                        gpu_sample_.d_cand_id, gpu_sample_.d_cand_cnt, t,
+                                                        eval_sample_params_.top_k, kernels::kGpuSampleCandStride, st_);
+                        kernels::gpu_sample_sm75_launch_graphed_pruned(&gpu_sample_, n_vocab_, t, st_);
                     } else {
                         lin(output_, h, wlogits_, t);
                         finish_logits(wlogits_, t);
@@ -14669,6 +14719,17 @@ void Engine::window(const int32_t* tokens, int t) {
             ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
                "logits");
             if (want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
+        } else if (lmh_topk) {
+            // exact temp>0 pruned sampling outside the tail graph
+            kernels::lmhead_prune_sm75_topk(&lmhead_prune_, h, gpu_sample_.d_cand_val, gpu_sample_.d_cand_id,
+                                            gpu_sample_.d_cand_cnt, t, eval_sample_params_.top_k,
+                                            kernels::kGpuSampleCandStride, st_);
+            kernels::gpu_sample_sm75_set_exec_params(&gpu_sample_, eval_sample_params_);
+            if (kernels::gpu_sample_sm75_launch_graphed_pruned(&gpu_sample_, n_vocab_, t, st_)) {
+                sampled_ok_ = true;
+                sampled_penalized_ = false;
+                sampled_n_ = t;
+            }
         } else {
             lin(output_, h, wlogits_, t);
             finish_logits(wlogits_, t);

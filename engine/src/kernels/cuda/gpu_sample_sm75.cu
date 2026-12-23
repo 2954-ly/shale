@@ -1009,6 +1009,18 @@ static bool gpu_sample_d4_inline_ep_on() {
     return on;
 }
 
+// Copy GpuSampleExecParams from mapped pinned host memory into d_exec_params.  The pruned temp>0 path
+// skips row_max (the D4-2 inline copy site), so it copies the packet in its own tiny node; graph-capturable
+// and reads host memory at replay time, exactly like the inline copy.
+__global__ void gpu_sample_ep_copy_sm75_kernel(GpuSampleExecParams* __restrict__ d_ep,
+                                               const GpuSampleExecParams* __restrict__ h_ep) {
+    constexpr int kWords = int(sizeof(GpuSampleExecParams) / sizeof(uint32_t));
+    static_assert(sizeof(GpuSampleExecParams) % sizeof(uint32_t) == 0, "GpuSampleExecParams must be 4-byte aligned");
+    if (threadIdx.x < kWords) {
+        reinterpret_cast<uint32_t*>(d_ep)[threadIdx.x] = reinterpret_cast<const uint32_t*>(h_ep)[threadIdx.x];
+    }
+}
+
 bool gpu_sample_sm75_launch_graphed(GpuSampleState* st, float* d_logits, int n_vocab, int n_rows, void* stream,
                                     bool with_penalty) {
     if (!st || !st->ready || !d_logits || !st->d_exec_params || !st->h_exec_params ||
@@ -1046,6 +1058,27 @@ bool gpu_sample_sm75_launch_graphed(GpuSampleState* st, float* d_logits, int n_v
 
     if (cudaMemcpyAsync(st->h_sampled, st->d_sampled, size_t(n_rows) * sizeof(int32_t),
                         cudaMemcpyDeviceToHost, cs) != cudaSuccess) return false;
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool gpu_sample_sm75_launch_graphed_pruned(GpuSampleState* st, int n_vocab, int n_rows, void* stream) {
+    if (!st || !st->ready || !st->d_exec_params || !st->h_exec_params || !st->d_cand_val || !st->d_cand_id ||
+        !st->d_cand_cnt || n_vocab <= 0 || n_rows <= 0 || n_rows > st->max_rows)
+        return false;
+    const cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    if (gpu_sample_d4_inline_ep_on()) {
+        gpu_sample_ep_copy_sm75_kernel<<<1, 128, 0, cs>>>(st->d_exec_params, st->h_exec_params);
+    } else if (cudaMemcpyAsync(st->d_exec_params, st->h_exec_params, sizeof(GpuSampleExecParams),
+                               cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+        return false;
+    }
+    const dim3 grid_row{1u, static_cast<unsigned>(n_rows), 1u};
+    gpu_sample_select_kernel<<<grid_row, 256, 0, cs>>>(
+        st->d_cand_val, st->d_cand_id, st->d_cand_cnt, st->d_sum_exp, n_vocab, st->d_exec_params,
+        st->d_draft_slots ? st->d_draft_slots + st->draft_slot_base : nullptr, st->d_sampled);
+    if (cudaMemcpyAsync(st->h_sampled, st->d_sampled, size_t(n_rows) * sizeof(int32_t), cudaMemcpyDeviceToHost, cs) !=
+        cudaSuccess)
+        return false;
     return cudaGetLastError() == cudaSuccess;
 }
 

@@ -4389,6 +4389,10 @@ q4_gdn_conv_l2_gates_kernel(const float* qkv_gate, const float* beta_alpha,
 // 128 threads/block (4 warps/block -> 1024 blocks for v_heads=32, s_dim=128): 99.8% wave efficiency on 114-SM 4090 D
 // and 99.6% on 170-SM 5090 (eliminating the 128-block wave-tail penalty).  Streaming stores (__stcs) for snapshots keep
 // write-only snapshot traffic (up to 441 MB/step at window=8) from evicting hot weights out of L2 cache.
+// Q3-opt: COL columns a warp (4) instead of one, sharing a warp's query, key, decay and share loads across the
+// COL updates: the same arithmetic, sum order and stores per column as before, so bit-for-bit identical; a third
+// less time on sm_75 when rows >= 2 (q3-opt/gdn.md).  A block stays 128 threads (4 warps, 16 columns), so the grid
+// is 8 blocks a head (256 for s_dim 128) rather than 32.
 template <int PER>
 __global__ void __launch_bounds__(128)
 q4_gdn_state_reg_kernel(const float* qkv, const float* decay,
@@ -4397,66 +4401,91 @@ q4_gdn_state_reg_kernel(const float* qkv, const float* decay,
                         float* snap, size_t stride, unsigned snaps) {
     pdl_trigger();
     pdl_wait();
-    const int per_head = dim / int(blockDim.x / WARP);
+    constexpr int COL = 4;
+    const int warps = int(blockDim.x / WARP);
+    const int per_head = dim / (warps * COL);
     const int h = blockIdx.x / per_head, hk = h % k_heads;
-    const int j = (blockIdx.x % per_head) * int(blockDim.x / WARP) + int(threadIdx.x / WARP);
+    const int base = (blockIdx.x % per_head) * (warps * COL) + int(threadIdx.x / WARP) * COL;
     const int lane = threadIdx.x & (WARP - 1);
-    if (j >= dim) return;
+    if (base + COL > dim) return;
     const size_t keys = (size_t) dim * k_heads;
     const size_t d_inner = (size_t) dim * n_head;
     const size_t row_n = 2 * keys + d_inner;
-    const size_t mine = ((size_t) h * dim + j) * dim;
-    float* col = s + mine;
-    float c[PER];
+    const size_t hm = (size_t) h * dim;
+    float* colp[COL];
+    float c[COL][PER];
 #pragma unroll
-    for (int k = 0; k < PER; ++k) c[k] = col[lane + k * WARP];
+    for (int cc = 0; cc < COL; ++cc) {
+        colp[cc] = s + (hm + base + cc) * dim;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) c[cc][k] = colp[cc][lane + k * WARP];
+    }
 
-    float qa[PER], ka[PER], va = 0.0f, da = 0.0f, sa = 0.0f;
-    auto fetch = [&](int row, float* q, float* kk, float& v, float& dc, float& sh) {
+    float qa[PER], ka[PER], qb[PER], kb[PER];
+    float va[COL], vb[COL];
+    float da = 0.0f, sa = 0.0f, db = 0.0f, sb = 0.0f;
+    auto fetch = [&](int row, float* q, float* kk, float* v, float& dc, float& sh) {
         const float* x = qkv + (size_t) row * row_n;
 #pragma unroll
         for (int k = 0; k < PER; ++k) {
             q[k] = x[(size_t) hk * dim + lane + k * WARP];
             kk[k] = x[keys + (size_t) hk * dim + lane + k * WARP];
         }
-        v = x[2 * keys + (size_t) h * dim + j];
+#pragma unroll
+        for (int cc = 0; cc < COL; ++cc) v[cc] = x[2 * keys + hm + base + cc];
         dc = decay[(size_t) row * n_head + h];
         sh = share[(size_t) row * n_head + h];
     };
-    if (rows > 0) fetch(0, qa, ka, va, da, sa);
-    for (int row = 0; row < rows; ++row) {
-        float qb[PER], kb[PER], vb = 0.0f, db = 0.0f, sb = 0.0f;
-        if (row + 1 < rows) fetch(row + 1, qb, kb, vb, db, sb);
-        float sk = 0.0f;
+    auto body = [&](auto row_count) {
+        const int R = row_count;
+        if (R > 0) fetch(0, qa, ka, va, da, sa);
+        for (int row = 0; row < R; ++row) {
+            if (row + 1 < R) fetch(row + 1, qb, kb, vb, db, sb);
+            float* m[COL];
 #pragma unroll
-        for (int k = 0; k < PER; ++k) sk = fmaf(da * c[k], ka[k], sk);
-        sk = warp_sum(sk);
-        const float delta = (va - sk) * sa;
-        float o = 0.0f;
-        float* m = snap_of(snap, stride, snaps, row);
-        if (m) m += mine;
+            for (int cc = 0; cc < COL; ++cc) {
+                m[cc] = snap_of(snap, stride, snaps, row);
+                if (m[cc]) m[cc] += (hm + base + cc) * dim;
+            }
 #pragma unroll
-        for (int k = 0; k < PER; ++k) {
-            const int i = lane + k * WARP;
-            const float nv = fmaf(da, c[k], ka[k] * delta);
-            c[k] = nv;
+            for (int cc = 0; cc < COL; ++cc) {
+                const int j = base + cc;
+                float sk = 0.0f;
+#pragma unroll
+                for (int k = 0; k < PER; ++k) sk = fmaf(da * c[cc][k], ka[k], sk);
+                sk = warp_sum(sk);
+                const float delta = (va[cc] - sk) * sa;
+                float o = 0.0f;
+#pragma unroll
+                for (int k = 0; k < PER; ++k) {
+                    const int i = lane + k * WARP;
+                    const float nv = fmaf(da, c[cc][k], ka[k] * delta);
+                    c[cc][k] = nv;
 #if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
-            if (m) __stcs(m + i, nv);
+                    if (m[cc]) __stcs(m[cc] + i, nv);
 #else
-            if (m) m[i] = nv;
+                    if (m[cc]) m[cc][i] = nv;
 #endif
-            o = fmaf(nv, qa[k], o);
+                    o = fmaf(nv, qa[k], o);
+                }
+                o = warp_sum(o);
+                if (lane == 0) out[(size_t) row * d_inner + hm + j] = o;
+            }
+#pragma unroll
+            for (int k = 0; k < PER; ++k) qa[k] = qb[k], ka[k] = kb[k];
+#pragma unroll
+            for (int cc = 0; cc < COL; ++cc) va[cc] = vb[cc];
+            da = db;
+            sa = sb;
         }
-        o = warp_sum(o);
-        if (lane == 0) out[(size_t) row * d_inner + (size_t) h * dim + j] = o;
+    };
+    if (rows == 1) body(1);
+    else if (rows == 2) body(2);
+    else body(rows);
 #pragma unroll
-        for (int k = 0; k < PER; ++k) qa[k] = qb[k], ka[k] = kb[k];
-        va = vb;
-        da = db;
-        sa = sb;
-    }
+    for (int cc = 0; cc < COL; ++cc)
 #pragma unroll
-    for (int k = 0; k < PER; ++k) col[lane + k * WARP] = c[k];
+        for (int k = 0; k < PER; ++k) colp[cc][lane + k * WARP] = c[cc][k];
 }
 
 // Shale v0.5 D4-1: Stream-ordered 1-int device write (no copy-engine switch, 0 spills).
@@ -8035,9 +8064,10 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
                s_dim, k_heads, v_heads, rows, eps, snap_past, stride, sn_p);
     launched("q4_gdn_conv_l2_gates");
 
-    const int columns = std::min(s_dim, 128 / WARP);
+    // 4 columns a warp, 4 warps a block: 16 columns a block, 8 blocks a head for s_dim 128 (q3-opt: gdn.md)
+    const int columns = 16;
     const int blocks = v_heads * ((s_dim + columns - 1) / columns);
-    const int threads = columns * WARP;
+    const int threads = 128;
     launch_pdl(q4_gdn_state_reg_kernel<4>, dim3(blocks), dim3(threads), 0, cs(stream),
                qkv_tmp, alpha_tmp, beta_tmp, state, out, s_dim, v_heads, k_heads, rows, snap_state, stride, sn_s);
     launched("q4_gdn_state_reg");
