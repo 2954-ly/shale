@@ -4213,6 +4213,12 @@ class SharedSettings(unittest.TestCase):
 
 
 class TemplateCaps(unittest.TestCase):
+    def test_reasoning_effort_levels_are_empty_without_template_support(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "chat_template.jinja"
+            path.write_text("{{ messages[-1].content }}", encoding="utf-8")
+            self.assertEqual(ChatTemplate(path).caps["reasoning_effort_levels"], [])
+
     def test_probe_errors_are_logged_and_swallowed(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "chat_template.jinja"
