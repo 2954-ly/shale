@@ -6239,12 +6239,56 @@ size_t Qwen4::card_row_bytes() const {
     return kv_b + idx_b;
 }
 
+void Qwen4::run_row_copies(std::vector<RowCopy>& jobs) {
+    if (jobs.empty()) return;
+    if (jobs.size() > 1 && workers_) {
+        workers_->run((int) jobs.size(), [&](int i) {
+            const RowCopy& j = jobs[(size_t) i];
+            std::memcpy(j.dst, j.src, j.bytes);
+        });
+        return;
+    }
+    for (const RowCopy& j : jobs) std::memcpy(j.dst, j.src, j.bytes);
+}
+
+void Qwen4::park_prepare_extra() {
+    if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "park prepare kv_stream");
+}
+
 void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     if (first < 0 || n < 0 || first + n > opt_.max_context)
         throw std::logic_error("save_rows: the rows are outside the context");
-    ck(cudaStreamSynchronize(cs(st_)), "save rows");
-    if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "save rows kv_stream");
+    // save_rows_parked(): park_prepare() drained the streams on the main thread; the copy thread must not
+    // synchronize them, as the main thread may be recording a graph on them (which a sync from another thread
+    // breaks).  Layouts whose rows live in a ring or outside the caches need the streams drained here: not this
+    // path, so the eager park is skipped and the ordinary park() copies them between requests.
+    if (t_skip_row_stream_sync && (basinkv_on() || kv_ring() > 0))
+        throw std::logic_error("prepark: the kv layout needs a synchronous save");
+    if (!t_skip_row_stream_sync) {
+        ck(cudaStreamSynchronize(cs(st_)), "save rows");
+        if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "save rows kv_stream");
+    }
     if (n == 0) return;
+    const bool dbg_save = std::getenv("STRATA_DEBUG_STATE") != nullptr;
+    const auto sv0 = std::chrono::steady_clock::now();
+    const auto sv_ms = [](std::chrono::steady_clock::time_point a) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
+    };
+
+    // A parked conversation's rows go into a pageable buffer that was just made (or was given back to the OS and
+    // is faulted again): the first write to every 4 KiB page faulted the page in during the copy, which made a
+    // 360 MiB park() take ~190 ms, almost all of it page faults.  Touch one byte of each page from the CPU
+    // workers first, so the faults are spread over the worker threads (~25 ms), and the copy into warm pages then
+    // runs at the card's link rate (~30 ms).
+    if (workers_ && (size_t) n * card_row_bytes() >= (1u << 20)) {
+        const size_t bytes = (size_t) n * card_row_bytes(), chunk = 1u << 20, page = 4096;
+        const int pieces = (int) ((bytes + chunk - 1) / chunk);
+        on_threads(pieces, [&](int i) {
+            const size_t a = (size_t) i * chunk, b = std::min(bytes, a + chunk);
+            for (size_t k = a; k < b; k += page) dst[k] = 0;
+        });
+    }
+    const double sv_touch = sv_ms(sv0);
 
     if (basinkv_on()) {
         const size_t row = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t), bytes = (size_t) n * row;
@@ -6308,8 +6352,9 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
                 r += step;
             }
         };
+        std::vector<RowCopy> jobs;
         const auto save = [&](const void* cache, bool host, size_t at, size_t pitch, size_t width) {
-            if (host) std::memcpy(dst, (const uint8_t*) cache + at, (size_t) n * width);
+            if (host) jobs.push_back({(const uint8_t*) cache + at, dst, (size_t) n * width});
             else copy_rows(dst, width, (const uint8_t*) cache + at, pitch, width, (size_t) n, cudaMemcpyDeviceToHost, "save rows");
             dst += (size_t) n * width;
         };
@@ -6329,6 +6374,7 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
                 save(h ? (const void*) B.h_v_scales : (const void*) B.v_scales, h, (size_t) first * (h ? v_srow : ps_v), ps_v, v_srow);
             }
         }
+        run_row_copies(jobs);
     } else {
         const size_t row = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
         const size_t at = (size_t) first * row, bytes = (size_t) n * row;
@@ -6371,6 +6417,9 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
         }
         dst += (size_t) n * key_b;
     }
+    if (dbg_save)
+        std::fprintf(stderr, "DBG save_rows: n=%lld touch=%.1f copy=%.1f total=%.1f ms\n", (long long) n, sv_touch,
+                     sv_ms(sv0) - sv_touch, sv_ms(sv0));
 }
 
 void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
@@ -6446,8 +6495,9 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
             }
             src += (size_t) count * width;
         };
+        std::vector<RowCopy> jobs;
         const auto load = [&](void* cache, bool host, size_t at, size_t pitch, size_t width) {
-            if (host) std::memcpy((uint8_t*) cache + at, src + (size_t) (first - from) * width, (size_t) n * width);
+            if (host) jobs.push_back({src + (size_t) (first - from) * width, (uint8_t*) cache + at, (size_t) n * width});
             else copy_rows((uint8_t*) cache + at, pitch, src + (size_t) (first - from) * width, width, width,
                            (size_t) n, cudaMemcpyHostToDevice, "load rows");
             src += (size_t) count * width;
@@ -6468,6 +6518,7 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
                 load(h ? (void*) B.h_v_scales : (void*) B.v_scales, h, (size_t) first * (h ? v_srow : ps_v), ps_v, v_srow);
             }
         }
+        run_row_copies(jobs);
     } else {
         const size_t row = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
         const size_t at = (size_t) first * row, bytes = (size_t) n * row;

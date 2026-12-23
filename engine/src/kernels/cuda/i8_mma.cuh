@@ -257,6 +257,17 @@ __device__ __forceinline__ void i8m_mma16(int (&c)[4], uint32_t a0, uint32_t a1,
     i8m_mma8(c[2], c[3], a1, b0);
 #endif
 }
+// m16n8k16 with the i2f bias (0x4B400000) folded into the MMA's C operand: the integer accumulators come out as
+// (bias + sum), which i8m_i2f_bias turns into the exact float sum with one full-rate FADD instead of a quarter-rate I2F.
+__device__ __forceinline__ void i8m_mma16_bias(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t b0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    c[0] = c[1] = c[2] = c[3] = 0x4B400000;
+    i8m_mma16(c, a0, a1, b0);
+#else
+    i8m_mma8_bias(c[0], c[1], a0, b0);
+    i8m_mma8_bias(c[2], c[3], a1, b0);
+#endif
+}
 // Four 8 x 16-byte pieces of shared memory, a lane's 16 bytes at p (lanes 8 m to 8 m + 7: the rows of piece m): word
 // (lane & 3) of row (lane >> 2) of each piece, which is an MMA's operand as the tensor cores take it.  One instruction
 // for what took four 32-bit reads.
@@ -707,7 +718,22 @@ template <int T, int SOA_MODE>
 __device__ __forceinline__ void i8_load_soa(const uint8_t* mat, int row, int S_, int ib, int n_out, int K, uint32_t (&r)[I8NR<T>]) {
     static_assert(i8_iq_soa_type(T) && (SOA_MODE == 1 || SOA_MODE == 2));
     const int half = ib & 1;
-    if constexpr (SOA_MODE == 1) {
+    if constexpr (SOA_MODE == 1 && T == 21) {
+        // SHALE_V04_IQ3S_GU_16B: 16B block per 32-weight subblock; tile = 16 rows x 64 subblocks x 16 B
+        const int n_ff  = n_out >> 1;
+        const int is_up = (row >= n_ff) ? 1 : 0;
+        const int r_ff  = row - (is_up ? n_ff : 0);
+        const int tile_idx = (r_ff >> 6) * 8 + is_up * 4 + ((r_ff >> 4) & 3);
+        const int lr    = r_ff & 15;
+        const uint4 v = *reinterpret_cast<const uint4*>(mat + (size_t) tile_idx * 16384u + (size_t) lr * 1024u +
+                                                       (size_t) (S_ * 8 + ib) * 16u);
+        r[0] = v.x;
+        r[1] = v.y;
+        r[2] = v.z;
+        r[3] = v.w & 0xFFFFu;
+        r[4] = (v.w >> 16) & 0xFFu;
+        r[5] = v.w >> 24;
+    } else if constexpr (SOA_MODE == 1) {
         using TileT = typename std::conditional<T == 21, strata::kernels::GateUpSoaTile16_IQ3S,
                       typename std::conditional<T == 18, strata::kernels::GateUpSoaTile16_IQ3XXS,
                       typename std::conditional<T == 16, strata::kernels::GateUpSoaTile16_IQ2XXS,
@@ -1730,13 +1756,13 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR, SM75_COMPACT)) i8m_kern
                         if constexpr (MIN16) sm16 = *(const float2*) (s_x16 + (kq + h) * S16 + j0 + 2 * tg);
 #pragma unroll
                         for (int a = 0; a < NA; ++a) {
-                            int c[4] = {0, 0, 0, 0};
-                            i8m_mma16(c, A[h >> 1][a][2 * (h & 1)], A[h >> 1][a][2 * (h & 1) + 1], B[h]);
+                            int c[4];
+                            i8m_mma16_bias(c, A[h >> 1][a][2 * (h & 1)], A[h >> 1][a][2 * (h & 1) + 1], B[h]);
                             const float xa = x0[h >> 1], xb = x1[h >> 1];
-                            acc[a][n][0] = fmaf(i8m_i2f(c[0]), w0[h][a] * xa, acc[a][n][0]);
-                            acc[a][n][1] = fmaf(i8m_i2f(c[1]), w0[h][a] * xb, acc[a][n][1]);
-                            acc[a][n][2] = fmaf(i8m_i2f(c[2]), w1[h][a] * xa, acc[a][n][2]);
-                            acc[a][n][3] = fmaf(i8m_i2f(c[3]), w1[h][a] * xb, acc[a][n][3]);
+                            acc[a][n][0] = fmaf(i8m_i2f_bias(c[0]), w0[h][a] * xa, acc[a][n][0]);
+                            acc[a][n][1] = fmaf(i8m_i2f_bias(c[1]), w0[h][a] * xb, acc[a][n][1]);
+                            acc[a][n][2] = fmaf(i8m_i2f_bias(c[2]), w1[h][a] * xa, acc[a][n][2]);
+                            acc[a][n][3] = fmaf(i8m_i2f_bias(c[3]), w1[h][a] * xb, acc[a][n][3]);
                             if constexpr (MIN16) {
                                 acc[a][n][0] = fmaf(m0[h][a], sm16.x, acc[a][n][0]);
                                 acc[a][n][1] = fmaf(m0[h][a], sm16.y, acc[a][n][1]);
@@ -2322,12 +2348,12 @@ i8m_k128_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_byte
                     for (int h = 0; h < 2; ++h) {
 #pragma unroll
                         for (int a = 0; a < NA; ++a) {
-                            int c[4] = {0, 0, 0, 0};
-                            i8m_mma16(c, A[a][2 * h], A[a][2 * h + 1], B[h]);
-                            acc[a][n][0] = fmaf((float) c[0], w0[h][a] * xa, acc[a][n][0]);
-                            acc[a][n][1] = fmaf((float) c[1], w0[h][a] * xb, acc[a][n][1]);
-                            acc[a][n][2] = fmaf((float) c[2], w1[h][a] * xa, acc[a][n][2]);
-                            acc[a][n][3] = fmaf((float) c[3], w1[h][a] * xb, acc[a][n][3]);
+                            int c[4];
+                            i8m_mma16_bias(c, A[a][2 * h], A[a][2 * h + 1], B[h]);
+                            acc[a][n][0] = fmaf(i8m_i2f_bias(c[0]), w0[h][a] * xa, acc[a][n][0]);
+                            acc[a][n][1] = fmaf(i8m_i2f_bias(c[1]), w0[h][a] * xb, acc[a][n][1]);
+                            acc[a][n][2] = fmaf(i8m_i2f_bias(c[2]), w1[h][a] * xa, acc[a][n][2]);
+                            acc[a][n][3] = fmaf(i8m_i2f_bias(c[3]), w1[h][a] * xb, acc[a][n][3]);
                         }
                     }
                 }
@@ -2560,7 +2586,7 @@ template <int T, int SOA_MODE = 0>
 bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t* W, size_t mat_bytes, size_t row_bytes, int n_out, int K,
                      const uint8_t* X, const float* XD, const float* XS, const int32_t* bounds, int n_mats, int max_rows,
                      const int32_t* ids, const int32_t* from, const long long* at, float* Y, long long ldy,
-                     int64_t total_rows = 0, bool out_f16 = false) {
+                     int64_t total_rows = 0, bool out_f16 = false, int64_t routed_rows = 0) {
     int nj = max_rows <= 16 ? 1 : max_rows <= 32 ? 2 : max_rows <= 64 ? 4 : 8;
     const int wr = (SOA_MODE == 0 && i8m_rows(T, nj) == 128 && n_out >= 128 && i8m_tile_bytes<T>(8, 128, false) <= card.shared) ? 128 : 64;
     // The raw stage: whole stages, no piece before the matrices' start, rows of whole pieces for a type read so; and as
@@ -2587,9 +2613,15 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
             const long long kch = (max_rows + KMT - 1) / KMT;
             long long kgy = (long long) n_mats * kch;
             const uint32_t* ktasks = nullptr;
-            if ((m2a & 4) && n_mats > 1 && kch > 1 && total_rows > 0 && n_mats <= 16384 && kch <= 16383) {
-                const long long upper_tiles = (from != nullptr && (m12 & 2)) ? kgy : ((total_rows / KMT) + n_mats);
-                const bool want_tasks = (upper_tiles < kgy) || (from != nullptr && (m12 & 2));
+            // The rows a launch reaches: routed_rows where total_rows is not that.  With by-token rows (from != null)
+            // total_rows is the quantized token rows n, not the experts' rows bounds reach (rc, up to 8n), so the tile
+            // bound from total_rows would cut the last experts' rows off: without routed_rows such a launch keeps the
+            // full upper grid kgy (M12 bit 1), correct and now compacted where routed_rows is given.
+            const int64_t rrows = routed_rows > 0 ? routed_rows : total_rows;
+            const bool full_grid = from != nullptr && routed_rows <= 0 && (m12 & 2);
+            if ((m2a & 4) && n_mats > 1 && kch > 1 && rrows > 0 && n_mats <= 16384 && kch <= 16383) {
+                const long long upper_tiles = (from != nullptr && routed_rows <= 0) ? kgy : ((rrows / KMT) + n_mats);
+                const bool want_tasks = (upper_tiles < kgy) || full_grid;
                 if (want_tasks && upper_tiles <= 65535) {
                     uint32_t* d_tasks = i8m_task_buf(dev, (size_t) (upper_tiles + 1), s);
                     if (d_tasks != nullptr) {
@@ -2728,8 +2760,8 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
 #if !defined(__HIPCC__)
     // Shale v0.4 M2-A (bit 2): Compact active-tile task table for grouped MoE prefill.
     // Mathematical upper bound on active tiles: floor(total_rows / mt) + n_mats (zero host sync!).
-    if ((m2a & 4) && n_mats > 1 && ch > 1 && total_rows > 0 && n_mats <= 16384 && ch <= 16383) {
-        const long long upper_tiles = (total_rows / mt) + n_mats;
+    if ((m2a & 4) && n_mats > 1 && ch > 1 && (routed_rows > 0 || total_rows > 0) && n_mats <= 16384 && ch <= 16383) {
+        const long long upper_tiles = ((routed_rows > 0 ? routed_rows : total_rows) / mt) + n_mats;
         if (upper_tiles < gy && upper_tiles <= 65535) {
             uint32_t* d_tasks = i8m_task_buf(dev, (size_t) (upper_tiles + 1), s);
             if (d_tasks != nullptr) {
@@ -2746,7 +2778,7 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
         const int per = (int) (65535 / ch);
         for (int m0 = 0; m0 < n_mats; m0 += per)
             if (!i8m_launch_type<T, SOA_MODE>(card, dev, s, at ? W : W + (size_t) m0 * mat_bytes, mat_bytes, row_bytes, n_out, K, X, XD, XS,
-                                    bounds + m0, n_mats - m0 < per ? n_mats - m0 : per, max_rows, ids, from, at ? at + m0 : nullptr, Y, ldy, total_rows))
+                                    bounds + m0, n_mats - m0 < per ? n_mats - m0 : per, max_rows, ids, from, at ? at + m0 : nullptr, Y, ldy, total_rows, false, routed_rows))
                 return false;
         return true;
     }

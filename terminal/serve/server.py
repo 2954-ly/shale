@@ -927,6 +927,8 @@ class StrataEngine:
     last_err = None                      # #997: an ERR that was its last stdout line (death_note says it)
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
     turn_ids = frozenset()               # Service: the tokens that open a chat turn (turn_key()); survives restart()
+    system_id = None                     # Service: the token the system role is at the start of a turn ("system"), keep_key()
+    KEEP_MIN_TOKENS = 2048               # keep_key(): a system/tools prefix shorter than this is not worth a checkpoint
     # Service: the tokens the engine itself ends a reply on (its default --eos-ids); survives restart().  A slot request
     # whose last token is one of them has its BDONE right behind it.  EOS_IDS is ChatML's: a Gemma reply ending at
     # <turn|> was taken for a consumer that left early, and the slot went down the BSTOP path (#1994, #1603).
@@ -1686,6 +1688,27 @@ class StrataEngine:
         at = next((i for i in range(len(ids) - 1, 0, -1) if ids[i] in self.turn_ids), None)
         return f" turn_at={at}" if at is not None else ""
 
+    def keep_key(self, ids) -> str:
+        """`keep_at=POS`: where the prompt's static system/tools prefix ends: the first turn that is not a system
+        one (a template may write the tools and the agent's system prompt as two system turns), when that prefix is
+        an agent prompt's worth (KEEP_MIN_TOKENS) and the prompt goes on past it.  strata-poly keeps a checkpoint of
+        its own there, one that is not dropped while the conversation lives.  A new chat of the same agent starts
+        with that prefix and then its own user message, so a checkpoint at its end is where it goes on from instead
+        of reading the prefix again.  turn_at is where the prompt's last turn opens - at the end of this chat's own
+        prompt, which no other chat comes back to (the prompt that wrote it goes on from the reply).  A prompt whose
+        first turn is not the system one has no shared start: none."""
+        tid, sid = self.turn_ids, self.system_id
+        if not tid or sid is None or len(ids) < 4 or ids[0] not in tid or ids[1] != sid:
+            return ""
+        keep = None
+        for o in range(len(ids) - 1):
+            if ids[o] in tid and ids[o + 1] != sid:
+                keep = o
+                break
+        if keep is None or keep < self.KEEP_MIN_TOKENS or keep >= len(ids) - 2:
+            return ""
+        return f" keep_at={keep}"
+
     def _send(self, text: str, proc0=None):
         btrace("send>", text[:60])
         wlock = getattr(self, "wlock", None)
@@ -2405,7 +2428,7 @@ class StrataEngine:
         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}, hy4=getattr(self, "hy4_engine", False))   # (the hold's key goes on per leg: leg_keys below)
         # turn_at as the one-request path sends it: the engine reads a prompt in calls that stop at that checkpoint,
         # and Inkling 2's greedy answer depends on how a prompt's rows are grouped into calls
-        keys0 += "" if getattr(self, "hy4_engine", False) else self.turn_key(ids)
+        keys0 += "" if getattr(self, "hy4_engine", False) else self.turn_key(ids) + self.keep_key(ids)
         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
         # cancel Event: several requests read control lines at once, and the engine's lp_lines is one attribute.
@@ -3026,7 +3049,7 @@ class StrataEngine:
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         hy4 = getattr(self, 'hy4_engine', False)
-        keys = self.sampling_keys(sampling or {}, hy4=hy4) + ("" if hy4 else self.turn_key(ids))
+        keys = self.sampling_keys(sampling or {}, hy4=hy4) + ("" if hy4 else self.turn_key(ids) + self.keep_key(ids))
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -5105,6 +5128,8 @@ class Service:
         self.turn_ids = frozenset(t[0] for t in (tokenizer.encode(s, parse_special=True)
                                                  for s in openers) if len(t) == 1)
         self.engine.turn_ids = self.turn_ids            # the GEN line's turn_at (StrataEngine.turn_key)
+        sys_role = tokenizer.encode("system", parse_special=True) if self.call_format != "inkling" else []
+        self.engine.system_id = sys_role[0] if len(sys_role) == 1 else None   # the prompt's first turn is the system one (keep_key())
         self.think_open_ids = []
         if self.call_format == "gemma":
             # after its calls Gemma opens the tools' answer, which is the client's to give: the reply ends there.

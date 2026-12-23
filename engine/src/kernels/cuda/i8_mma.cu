@@ -79,7 +79,7 @@ void gemm_iq_i8_quantize(const float* x, const int32_t* ids, int64_t ld, int64_t
 
 bool gemm_iq_i8_grouped(int ty, const void* W, size_t mat_bytes, int n_out, int K, const void* xq, int64_t total_rows,
                         const int32_t* bounds, int n_mats, int max_rows, const int32_t* ids, float* Y, int64_t ldy, void* stream,
-                        const int32_t* from, const int64_t* at, int soa_mode) {
+                        const int32_t* from, const int64_t* at, int soa_mode, int64_t routed_rows) {
     if (!gemm_iq_i8_takes(ty, K) || n_out <= 0 || n_mats <= 0 || max_rows <= 0 || total_rows <= 0) return false;
     const I8mCard card = i8m_card();
     int dev = 0;
@@ -92,53 +92,53 @@ bool gemm_iq_i8_grouped(int ty, const void* W, size_t mat_bytes, int n_out, int 
     const bool out_f16 = (soa_mode & 8) != 0;
     soa_mode &= 7;
     if (soa_mode == 1) {
-        if (ty == 21) return i8m_launch_type<21, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
-        if (ty == 18) return i8m_launch_type<18, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
-        if (ty == 16) return i8m_launch_type<16, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
-        if (ty == 17) return i8m_launch_type<17, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
-        if (ty == 22) return i8m_launch_type<22, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
-        if (ty == 11) return i8m_launch_type<11, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
-        if (ty == 12) return i8m_launch_type<12, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
-        if (ty == 13) return i8m_launch_type<13, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
+        if (ty == 21) return i8m_launch_type<21, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, routed_rows);
+        if (ty == 18) return i8m_launch_type<18, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, routed_rows);
+        if (ty == 16) return i8m_launch_type<16, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, routed_rows);
+        if (ty == 17) return i8m_launch_type<17, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, routed_rows);
+        if (ty == 22) return i8m_launch_type<22, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, routed_rows);
+        if (ty == 11) return i8m_launch_type<11, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, routed_rows);
+        if (ty == 12) return i8m_launch_type<12, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, routed_rows);
+        if (ty == 13) return i8m_launch_type<13, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, routed_rows);
         /* SHALE_V082_Q6K_Q80_SOA_MOE_V3 */
-        if (ty == 14) return i8m_launch_type<14, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
-        if (ty == 8)  return i8m_launch_type<8,  1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
+        if (ty == 14) return i8m_launch_type<14, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, routed_rows);
+        if (ty == 8)  return i8m_launch_type<8,  1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, routed_rows);
         /* SHALE_V082_IQ4XS_SOA_MOE_V1 */
-        if (ty == 23) return i8m_launch_type<23, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
+        if (ty == 23) return i8m_launch_type<23, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, routed_rows);
         return false;
     }
     if (soa_mode == 2) {
-        if (ty == 21) return i8m_launch_type<21, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
-        if (ty == 18) return i8m_launch_type<18, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
-        if (ty == 16) return i8m_launch_type<16, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
-        if (ty == 17) return i8m_launch_type<17, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
-        if (ty == 22) return i8m_launch_type<22, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
-        if (ty == 11) return i8m_launch_type<11, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
-        if (ty == 12) return i8m_launch_type<12, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
-        if (ty == 13) return i8m_launch_type<13, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
-        if (ty == 14) return i8m_launch_type<14, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
-        if (ty == 8)  return i8m_launch_type<8,  2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
-        if (ty == 23) return i8m_launch_type<23, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
+        if (ty == 21) return i8m_launch_type<21, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, routed_rows);
+        if (ty == 18) return i8m_launch_type<18, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, routed_rows);
+        if (ty == 16) return i8m_launch_type<16, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, routed_rows);
+        if (ty == 17) return i8m_launch_type<17, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, routed_rows);
+        if (ty == 22) return i8m_launch_type<22, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, routed_rows);
+        if (ty == 11) return i8m_launch_type<11, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, routed_rows);
+        if (ty == 12) return i8m_launch_type<12, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, routed_rows);
+        if (ty == 13) return i8m_launch_type<13, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, routed_rows);
+        if (ty == 14) return i8m_launch_type<14, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, routed_rows);
+        if (ty == 8)  return i8m_launch_type<8,  2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, routed_rows);
+        if (ty == 23) return i8m_launch_type<23, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, routed_rows);
         return false;
     }
     if (soa_mode == 3) {
         if (out_f16) return false;
-        if (ty == 14) return i8m_launch_type<14, 3>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows);
-        if (ty == 13) return i8m_launch_type<13, 3>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows);
-        if (ty == 12) return i8m_launch_type<12, 3>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows);
-        if (ty == 23) return i8m_launch_type<23, 3>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows);
+        if (ty == 14) return i8m_launch_type<14, 3>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, routed_rows);
+        if (ty == 13) return i8m_launch_type<13, 3>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, routed_rows);
+        if (ty == 12) return i8m_launch_type<12, 3>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, routed_rows);
+        if (ty == 23) return i8m_launch_type<23, 3>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, routed_rows);
         return false;
     }
     if (soa_mode == 4) {
         if (out_f16) return false;
-        if (ty == 8) return i8m_launch_type<8, 4>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows);
+        if (ty == 8) return i8m_launch_type<8, 4>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, routed_rows);
         return false;
     }
     switch (ty) {
 #define STRATA_I8M_CASE(T) \
         case T: \
             return i8m_launch_type<T>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, \
-                                      ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
+                                      ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, routed_rows);
         STRATA_I8M_TYPES(STRATA_I8M_CASE)
 #undef STRATA_I8M_CASE
         default: return false;

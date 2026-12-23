@@ -721,7 +721,7 @@ __device__ __forceinline__ void subblock_dp4a_q5k_u4(
 // ---- Unified Traits & Shared Evaluators across T in {11 (Q3_K), 12 (Q4_K), 13 (Q5_K), 21 (IQ3_S), 18 (IQ3_XXS), 16/17/22 (IQ2)} ----
 template <int T> struct SoaTraits;
 template <> struct SoaTraits<21> {
-    using GuTile = GateUpSoaTile16_IQ3S;
+    using GuTile = GateUpSoaTile16b_IQ3S;   // SHALE_V04_IQ3S_GU_16B
     using DnTile = DownSlice8Tile64_IQ3S;
     using ScaleT = uint16_t;
     static constexpr size_t kBlkBytes = 110u;
@@ -1088,18 +1088,22 @@ __device__ __forceinline__ float gu_pair_m1(
         return d_sb * (rdx0 * (float) (s0_lo * sc00 + s0_hi * sc01) +
                        rdx1 * (float) (s1_lo * sc10 + s1_hi * sc11));
     } else {
+        if constexpr (T == 21) {
+            // SHALE_V04_IQ3S_GU_16B: 2 x 16B blocks (one 32-weight subblock each) at tb + lr*1024 + lane*32
+            const uint8_t* tb = reinterpret_cast<const uint8_t*>(Tile);
+            const int off = lr * 1024 + lane * 32;
+            const uint4 lo = __ldcs(reinterpret_cast<const uint4*>(tb + off));
+            const uint4 hi = __ldcs(reinterpret_cast<const uint4*>(tb + off + 16));
+            const float d_sb16 = __half2float(__ushort_as_half((uint16_t) (lo.w & 0xFFFFu)));
+            const int s0 = subblock_dp4a_iq3s_m1(lo.x, lo.y, lo.z, (lo.w >> 16) & 0xFFu, s_grid, rx0);
+            const int s1 = subblock_dp4a_iq3s_m1(hi.x, hi.y, hi.z, (hi.w >> 16) & 0xFFu, s_grid, rx1);
+            const uint32_t sc = lo.w >> 24;
+            return d_sb16 * ((float)(1 + 2 * (int)(sc & 0xFu)) * rdx0 * (float) s0 +
+                             (float)(1 + 2 * (int)(sc >> 4))   * rdx1 * (float) s1);
+        } else {
         const uint16_t dv = (lane < 8) ? __ldcs(Tile->d + lr * 8 + lane) : 0;
         const float d_sb = __half2float(__ushort_as_half((uint16_t) __shfl_sync(0xffffffffu, (int) dv, sb)));
-        if constexpr (T == 21) {
-            const uint4    qv = __ldcs(reinterpret_cast<const uint4*>(Tile->qs) + ti);
-            const uint2    sv = __ldcs(reinterpret_cast<const uint2*>(Tile->signs) + ti);
-            const uint16_t qh = __ldcs(Tile->qh     + ti);
-            const uint8_t  sc = __ldcs(Tile->scales + ti);
-            const int s0 = subblock_dp4a_iq3s_m1(qv.x, qv.y, sv.x, qh & 0xFFu, s_grid, rx0);
-            const int s1 = subblock_dp4a_iq3s_m1(qv.z, qv.w, sv.y, qh >> 8,    s_grid, rx1);
-            return d_sb * ((float)(1 + 2 * (int)(sc & 0xFu)) * rdx0 * (float) s0 +
-                           (float)(1 + 2 * (int)(sc >> 4))   * rdx1 * (float) s1);
-        } else if constexpr (T == 18) {
+        if constexpr (T == 18) {
             const uint4 qv = __ldcs(reinterpret_cast<const uint4*>(Tile->qs) + ti);
             const uint2 sv = __ldcs(reinterpret_cast<const uint2*>(Tile->ss) + ti);
             const int s0 = subblock_dp4a_iq3xxs_m1(qv.x, qv.y, sv.x, s_grid, rx0);
@@ -1138,6 +1142,7 @@ __device__ __forceinline__ float gu_pair_m1(
             const int q0 = (s0_lo * (sc0 & 0xF) + s0_hi * (sc0 >> 4) + (s0_lo + s0_hi) / 2) / 4;
             const int q1 = (s1_lo * (sc1 & 0xF) + s1_hi * (sc1 >> 4) + (s1_lo + s1_hi) / 2) / 4;
             return d_sb * (rdx0 * (float) q0 + rdx1 * (float) q1);
+        }
         }
     }
 }
@@ -1602,10 +1607,27 @@ __device__ __forceinline__ void gu_pair_smem(
                              s_dx[t * dx_stride + b1] * (float) (s1_lo[t] * sc10 + s1_hi[t] * sc11));
         }
         return;
+    } else if constexpr (T == 21) {
+        // SHALE_V04_IQ3S_GU_16B: 2 x 16B blocks at tb + lr*1024 + lane*32
+        int s0[M] = {}, s1[M] = {};
+        const uint8_t* tb = reinterpret_cast<const uint8_t*>(Tile);
+        const int off = lr * 1024 + lane * 32;
+        const uint4 lo = __ldcs(reinterpret_cast<const uint4*>(tb + off));
+        const uint4 hi = __ldcs(reinterpret_cast<const uint4*>(tb + off + 16));
+        const float d_sb = __half2float(__ushort_as_half((uint16_t) (lo.w & 0xFFFFu)));
+        const uint32_t sc = lo.w >> 24;
+        const float dw0 = d_sb * (float) (1 + 2 * (int) (sc & 0xFu));
+        const float dw1 = d_sb * (float) (1 + 2 * (int) (sc >> 4));
+        subblock_dp4a_iq3s_gu_smem<M>(lo.x, lo.y, lo.z, (lo.w >> 16) & 0xFFu, s_grid, s_xq, lane, s0);
+        subblock_dp4a_iq3s_gu_smem<M>(hi.x, hi.y, hi.z, (hi.w >> 16) & 0xFFu, s_grid, s_xq + 256, lane, s1);
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            out[t] = dw0 * s_dx[t * dx_stride + b0] * (float) s0[t] + dw1 * s_dx[t * dx_stride + b1] * (float) s1[t];
+        }
     } else {
         const uint16_t dv = (lane < 8) ? __ldcs(Tile->d + lr * 8 + lane) : 0;
         const float d_sb = __half2float(__ushort_as_half((uint16_t) __shfl_sync(0xffffffffu, (int) dv, sb)));
-        if constexpr (T == 21 || T == 18 || T == 16) {
+        if constexpr (T == 18 || T == 16) {
             const uint4 qv = __ldcs(reinterpret_cast<const uint4*>(Tile->qs) + ti);
             float dw0, dw1;
             int s0[M] = {}, s1[M] = {};
@@ -2329,6 +2351,51 @@ __global__ void __launch_bounds__(256) repack_gate_up_soa_kernel(
                 dst->d[lr * 8 + sb] = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
             }
         }
+    }
+}
+
+// SHALE_V04_IQ3S_GU_16B: AoS IQ3_S gate|up -> 16B-block GateUp layout (16 rows x 64 subblocks x 16 B per tile).
+template <int T>
+__global__ void __launch_bounds__(256) repack_gate_up_soa16_kernel(
+    const uint8_t* __restrict__ src_gate,
+    const uint8_t* __restrict__ src_up,
+    uint8_t* __restrict__ dst_base,
+    size_t dst_stride,
+    int n_experts,
+    int n_ff) {
+    static_assert(T == 21);
+    constexpr size_t kBlkBytes = SoaTraits<T>::kBlkBytes;
+    constexpr size_t kExpRowBytes = (size_t) kNbGU * kBlkBytes;
+    const size_t kExpMatBytes = (size_t) n_ff * kExpRowBytes;
+    const int tile_idx = (int) blockIdx.x;  // 0..63: 8 slices x [4 Gate tiles, 4 Up tiles]
+    const int e = (int) blockIdx.y;
+    if (e >= n_experts) return;
+    const int s8 = tile_idx >> 3, in_s8 = tile_idx & 7;
+    const bool is_up = (in_s8 >= 4);
+    const int r0 = s8 * 64 + (in_s8 & 3) * 16;
+    const uint8_t* src_mat = (is_up ? src_up : src_gate) + (size_t) e * kExpMatBytes;
+    uint8_t* dst_exp = dst_base + (size_t) e * dst_stride;
+    const int row0 = tile_idx * 16;
+    const int tid = (int) threadIdx.x;
+    auto ld32 = [](const uint8_t* p) -> uint32_t {
+        return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
+    };
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int idx = tid + pass * 256;
+        const int lr = idx >> 5, lane = idx & 31;
+        const int sb = lane >> 2, pair = lane & 3;
+        const uint8_t* blk = src_mat + (size_t) (r0 + lr) * kExpRowBytes + (size_t) sb * kBlkBytes;
+        const uint16_t d16 = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
+        const uint8_t* qs_p = blk + 2 + pair * 16;
+        const uint8_t* sg_p = blk + 74 + pair * 8;
+        const uint8_t* qh_p = blk + 66 + pair * 2;
+        const uint8_t sc = blk[106 + pair];
+        uint8_t* d0 = dst_exp + (size_t) (row0 + lr) * (kDModel >> 1) + (size_t) (sb * 8 + pair * 2) * 16u;
+        *reinterpret_cast<uint4*>(d0) = make_uint4(ld32(qs_p), ld32(qs_p + 4), ld32(sg_p),
+                                                   (uint32_t) d16 | ((uint32_t) qh_p[0] << 16) | ((uint32_t) sc << 24));
+        *reinterpret_cast<uint4*>(d0 + 16) = make_uint4(ld32(qs_p + 8), ld32(qs_p + 12), ld32(sg_p + 4),
+                                                        (uint32_t) d16 | ((uint32_t) qh_p[1] << 16) | ((uint32_t) sc << 24));
     }
 }
 
@@ -3719,7 +3786,7 @@ void repack_iq3_gate_up_soa_gpu(int ty, const void* src_gate_aos, const void* sr
     const uint8_t* su = reinterpret_cast<const uint8_t*>(src_up_aos);
     uint8_t* dst = reinterpret_cast<uint8_t*>(dst_soa);
     switch (ty) {
-        case 21: repack_gate_up_soa_kernel<21><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts, n_ff); break;
+        case 21: repack_gate_up_soa16_kernel<21><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts, n_ff); break;
         case 18: repack_gate_up_soa_kernel<18><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts, n_ff); break;
         case 16: repack_gate_up_soa_kernel<16><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts, n_ff); break;
         case 17: repack_gate_up_soa_kernel<17><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts, n_ff); break;
@@ -4046,7 +4113,25 @@ __global__ void __launch_bounds__(256) iq3_soa_dequant_f16_kernel(
     const int half = ib & 1;
 
     float v;
-    if constexpr (SOA_MODE == 1) {
+    if constexpr (SOA_MODE == 1 && T == 21) {
+        // SHALE_V04_IQ3S_GU_16B: {qs_lo, qs_hi, signs, d16 | qh<<16 | sc<<24} per 32-weight subblock
+        const int is_up = (row >= kDFf) ? 1 : 0;
+        const int r_ff  = row - (is_up ? kDFf : 0);
+        const int tile_idx = (r_ff >> 6) * 8 + is_up * 4 + ((r_ff >> 4) & 3);
+        const int lr   = r_ff & 15;
+        const uint8_t* blk = w_soa + (size_t) tile_idx * 16384u + (size_t) lr * 1024u + (size_t) (S_ * 8 + ib) * 16u;
+        const uint4 bv = *reinterpret_cast<const uint4*>(blk);
+        const int l = in32 >> 2, k = in32 & 3;
+        const uint32_t qw = (l < 4) ? bv.x : bv.y;
+        const uint32_t qh = (bv.w >> 16) & 0xFFu;
+        const uint32_t gidx = ((qw >> (8 * (l & 3))) & 0xFFu) | (((qh >> l) & 1u) << 8);
+        const uint32_t q_byte = (iq3s_grid[gidx] >> (8 * k)) & 0xFFu;
+        const uint32_t s_bit = (bv.z >> in32) & 1u;
+        const uint8_t sc = (uint8_t) (bv.w >> 24);
+        const float d_w = __half2float(__ushort_as_half((uint16_t) (bv.w & 0xFFFFu)));
+        const float scale = d_w * (float) (1 + 2 * (half ? (sc >> 4) : (sc & 0xFu)));
+        v = scale * (float) q_byte * (s_bit ? -1.0f : 1.0f);
+    } else if constexpr (SOA_MODE == 1) {
         using TileT = typename SoaTraits<T>::GuTile;
         const int is_up = (row >= kDFf) ? 1 : 0;
         const int r_ff  = row & 511;

@@ -211,7 +211,9 @@ bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out, 
 /// floats a row; xq holds rows * K * 5 / 4 bytes, 16-byte aligned.  gemm_iq_i8_grouped: matrix e (n_out rows,
 /// mat_bytes apart) times rows bounds[e]..bounds[e+1] of an xq of total_rows rows; row i's products go to row ids[i]
 /// of Y (row i without ids).  With `from`, row i is row from[i] of xq.  With `at` (n_mats values on the device,
-/// multiples of 16), matrix e is at W + at[e] in place of W + e * mat_bytes.  false: not launched.
+/// multiples of 16), matrix e is at W + at[e] in place of W + e * mat_bytes.  `routed_rows`, when not 0, is an upper
+/// bound on the row indices the bounds reach (the rows the matrices are given): with `from` and by-token rows that is
+/// not total_rows, which is the rows xq was quantized with (the tokens, not the experts' rows).  false: not launched.
 bool gemm_iq_i8_takes(int ty, int K);
 /// The int8 kernel on Turing (sm_75) by m8n8k16 MMAs, or not on HIP's RDNA3 / RDNA4, from now on in this process: the
 /// same sums as on Ampere.  Off by default on Turing, where the products are the halves' (mmq_own.cu), and on by
@@ -225,7 +227,8 @@ void gemm_iq_i8_allow(int ty, bool on);
 void gemm_iq_i8_quantize(const float* x, const int32_t* ids, int64_t ld, int64_t rows, int K, void* xq, void* stream);
 bool gemm_iq_i8_grouped(int ty, const void* W, size_t mat_bytes, int n_out, int K, const void* xq, int64_t total_rows,
                         const int32_t* bounds, int n_mats, int max_rows, const int32_t* ids, float* Y, int64_t ldy, void* stream,
-                        const int32_t* from = nullptr, const int64_t* at = nullptr, int soa_mode = 0);
+                        const int32_t* from = nullptr, const int64_t* at = nullptr, int soa_mode = 0,
+                        int64_t routed_rows = 0);
 void iq_set_old_kernels(bool old);
 bool iq_old_kernels();
 

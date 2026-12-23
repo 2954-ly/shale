@@ -88,6 +88,8 @@
 #endif
 
 namespace strata::poly {
+
+thread_local bool t_skip_row_stream_sync = false;
 namespace {
 
 // pdl_scope() for a whole pass's recording: CUDA's and HIP's (verify_kernels.cu); the Metal build has no PDL launches
@@ -1036,6 +1038,13 @@ Engine::~Engine() {
     vmm_free(work_map_);
     for (unsigned long long h : vpool_) cuMemRelease(h);   // the pool goes back to the card with the engine
     vpool_.clear();
+    if (emb_thr_.joinable()) emb_thr_.join();   // the pre-embed thread never outlives the buffers it fills
+    for (int b = 0; b < 2; ++b)
+        if (ev_emb_[b]) cudaEventDestroy((cudaEvent_t) ev_emb_[b]);
+    if (emb_stream_) {
+        cudaStreamDestroy((cudaStream_t) emb_stream_);
+        emb_stream_ = nullptr;
+    }
     for (void* p : host_allocs_) cudaFreeHost(p);
     for (void* e : {ev_stage_[0], ev_stage_[1], ev_ahead_, ev_free_, ev_slot_free_[0], ev_slot_free_[1], ev_slot_ready_[0],
                     ev_slot_ready_[1], ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1], ev_hr_, ev_saved_, ev_state_snap_,
@@ -3367,6 +3376,12 @@ void Engine::fill_expert_cache() {
         if (!L.moe || !kernels::native_mmvq_supported((int) L.gu_type) ||
             !kernels::native_mmvq_supported((int) L.u_type) || !kernels::native_mmvq_supported((int) L.d_type))
             continue;
+        // SHALE_V04_IQ3S_GU_16B: IQ3_S GateUp slots use the 16B-block layout (gu2 = n_ff * n_embd) when repacked
+        if (!L.mixed() && (int) L.gu_type == 21 && kernels::moe_soa_type_supported(21) &&
+            kernels::iq3_soa_enabled() && kernels::iq3_soa_dims_supported(n_embd_, n_ff_exp_)) {
+            L.gu16 = true;
+            L.gu2_override = (size_t) n_ff_exp_ * (size_t) n_embd_;
+        }
         // A slot is a whole number of blocks of each of the experts' types, so the slots of a layer that lie one
         // behind the other are the matrices of one launch (moe_rows()), and of 8 bytes, which keeps every block
         // where its type may be read.
@@ -4051,6 +4066,7 @@ void Engine::take_prompt() {
 // Between prompts, the expert cache has the VRAM of the buffers only a prompt's calls use (alloc()), the scratch's
 // layout for a prompt's batch among them: a call of a few tokens has its own.
 void Engine::lend_prompt() {
+    const auto _lp0 = std::chrono::steady_clock::now();
     clear_mq_i8m();
     if (two_scratch_ && prompt_scratch_) use_scratch(false);
     if (prompt_lent_ || !prompt_lends_ || freeze_experts_ || !exp_ || all_cached()) return;
@@ -4066,6 +4082,9 @@ void Engine::lend_prompt() {
     }
     if (!pool_on_) budget_ += budget;
     grow_cache(bytes, true);
+    if (std::getenv("STRATA_DEBUG_READ"))
+        std::fprintf(stderr, "DBG gen: lend_prompt %.1f ms\n",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _lp0).count());
 }
 
 void Engine::widen_stage() {
@@ -4108,6 +4127,7 @@ void Engine::widen_stage() {
 // up for it, the most used experts it lacks.
 void Engine::narrow_stage() {
     if (!stage_lent_ && stage_cut_ == 0) return;
+    const auto _ns0 = std::chrono::steady_clock::now();
     if (stage_lent_) {
         if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
         ck(cudaStreamSynchronize(cs(st_)), "the expert staging buffer");
@@ -4120,6 +4140,9 @@ void Engine::narrow_stage() {
     }
     if (exp_ && stage_cut_ > 0) grow_cache(stage_cut_, true);
     stage_cut_ = 0;
+    if (std::getenv("STRATA_DEBUG_READ"))
+        std::fprintf(stderr, "DBG gen: narrow_stage %.1f ms\n",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _ns0).count());
 }
 
 // ROCm on Linux lends nothing (vmm_unmap() gives VRAM back only with its addresses), so the staging buffer is a
@@ -6035,6 +6058,7 @@ void Engine::refreeze_experts() {
 // that to dst.  Straight into dst, which is pageable, Qwen3.6's 66 MB took 44 ms with the card idle, three times in
 // a 4,833-token prompt (a conversation's checkpoints).
 void Engine::save_state(uint8_t* dst) {
+    state_flush();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     if (tp2_master() && !tp_in_dispatch_) {
         const size_t b0 = card_state_bytes();
@@ -6085,6 +6109,8 @@ void Engine::save_state(uint8_t* dst) {
     OnCard here(device_, split_);
     on_state_barrier();
     const size_t bytes = card_state_bytes();
+    static const bool dbg_state = std::getenv("STRATA_DEBUG_STATE") != nullptr;
+    const auto ts0 = std::chrono::steady_clock::now();
     if (h_state_bytes_ < bytes) {
         hfree(h_state_);
         h_state_ = nullptr;
@@ -6094,9 +6120,84 @@ void Engine::save_state(uint8_t* dst) {
     for (int il = 0; il < (int) layers_.size(); ++il)
         if (runs(il)) save_layer(il, pos_, h_state_);
     save_last(h_state_);
+    const auto ts1 = std::chrono::steady_clock::now();
     ck(cudaStreamSynchronize(cs(st_)), "save state");
+    const auto ts2 = std::chrono::steady_clock::now();
     state_out(h_state_, dst);
+    const auto ts3 = std::chrono::steady_clock::now();
+    const auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    if (dbg_state)
+        std::fprintf(stderr, "DBG state: dev=%d pos=%lld bytes=%zu state_n=%zu extra=%zu layers=%zu enq=%.1f sync=%.1f out=%.1f\n",
+                     device_, (long long) pos_, bytes, state_n_, extra_bytes(), layers_.size(), ms(ts0, ts1), ms(ts1, ts2), ms(ts2, ts3));
     if (next_) next_->save_state(dst + bytes);
+    if (dbg_state)
+        std::fprintf(stderr, "DBG state: dev=%d chain total=%.1f\n", device_, ms(ts0, std::chrono::steady_clock::now()));
+}
+
+// save_state() for the last token's hook: what the cards write into pinned memory is waited for here, then the
+// copies from there into dst go on a thread (a layer-split chain starts the next card's save from the calling
+// thread, so each card's copy overlaps the last token's work and the reply).  Only this chain's slices of dst are
+// written, and the pinned buffers are not reused before state_flush() has joined that thread.
+void Engine::save_state_async(uint8_t* dst) {
+    state_flush();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (tp2_master() && !tp_in_dispatch_) {
+        save_state(dst);
+        return;
+    }
+#endif
+    // Every card's copies are put in its stream first, so they run side by side, and only then waited for: the
+    // layer-split cards' copies into pinned memory are ~3 ms + ~2 ms one after the other, or ~3 ms together.
+    save_state_enqueue();
+    save_state_wait_and_copy(dst);
+}
+
+// save_state_async()'s first half: each card of the chain puts its state's copies into pinned memory.
+void Engine::save_state_enqueue() {
+    OnCard here(device_, split_);
+    on_state_barrier();
+    const size_t bytes = card_state_bytes();
+    if (h_state_bytes_ < bytes) {
+        hfree(h_state_);
+        h_state_ = nullptr;
+        h_state_ = (uint8_t*) hmalloc(bytes, "pinned memory");
+        h_state_bytes_ = bytes;
+    }
+    for (int il = 0; il < (int) layers_.size(); ++il)
+        if (runs(il)) save_layer(il, pos_, h_state_);
+    save_last(h_state_);
+    if (next_) next_->save_state_enqueue();
+}
+
+// save_state_async()'s second half: wait for the copies into pinned memory, then copy from there to dst on a thread
+// of its own (one per card, beside the last token's work).
+void Engine::save_state_wait_and_copy(uint8_t* dst) {
+    const size_t bytes = card_state_bytes();
+    ck(cudaStreamSynchronize(cs(st_)), "save state async");
+    uint8_t* const pinned = h_state_;
+    state_saver_ = std::thread([this, pinned, dst, bytes] {
+        try {
+            state_out(pinned, dst);
+        } catch (...) {
+            state_error_ = std::current_exception();
+        }
+    });
+    if (next_) next_->save_state_wait_and_copy(dst + bytes);
+}
+
+void Engine::state_flush() {
+    if (state_saver_.joinable()) state_saver_.join();
+    if (next_) next_->state_flush();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (tp2_master() && !tp_in_dispatch_) tp_peer_->state_flush();
+#endif
+    if (state_error_) {
+        std::exception_ptr e = state_error_;
+        state_error_ = nullptr;
+        std::rethrow_exception(e);
+    }
 }
 
 // A card's state from pinned memory to its place, a piece a CPU thread.
@@ -6205,6 +6306,25 @@ void Engine::save_rows(int64_t first, int64_t n, uint8_t* dst) {
     if (next_) next_->save_rows(first, n, dst + (size_t) n * card_row_bytes());
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     if (tp2_master() && !tp_in_dispatch_) tp_peer_->save_rows(first, n, dst + (size_t) n * card_row_bytes());
+#endif
+}
+
+void Engine::save_rows_parked(int64_t first, int64_t n, uint8_t* dst) {
+    struct Unsynchronized {
+        bool before = t_skip_row_stream_sync;
+        Unsynchronized() { t_skip_row_stream_sync = true; }
+        ~Unsynchronized() { t_skip_row_stream_sync = before; }
+    } unsynchronized;
+    save_rows(first, n, dst);
+}
+
+void Engine::park_prepare() {
+    OnCard here(device_, split_);
+    if (st_) ck(cudaStreamSynchronize(cs(st_)), "park prepare");
+    park_prepare_extra();
+    if (next_) next_->park_prepare();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (tp2_master() && !tp_in_dispatch_) tp_peer_->park_prepare();
 #endif
 }
 
@@ -10499,10 +10619,11 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     const bool by_token = Mmq::reads_by_index(gt, n_embd_) && (!L.mixed() || Mmq::reads_by_index(ut, n_embd_));
     const int32_t* tok_of = by_token ? d_tok : nullptr;
     const int64_t q_rows = by_token ? n : rg;
-    const auto up_mul = [&](const uint8_t* w, size_t stride, int m, const int32_t* bounds, int64_t most) {
+    const auto up_mul = [&](const uint8_t* w, size_t stride, int m, const int32_t* bounds, int64_t most,
+                            int64_t routed = 0) {
         if (L.mixed())
             mmq_->mul(w + L.gu_bytes, ut, ff, n_embd_, stride, m, mqu_, bounds, iota_, q_rows, most, gu_ + ff, ff2, st_,
-                      tok_of);
+                      tok_of, 0, routed);
     };
     // expert_tiles_: the cached experts' slots as offsets from the lowest one, for a launch a class (Mmq::mul_at())
     if (!by_at_in_cb) {
@@ -10523,15 +10644,17 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     }
     // the cached experts lie class after class in group_: a launch for each class with rows, over all of its experts
     // (Metal's Mmq has no mul_at(): by_at is never set there)
+    // `routed`: the rows the bounds reach, where `total` is not that (by-token rows: total is the tokens, the bounds'
+    // rows are the experts').  It bounds the launch's tiles (Mmq::mul_at) instead of the tokens' count.
     const auto mul_at = [&](const uint8_t* w, int g0, int t, int64_t w_rows, int64_t w_cols, int m, const void* xq,
                             const int32_t* ids, int64_t total, int most, float* dst, int64_t ld, const int32_t* from,
-                            int soa_mode = 0) {
+                            int soa_mode = 0, int64_t routed = 0) {
 #if !defined(STRATA_GPU_METAL)
         mmq_->mul_at(w, d_at_ptr + g0, t, w_rows, w_cols, m, xq, d_bounds + g0, ids, total, most, dst, ld, st_, from,
-                     soa_mode);
+                     soa_mode, routed);
 #else
         (void) w, (void) g0, (void) t, (void) w_rows, (void) w_cols, (void) m, (void) xq, (void) ids, (void) total,
-            (void) most, (void) dst, (void) ld, (void) from, (void) soa_mode;
+            (void) most, (void) dst, (void) ld, (void) from, (void) soa_mode, (void) routed;
 #endif
     };
     const auto each_class_at = [&](auto&& launch) {
@@ -10616,13 +10739,16 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         const int d_soa_eff  = dx_f16 ? (d_soa_mode  | 8) : d_soa_mode;
         if (by_at) {
             each_class_at([&](int g0, int m, int most) {
-                mul_at(slot0, g0, gt, gu_rows, n_embd_, m, mq_, iota_, q_rows, most, gu_, ff2, tok_of, gu_soa_eff);
+                // The rows this class's bounds reach (its last expert's end): with by-token rows total is n, the
+                // tokens, not these, and the launch would take the tokens' tile count for the whole grid.
+                mul_at(slot0, g0, gt, gu_rows, n_embd_, m, mq_, iota_, q_rows, most, gu_, ff2, tok_of, gu_soa_eff,
+                       bounds[g0 + m]);
             });
         } else {
             for (const Run& r : runs_) {
                 mmq_->mul(slot_of(r.j), gt, gu_rows, n_embd_, L.slot_bytes, r.m, mq_, d_cb + (size_t) r.c * cb_row + r.j,
-                          iota_, q_rows, r.most, gu_, ff2, st_, tok_of, gu_soa_eff);
-                up_mul(slot_of(r.j), L.slot_bytes, r.m, d_cb + (size_t) r.c * cb_row + r.j, r.most);
+                          iota_, q_rows, r.most, gu_, ff2, st_, tok_of, gu_soa_eff, rc);
+                up_mul(slot_of(r.j), L.slot_bytes, r.m, d_cb + (size_t) r.c * cb_row + r.j, r.most, rc);
             }
         }
         if (rc > 0) {
@@ -10726,8 +10852,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             };
             each_class([&](int k, int top) {
                 const int32_t* b = n_tile == 1 ? d_bounds + g0 : d_tb + (size_t) k * tile_row + (size_t) (g0 - n_cached + r);
-                mmq_->mul(sb, gt, gu_rows, n_embd_, step, m, mq_, b, iota_, q_rows, top, gu_, ff2, st_, tok_of);
-                up_mul(sb, step, m, b, top);
+                mmq_->mul(sb, gt, gu_rows, n_embd_, step, m, mq_, b, iota_, q_rows, top, gu_, ff2, st_, tok_of, 0, rg);
+                up_mul(sb, step, m, b, top, rg);
             });
             ExpertScales er = es;
             if (er.ids) er.ids += r0;
@@ -11302,6 +11428,8 @@ void Engine::run(const int32_t* tokens, int n) {
 
     bool at_copied = false;
     bool embed_in_pass = false;
+    const int emb_buf = emb_pre_;   // set by read() when this call's embedding was made before it (see emb_pipe_start)
+    emb_pre_ = -1;
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row;
     if (!from_prev && streams() > 1 && n >= kStageRows && (pf_m6_opt_mask() & 8)) {
         clear_mq_i8m();
@@ -11313,27 +11441,33 @@ void Engine::run(const int32_t* tokens, int n) {
             }
         }
         const bool embed_f16 = (pf_m15_opt_mask() & 8) && !opt_.dump && (n_embd_ & 3) == 0 && !has_img_in_chunk;
-        if (embed_f16) {
-            uint16_t* const h_r16 = reinterpret_cast<uint16_t*>(h_r_);
-            embed_rows_1stream_f16(tokens, pos_, n, h_r16);
-            ck(cudaMemcpyAsync(xn_, h_r16, (size_t) n * e_row * sizeof(uint16_t), cudaMemcpyHostToDevice, cs(st_)), "embed");
+        if (emb_buf >= 0 && embed_f16) {
+            // read() had this call embedded, broadcast and copied while the call before it ran: only the wait is left
+            ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_emb_[emb_buf], 0), "embed pre wait");
+            broadcast_streams_f16_to_f32(r_, d_emb_[emb_buf], n_embd_, streams(), n, st_);
         } else {
-            embed_rows_1stream(tokens, pos_, n, h_r_);
-            ck(cudaMemcpyAsync(xn_, h_r_, (size_t) n * e_row * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
-        }
-        if ((pf_m8_opt_mask() & 4) && !next_ && all_cached() && n_swap_ == 0 && !opt_.dump && !block_pass_) {
-            if (!ev_hr_) {
-                cudaEvent_t ev = nullptr;
-                ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
-                ev_hr_ = ev;
+            if (embed_f16) {
+                uint16_t* const h_r16 = reinterpret_cast<uint16_t*>(h_r_);
+                embed_rows_1stream_f16(tokens, pos_, n, h_r16);
+                ck(cudaMemcpyAsync(xn_, h_r16, (size_t) n * e_row * sizeof(uint16_t), cudaMemcpyHostToDevice, cs(st_)), "embed");
+            } else {
+                embed_rows_1stream(tokens, pos_, n, h_r_);
+                ck(cudaMemcpyAsync(xn_, h_r_, (size_t) n * e_row * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
             }
-            ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed hr");
-            hr_ev_valid_ = true;
-        }
-        if (embed_f16) {
-            broadcast_streams_f16_to_f32(r_, xn_, n_embd_, streams(), n, st_);
-        } else {
-            broadcast_streams_f32(r_, xn_, n_embd_, streams(), n, st_);
+            if ((pf_m8_opt_mask() & 4) && !next_ && all_cached() && n_swap_ == 0 && !opt_.dump && !block_pass_) {
+                if (!ev_hr_) {
+                    cudaEvent_t ev = nullptr;
+                    ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+                    ev_hr_ = ev;
+                }
+                ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed hr");
+                hr_ev_valid_ = true;
+            }
+            if (embed_f16) {
+                broadcast_streams_f16_to_f32(r_, xn_, n_embd_, streams(), n, st_);
+            } else {
+                broadcast_streams_f32(r_, xn_, n_embd_, streams(), n, st_);
+            }
         }
     } else if (!from_prev && n < kStageRows && (n_embd_ & 3) == 0 && (d4_mask & 2)) {
         embed_rows_1stream(tokens, pos_, n, h_r_);
@@ -13377,6 +13511,87 @@ void Engine::layer_pack(int il, const Pack& p, float* rows) {
 //
 // A checkpoint inside the read (a mark) is taken a layer at a time: when a layer has run the tokens before it,
 // the layer's state is what save_state() would find there, and it is copied before the next call changes it.
+// A prompt read's next call is a known list of tokens before the call before it is through: its embedding, the
+// broadcast and the H2D copy can be made on the host while the card runs the call before, instead of between the
+// two calls, where the card waits.  h_emb_/d_emb_ are one buffer for each parity of the call: the call being
+// embedded is c+1, the call running is c, and the call after c+1 is only started once c+1's buffer has been
+// consumed by run(), so two buffers are enough.  STRATA_READ_EMB_PIPE=0 turns the pipeline off.
+bool Engine::emb_pipe_on() const {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_READ_EMB_PIPE");
+        return !(e && *e == '0');
+    }();
+    return on;
+}
+
+void Engine::emb_pipe_prep(size_t rows) {
+    if (rows <= emb_rows_) return;
+    if (emb_thr_.joinable()) emb_thr_.join();
+    for (int b = 0; b < 2; ++b) {
+        if (h_emb_[b]) {
+            auto it = std::find(host_allocs_.begin(), host_allocs_.end(), (void*) h_emb_[b]);
+            if (it != host_allocs_.end()) host_allocs_.erase(it);
+            cudaFreeHost(h_emb_[b]);
+            h_emb_[b] = nullptr;
+        }
+        if (d_emb_[b]) {
+            auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), (void*) d_emb_[b]);
+            if (it != dev_allocs_.end()) dev_allocs_.erase(it);
+            cudaFree(d_emb_[b]);
+            d_emb_[b] = nullptr;
+        }
+        if (ev_emb_[b]) {
+            cudaEventDestroy((cudaEvent_t) ev_emb_[b]);
+            ev_emb_[b] = nullptr;
+        }
+    }
+    const size_t bytes = rows * (size_t) n_embd_ * sizeof(uint16_t);
+    for (int b = 0; b < 2; ++b) {
+        h_emb_[b] = (uint16_t*) hmalloc(bytes, "pinned memory");
+        void* p = nullptr;
+        ck(cudaMalloc(&p, std::max<size_t>(bytes, 256)), "embed pipe buffer");
+        d_emb_[b] = (uint16_t*) p;
+        dev_allocs_.push_back(p);
+        cudaEvent_t ev = nullptr;
+        ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+        ev_emb_[b] = ev;
+    }
+    if (!emb_stream_) ck(cudaStreamCreateWithFlags((cudaStream_t*) &emb_stream_, cudaStreamNonBlocking), "cudaStreamCreate embed");
+    emb_rows_ = rows;
+}
+
+void Engine::emb_pipe_start(const int32_t* tokens, int64_t pos, int n) {
+    emb_pipe_join();
+    const int b = 1 - emb_cur_;
+    emb_cur_ = b;
+    emb_error_ = nullptr;
+    uint16_t* const hb = h_emb_[b];
+    uint16_t* const db = d_emb_[b];
+    void* const ev = ev_emb_[b];
+    void* const es = emb_stream_;
+    const int dev = device_;
+    emb_thr_ = std::thread([this, tokens, pos, n, hb, db, ev, es, dev] {
+        try {
+            cudaSetDevice(dev);
+            embed_rows_1stream_f16(tokens, pos, n, hb);
+            ck(cudaMemcpyAsync(db, hb, (size_t) n * (size_t) n_embd_ * sizeof(uint16_t), cudaMemcpyHostToDevice,
+                               (cudaStream_t) es), "embed pre");
+            ck(cudaEventRecord((cudaEvent_t) ev, (cudaStream_t) es), "embed pre ev");
+        } catch (...) {
+            emb_error_ = std::current_exception();
+        }
+    });
+}
+
+void Engine::emb_pipe_join() {
+    if (emb_thr_.joinable()) emb_thr_.join();
+    if (emb_error_) {
+        std::exception_ptr e = emb_error_;
+        emb_error_ = nullptr;
+        std::rethrow_exception(e);
+    }
+}
+
 bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                   const std::function<bool(int, int)>* turn, const CoRead* co, int n_co) {
     struct InReadGuard {
@@ -13451,7 +13666,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // jitter (requests differ by a few tokens), so the list's sum need only match the tail within +-128 rows.
     // Lead-only reads (no co-reads, no marks): a coalesced burst keeps its calls as they are.
     if (n_co == 0 && n_marks == 0 && !calls_.empty()) {
-        if (const char* v = std::getenv("STRATA_READ_STAIR")) {
+        static const char* const kStairDefault = "3492,2513,1827,1346";   // tuned for the 6-call 16K read (A total + B tail)
+        const char* const stair_env = std::getenv("STRATA_READ_STAIR");
+        const char* const v = (stair_env && *stair_env) ? stair_env : kStairDefault;
+        {
             std::vector<int> stair;
             for (const char* p = v; *p;) {
                 while (*p == ' ' || *p == ',') ++p;
@@ -13647,6 +13865,29 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         if (dbg_read) std::memset(dbg_ts, 0, sizeof(dbg_ts));
         int cur = lead;
         const int64_t fast_pos0 = pos_;
+        // A plain prompt read: every call is a known run of text, so the call after the one running can have its
+        // embedding made on the host and copied while the card runs the call before, instead of between the two.
+        const bool emb_pipe = emb_pipe_on() && next_ != nullptr && n_co == 0 && n_calls > 1 && !pass_ && !p2p_recv_ &&
+                              images_.empty() && streams() > 1 && (pf_m6_opt_mask() & 8) && (pf_m15_opt_mask() & 8) &&
+                              (n_embd_ & 3) == 0 && workers_ && !opt_.dump && !block_pass_ &&
+                              std::all_of(calls_.begin(), calls_.end(), [](const auto& c) { return c.m >= kStageRows; });
+        if (emb_pipe) {
+            emb_pipe_prep((size_t) rows_);
+            emb_cur_ = 1;   // so the first call's buffer is 0
+            emb_pipe_start(calls_[0].tok, pos_, calls_[0].m);
+        }
+        struct EmbJoin {
+            Engine* e;
+            bool on;
+            ~EmbJoin() {
+                if (on) {
+                    try {
+                        e->emb_pipe_join();
+                    } catch (...) {
+                    }
+                }
+            }
+        } emb_join{this, emb_pipe};
         for (int c = 0; c < n_calls; ++c) {
             const Call& call = calls_[(size_t) c];
             if (call.seq != cur) {
@@ -13655,6 +13896,14 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 cur = call.seq;
             }
             const int32_t* ctok = call.tok;
+            if (emb_pipe) {
+                emb_pipe_join();   // this call's embedding is in its buffer and its copy is queued
+                emb_pre_ = c & 1;  // run() takes it below
+                if (c + 1 < n_calls) {
+                    const auto& nx = calls_[(size_t) c + 1];
+                    emb_pipe_start(nx.tok, pos_ + call.m, nx.m);
+                }
+            }
             if (next_) {
                 if (async_p2p) {
                     const size_t half_rows = (size_t) rows_ * streams() * (size_t) n_embd_;
@@ -13769,7 +14018,12 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 settle.on = true;
             } else if (call.mark >= 0 && marks[call.mark].state) {
                 behind.wait();
+                const auto tm0 = std::chrono::steady_clock::now();
                 save_state(marks[call.mark].state);
+                if (std::getenv("STRATA_DEBUG_STATE"))
+                    std::fprintf(stderr, "DBG state: read-mark at=%d pos=%lld took %.1f ms\n", call.mark,
+                                 (long long) (call.pos + call.m),
+                                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tm0).count());
             }
             if (dbg_read) dbg_ts[c][5] = dbg_ms();
             if (turn && c + 1 < n_calls && !(*turn)(c + 1, n_calls)) {
@@ -13783,10 +14037,14 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         }
         if (dbg_read) {
             for (int c = 0; c < n_calls; ++c)
-                std::fprintf(stderr, "DBG2 c=%d run0 %.1f-%.1f wait %.1f hand %.1f go %.1f preTurn %.1f postTurn %.1f c1start %.1f c1done %.1f\n",
-                             c, dbg_ts[c][0], dbg_ts[c][1], dbg_ts[c][2], dbg_ts[c][3], dbg_ts[c][4], dbg_ts[c][5], dbg_ts[c][6], dbg_ts[c][7], dbg_ts[c][6]);
+                std::fprintf(stderr, "DBG2 c=%d m=%d run0 %.1f-%.1f wait %.1f hand %.1f go %.1f preTurn %.1f postTurn %.1f c1start %.1f c1done %.1f\n",
+                             c, (int) calls_[(size_t) c].m, dbg_ts[c][0], dbg_ts[c][1], dbg_ts[c][2], dbg_ts[c][3], dbg_ts[c][4], dbg_ts[c][5], dbg_ts[c][6], dbg_ts[c][7], dbg_ts[c][6]);
         }
+        const auto tw0 = std::chrono::steady_clock::now();
         behind.wait();
+        if (dbg_read)
+            std::fprintf(stderr, "DBG2 tail behind.wait %.1f ms (read total %.1f ms)\n",
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count(), dbg_ms());
         r_ = r_overlap;
         p2p_async_now_ = false;
         settle.now();
@@ -14112,6 +14370,7 @@ float* Engine::carry_take(size_t bytes, size_t most) {
 
 void Engine::carry_give() {
     if (!carry_lent_ && carry_cut_ == 0) return;
+    const auto _cg0 = std::chrono::steady_clock::now();
     if (carry_lent_) {
         if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's rows");
         ck(cudaStreamSynchronize(cs(st_)), "a read's rows");
@@ -14120,6 +14379,9 @@ void Engine::carry_give() {
     }
     if (exp_ && carry_cut_ > 0) grow_cache(carry_cut_, true);
     carry_cut_ = 0;
+    if (std::getenv("STRATA_DEBUG_READ"))
+        std::fprintf(stderr, "DBG gen: carry_give %.1f ms\n",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _cg0).count());
 }
 
 // The tokens of a window of t that leave the recurrent state as it is after them: each but the last when there

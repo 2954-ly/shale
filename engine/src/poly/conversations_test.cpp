@@ -45,6 +45,8 @@ struct Fake {
     }
     size_t state_bytes() const { return state; }
     void save_state(uint8_t* dst) const { std::memcpy(dst, &h, 8); }
+    void save_state_async(uint8_t* dst) const { save_state(dst); }
+    void state_flush() const {}
     void load_state(const uint8_t* src, int64_t pos) { std::memcpy(&h, src, 8), at = pos; }
     size_t row_bytes() const { return 16; }
     void save_rows(int64_t first, int64_t n, uint8_t* dst) const {

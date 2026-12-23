@@ -89,6 +89,13 @@ struct alignas(16) GateUpSoaTile16_IQ3S {
 };
 static_assert(sizeof(GateUpSoaTile16_IQ3S) == 16 * 8 * 110, "IQ3_S GateUp tile must have 0 B padding");
 
+// SHALE_V04_IQ3S_GU_16B: 16B-block GateUp layout for IQ3_S (one 16 B block per 32-weight subblock:
+// {qs_lo, qs_hi, signs, d16 | qh << 16 | sc << 24}; rows 16 x 64 subblocks within a tile; 16,384 B / tile).
+struct alignas(16) GateUpSoaTile16b_IQ3S {
+    uint8_t b[16][1024];
+};
+static_assert(sizeof(GateUpSoaTile16b_IQ3S) == 16 * 1024, "IQ3_S 16B GateUp tile must be 16,384 B");
+
 struct alignas(16) DownSlice8Tile64_IQ3S {
     uint32_t qs[64 * 4];          // 1,024 B (64 rows x uint4 = 2 subblocks of 32 weights)
     uint32_t signs[64 * 2];       //   512 B (64 rows x uint2)

@@ -49,6 +49,10 @@ struct MetaValue;
 
 namespace strata::poly {
 
+/// Set while a copy thread runs save_rows_parked(): save_card_rows() leaves the compute streams alone (they may
+/// be capturing a graph on the main thread).  park_prepare() has already drained them.
+extern thread_local bool t_skip_row_stream_sync;
+
 class Shards;
 struct Likeliest;
 
@@ -217,7 +221,8 @@ struct Layer {
     uint32_t u_type = 0;
     size_t u_bytes = 0, u_stride = 0;
     bool mixed() const { return u_type != gu_type; }
-    size_t gu2() const { return gu_bytes + u_bytes; }   ///< an expert's gate and up: where its down starts in a slot
+    size_t gu2() const { return gu2_override ? gu2_override : gu_bytes + u_bytes; }   ///< an expert's gate and up: where its down starts in a slot
+    size_t gu2_override = 0;   ///< SHALE_V04_IQ3S_GU_16B: 16B GateUp layout size (IQ3_S gu repacked to 16B blocks)
     size_t gu_step = 0;   ///< from a staged expert's gate|up to the next one's: gu2(), and in a mixed layer whole
                           ///< blocks of both types, since MMQ takes the stride in blocks (Mmq::mul)
     // NVFP4 experts converted from NVIDIA's checkpoints: each expert's global scale of gate, up and down (the
@@ -231,6 +236,7 @@ struct Layer {
     int8_t card = -1;                  ///< a few tokens' experts routed and found on the card (moe_card()): 1 yes,
                                        ///< 0 no (the architecture routes this layer on the host), -1 not tried
     bool gu_soa = false;               ///< Shale v0.3: cached gate|up slots are in Tile-Local SoA (0 B padding)
+    bool gu16 = false;                 ///< SHALE_V04_IQ3S_GU_16B: IQ3_S gate|up slots are in the 16B-block layout
     bool d_soa = false;                ///< Shale v0.3: cached down slots are in Tile-Local SoA (0 B padding)
     std::vector<uint8_t> tp2_down_buf; ///< Shale v0.8 TP=2: column-sliced down_exps staging buffer
     // What a call of a few tokens hands the card, recorded (Engine::run()): by the call's tokens, and the head
@@ -580,10 +586,22 @@ public:
     size_t covering(int pct) const;
     /// The recurrent state at pos(), state_bytes() long.
     void save_state(uint8_t* dst);
+    /// save_state() for the last prompt token's hook: the cards' copies into pinned memory are waited for here, and
+    /// the copies from there into dst go on a thread of their own, beside the last token's work.  state_flush() waits
+    /// for them (and gives again what they threw) before anything else reads that dst or reuses the pinned buffers.
+    void save_state_async(uint8_t* dst);
+    /// Waits for save_state_async()'s copies, on every card of this engine's chain.
+    void state_flush();
     /// Back to position `pos` with the recurrent state it had there.  The rows before pos must be the sequence's.
     void load_state(const uint8_t* src, int64_t pos);
     /// The rows of positions [first, first + n), n * row_bytes() long: layer after layer, a layer's rows together.
     void save_rows(int64_t first, int64_t n, uint8_t* dst);
+    /// Prepares the rows at the end of a prompt to be copied by another thread while the engine computes the
+    /// reply: the streams that write rows are drained here, on the calling thread, before a graph may be captured
+    /// on them.  The copy thread then uses save_rows_parked(), which does not synchronize those streams itself
+    /// (a stream being captured cannot be synchronized, and a failed synchronization breaks the capture).
+    void park_prepare();
+    void save_rows_parked(int64_t first, int64_t n, uint8_t* dst);
     /// Rows [first, first + n) out of what save_rows wrote for [from, from + count).
     void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n);
 
@@ -761,6 +779,8 @@ protected:
     /// What row_bytes(), save_rows() and load_rows() are for the layers this engine runs.
     virtual size_t card_row_bytes() const = 0;
     virtual void save_card_rows(int64_t first, int64_t n, uint8_t* dst) = 0;
+    /// The streams beside st_ that write rows, drained by park_prepare() on this card.
+    virtual void park_prepare_extra() {}
     virtual void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) = 0;
     /// The scratch of the architecture's own kernels, a fbuf() each, for buf_rows_ tokens.  Called twice: the first
     /// time only counts.  With two layouts (scratch_layouts()) it is called again at each change of layout, and must
@@ -1821,6 +1841,25 @@ protected:
     bool host_pages_dropped_ = false; ///< latch preventing repeated drop_pages() spam when kept_ is empty
     uint64_t host_min_free_bytes_ = uint64_t(2560) << 20;   ///< target free host RAM headroom for F2 shrink / mark_buffers
     void state_out(const uint8_t* from, uint8_t* to);
+    void save_state_enqueue();
+    void save_state_wait_and_copy(uint8_t* dst);
+    std::thread state_saver_;         ///< copies a save_state_async()'s pinned buffer to its place, beside the next call's work
+    std::exception_ptr state_error_;  ///< what state_saver_ threw, given again by state_flush()
+    // A plain prompt read's next call is embedded and sent to this card while the call before it runs, so the next
+    // call's first kernel does not wait for the host's embedding and its H2D copy (STRATA_READ_EMB_PIPE=0 turns it off).
+    bool emb_pipe_on() const;
+    void emb_pipe_prep(size_t rows);
+    void emb_pipe_start(const int32_t* tokens, int64_t pos, int n);
+    void emb_pipe_join();
+    uint16_t* h_emb_[2] = {nullptr, nullptr};   ///< pinned pre-embed buffers, one per parity of the call
+    uint16_t* d_emb_[2] = {nullptr, nullptr};   ///< their VRAM copies
+    size_t emb_rows_ = 0;                       ///< rows h_emb_/d_emb_ hold
+    void* emb_stream_ = nullptr;                ///< the copy stream the pre-embed's H2D runs on
+    void* ev_emb_[2] = {nullptr, nullptr};      ///< what the call waits for before its broadcast
+    int emb_pre_ = -1;                          ///< the pre-embedded buffer a run() takes, or -1
+    int emb_cur_ = -1;                          ///< the buffer the last started embed fills
+    std::thread emb_thr_;
+    std::exception_ptr emb_error_;
     std::vector<uint8_t*> stage_marks(const Mark* marks, int n_marks);
     void mark_buffers();
     int cached_ = 0;

@@ -27,6 +27,7 @@
 #include <new>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -58,6 +59,12 @@ public:
             if (v >= 0) o_.every = v;
         }
     }
+    ~Conversations() {
+        try {
+            finish_prepark();
+        } catch (...) {
+        }
+    }
 
     /// The tokens the engine has read.
     std::vector<int32_t> seq() const {
@@ -68,8 +75,10 @@ public:
     /// Leaves the engine at the furthest point of `ids` that can be come back to, and returns that position.
     int64_t resume(const std::vector<int32_t>& ids) {
         std::lock_guard<std::recursive_mutex> lk(m_);
+        finish_prepark();
         const int64_t n = (int64_t) ids.size();
         turn_ = -1;
+        keep_ = -1;
         size_t best = cur_;
         int64_t at = 0, same = 0;
         for (size_t i = 0; i < slots_.size(); ++i) {
@@ -126,6 +135,17 @@ public:
         turn_ = at;
     }
 
+    /// One more checkpoint of the prompt resume() took up: where its static system/tools prefix ends (the first
+    /// turn after a system turn), which every chat of the same agent starts with.  A chat that is new to the
+    /// cache starts with that prefix but its own user message right after it: turn_at is at the end of its own
+    /// prompt and no other chat comes back to it, while this one is where the next chat can go on from.  The
+    /// checkpoint keeps its place beside the conversation's checkpoints (a prompt with it takes one more than
+    /// `checkpoints`), and is not the one drop_of() lets go.  A place the read does not pass adds none.
+    void keep_at(int64_t at) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        keep_ = at;
+    }
+
     /// Of `want` tokens from position `at`, how many to read before the next checkpoint is due.
     int64_t until_checkpoint(int64_t at, int64_t want) const {
         std::lock_guard<std::recursive_mutex> lk(m_);
@@ -139,8 +159,20 @@ public:
     /// logits that come with it.
     void before(int64_t at, bool last) {
         std::lock_guard<std::recursive_mutex> lk(m_);
-        if (o_.checkpoints < 1 || at < 1 || (!last && at != turn_ && (o_.every < 1 || at % o_.every != 0))) return;
-        if (const BlobPtr b = mark(at)) e_.save_state(b->data());
+        if (o_.checkpoints < 1 || at < 1 ||
+            (!last && at != turn_ && at != keep_ && (o_.every < 1 || at % o_.every != 0)))
+            return;
+        if (const BlobPtr b = mark(at)) {
+            // The last token's checkpoint: the engine's copies into pinned memory are waited for, the ones from
+            // there into the blob run beside the last token's work (state_flush() waits for them before anything
+            // reads the blob).
+            if (last) {
+                e_.save_state_async(b->data());
+                state_pending_ = true;
+            } else {
+                e_.save_state(b->data());
+            }
+        }
     }
 
     /// For an engine that reads past checkpoints in one go, of n tokens from `at`: the checkpoints due after the
@@ -162,11 +194,24 @@ public:
             for (int64_t p = (at / o_.every + 1) * o_.every; p < at + n; p += o_.every) due.push_back(p);
         if (turn_ > at && turn_ < at + n && (o_.every < 1 || turn_ % o_.every != 0))
             due.insert(std::upper_bound(due.begin(), due.end(), turn_), turn_);
+        if (keep_ > at && keep_ < at + n && keep_ != turn_ && (o_.every < 1 || keep_ % o_.every != 0))
+            due.insert(std::upper_bound(due.begin(), due.end(), keep_), keep_);
         if (due.empty()) return;
+        // The shared-prefix checkpoint (keep_) keeps its place beside the conversation's own: one more mark, and
+        // drop_of() never picks it.  It is protected here only when it is or becomes one of the marks this read
+        // leaves, so a prompt without it (or a keep_ the read does not pass) keeps exactly o_.checkpoints marks.
         for (const Checkpoint& m : cur().marks) after_.push_back(m.pos);
+        const bool protect = keep_ > 0 &&
+                             ((keep_ > at && keep_ < at + n) ||
+                              std::find(after_.begin(), after_.end(), keep_) != after_.end());
+        const size_t limit = (size_t) o_.checkpoints + (protect ? 1 : 0);
         for (const int64_t p : due) {
             after_.push_back(p);
-            while (after_.size() > (size_t) o_.checkpoints) after_.erase(after_.begin() + (std::ptrdiff_t) drop_of(after_));
+            while (after_.size() > limit) {
+                const size_t d = drop_of(after_, keep_);
+                if (d >= after_.size()) break;
+                after_.erase(after_.begin() + (std::ptrdiff_t) d);
+            }
         }
         for (const int64_t p : due) {
             const bool stays = std::find(after_.begin(), after_.end(), p) != after_.end();
@@ -213,11 +258,49 @@ public:
         return false;
     }
 
+    /// A read was stopped inside the engine with the first `n` tokens of it read and the engine's state at their
+    /// end (a call boundary: every call's layers are done): those tokens are the conversation's as far as the
+    /// engine is concerned and get a checkpoint at the end.  The checkpoints inside the read that the engine
+    /// wrote stay, the ones after `n` are not taken.  rewind() then leaves the engine at the end of these
+    /// tokens, so a client that sends the same prompt again goes on from there instead of reading it all again.
+    void keep_read(const int32_t* t, int64_t n) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        // A last-token checkpoint or an eager park of the previous request may still be in flight: saving the
+        // state of these tokens must not touch the engine's pinned buffers (or the state's) before they are done.
+        finish_prepark();
+        if (n < 1) {
+            due_.clear();
+            after_.clear();
+            return;
+        }
+        Slot& s = cur();
+        s.seq.insert(s.seq.end(), t, t + n);
+        const int64_t pos = len(s);
+        const auto stays = [&](int64_t at) { return std::find(after_.begin(), after_.end(), at) != after_.end(); };
+        std::vector<Checkpoint> marks;
+        if (after_.empty()) {
+            marks = std::move(s.marks);   // no checkpoint was due in this read: keep the conversation's as they are
+        } else {
+            for (const Checkpoint& m : s.marks)
+                if (stays(m.pos)) marks.push_back(m);
+            for (const Checkpoint& m : due_)
+                if (m.state && m.pos <= pos && stays(m.pos)) marks.push_back(m);
+        }
+        s.marks = std::move(marks);
+        due_.clear();
+        after_.clear();
+        while (!s.marks.empty() && s.marks.back().pos > pos) s.marks.pop_back();
+        if (s.marks.empty() || s.marks.back().pos != pos) {
+            if (const BlobPtr b = mark(pos)) e_.save_state(b->data());
+        }
+    }
+
     /// A read was given up part way: what it left in the engine is not the conversation's, and the checkpoints
     /// inside it are not taken.  The conversation goes back to its last checkpoint, which the engine is left
     /// at, or is forgotten when it has none.  Returns where the conversation is then.
     int64_t rewind() {
         std::lock_guard<std::recursive_mutex> lk(m_);
+        finish_prepark();
         due_.clear();
         Slot& s = cur();
         if (s.marks.empty()) {
@@ -235,9 +318,53 @@ public:
         std::lock_guard<std::recursive_mutex> lk(m_);
         cur().prompt = std::min(n, len(cur()));
     }
+
+    /// The conversation's rows up to its last checkpoint are copied to host memory now, while the engine goes on
+    /// with the reply, so that the next request which needs the slot finds them parked: park() is left with the
+    /// bookkeeping.  The rows of token n-1 and after are not copied; the copy runs on its own thread, and the
+    /// engine may go on writing rows beyond the checkpoint while it runs.  Call after the prompt's last
+    /// checkpoint has been taken (before() of the last token), and before the reply is computed.
+    void prepark() {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        if (parker_.joinable()) return;
+        Slot& s = cur();
+        if (o_.park_mib < 1 || o_.park_slots < 1 || s.marks.empty() || s.marks.back().pos < o_.park_min) return;
+        const int64_t end = s.marks.back().pos, from = saved(s);
+        if (from >= end) return;
+        const size_t bytes = (size_t) (end - from) * e_.row_bytes();
+        if (!fit(bytes, slots_.size())) return;
+        const BlobPtr b = blob(bytes);
+        if (!b) return;
+        s.rows.push_back({b, from, end - from, end - from});
+        parker_ok_ = true;
+        parker_err_.clear();
+        const int64_t count = end - from;
+        try {
+            // Drain the streams here, before the reply starts: the copy thread must not synchronize them while
+            // the reply's first step is recorded into a graph.
+            e_.park_prepare();
+            parker_ = std::thread([this, from, count, b] {
+                try {
+                    const auto _pc0 = std::chrono::steady_clock::now();
+                    e_.save_rows_parked(from, count, b->data());
+                    if (std::getenv("STRATA_DEBUG_READ"))
+                        std::fprintf(stderr, "DBG gen: prepark copy %lld rows %.1f ms\n", (long long) count,
+                                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _pc0).count());
+                } catch (const std::exception& ex) {
+                    parker_err_ = ex.what();
+                    parker_ok_ = false;
+                } catch (...) {
+                    parker_ok_ = false;
+                }
+            });
+        } catch (...) {
+            s.rows.pop_back();
+        }
+    }
     /// After an engine error: the conversation being read is lost.  The caller resets the engine.
     void drop() {
         std::lock_guard<std::recursive_mutex> lk(m_);
+        finish_prepark();
         slots_[cur_] = Slot{};
         due_.clear();
     }
@@ -246,6 +373,7 @@ public:
     /// it holds is parked, as resume() parks it, or forgotten.  adopt() then says what it holds.
     void leave() {
         std::lock_guard<std::recursive_mutex> lk(m_);
+        finish_prepark();
         if (!cur().seq.empty() && park(slots_.size())) cur_ = take(cur_);
         slots_[cur_] = Slot{};
         due_.clear();
@@ -253,6 +381,7 @@ public:
     /// The engine holds `seq` now, with the state at its end: a prompt that goes on from there reads none of it.
     void adopt(std::vector<int32_t> seq) {
         std::lock_guard<std::recursive_mutex> lk(m_);
+        finish_prepark();
         Slot& s = cur();
         s = Slot{};
         s.seq = std::move(seq);
@@ -283,6 +412,7 @@ public:
     template<class Put>
     bool save(size_t piece, Put&& put) {
         std::lock_guard<std::recursive_mutex> lk(m_);
+        finish_prepark();
         const Slot& s = cur();
         const int64_t n = len(s);
         const size_t row = e_.row_bytes(), state = e_.state_bytes();
@@ -337,10 +467,13 @@ public:
             e_.load_rows(buf.get(), first, m, first, m);
         }
         e_.load_state(in.marks.back().state->data(), n);
-        while (!in.marks.empty() && in.marks.size() > (size_t) std::max(o_.checkpoints, 0)) {
+        // A saved conversation may hold keep_at()'s shared-prefix checkpoint beside its own: keep_ is the earliest
+        // mark (the prefix's end comes before anything this chat wrote), so the one over the limit is that one and
+        // it stays; the rest go by gap as before, so the restored conversation resumes where a live one would.
+        while (!in.marks.empty() && in.marks.size() > (size_t) std::max(o_.checkpoints, 0) + 1) {
             std::vector<int64_t> pos;
             for (const Checkpoint& m : in.marks) pos.push_back(m.pos);
-            in.marks.erase(in.marks.begin() + (std::ptrdiff_t) drop_of(pos));
+            in.marks.erase(in.marks.begin() + (std::ptrdiff_t) drop_of(pos, pos.empty() ? -1 : pos.front()));
         }
         in.prompt = (int64_t) head.prompt;
         in.stamp = ++clock_;
@@ -393,6 +526,7 @@ public:
     /// Capture the current conversation in the engine into a named pinned slot (`name` must be non-empty).
     Restored pin_current(const std::string& name, bool resident = true) {
         std::lock_guard<std::recursive_mutex> lk(m_);
+        finish_prepark();
         if (name.empty()) return Restored::other;
         Slot& s = cur();
         const int64_t n = len(s);
@@ -499,6 +633,7 @@ public:
     /// Host RAM.
     void release() const {
         std::lock_guard<std::recursive_mutex> lk(m_);
+        const_cast<Conversations*>(this)->finish_prepark();
         for (size_t i = 0; i < slots_.size(); ++i) {
             if (i == cur_) continue;
             for (const Checkpoint& m : slots_[i].marks)
@@ -519,6 +654,7 @@ public:
     /// parked conversations remain.  No-op when o_.available is unset or returns nullopt.
     size_t evict_to_ram_budget(uint64_t min_free_bytes) {
         std::lock_guard<std::recursive_mutex> lk(m_);
+        finish_prepark();
         if (!o_.available) return 0;
         const size_t held_before = held(slots_.size()).bytes;
         size_t evicted = 0;
@@ -777,24 +913,35 @@ private:
         const BlobPtr b = blob(e_.state_bytes());
         if (!b) return nullptr;
         s.marks.push_back({at, b});
-        while (s.marks.size() > (size_t) o_.checkpoints) {
+        const size_t limit = (size_t) o_.checkpoints + (keep_ > 0 ? 1 : 0);
+        while (s.marks.size() > limit) {
             std::vector<int64_t> pos;
             for (const Checkpoint& m : s.marks) pos.push_back(m.pos);
-            s.marks.erase(s.marks.begin() + (std::ptrdiff_t) drop_of(pos));
+            const size_t d = drop_of(pos, keep_);
+            if (d >= s.marks.size()) break;
+            s.marks.erase(s.marks.begin() + (std::ptrdiff_t) d);
         }
         return b;
     }
 
     // Of more checkpoints than are kept, the one that goes: the one whose neighbours are closest together.  The
     // last two stay, the end of this prompt and of the one before being where a client most often comes back to.
-    static size_t drop_of(const std::vector<int64_t>& pos) {
-        size_t drop = 0;
+    // `protect` (keep_at()'s shared-prefix checkpoint) is never the one that goes: it is what the next chat with
+    // the same system prompt starts from.  pos.size(): only protected ones are left; the caller keeps them all.
+    static size_t drop_of(const std::vector<int64_t>& pos, int64_t protect = -1) {
+        if (pos.size() < 2) return 0;
+        const auto free = [&](size_t k) { return pos[k] != protect; };
+        size_t drop = pos.size();
         int64_t gap = INT64_MAX;
         for (size_t k = 0; k + 2 < pos.size(); ++k) {
+            if (!free(k)) continue;
             const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
             if (g < gap) gap = g, drop = k;
         }
-        return drop;
+        if (drop < pos.size()) return drop;
+        for (size_t k = 0; k + 1 < pos.size(); ++k)
+            if (free(k)) return k;
+        return pos.size();
     }
 
     static void cut(Slot& s, int64_t at) {
@@ -860,6 +1007,7 @@ private:
     // Copies the rows the current conversation still has only in the engine, up to its last checkpoint; what it
     // read after that cannot be come back to and is dropped.  False: it cannot be kept.
     bool park(size_t keep) {
+        finish_prepark();
         Slot& s = cur();
         if (o_.park_mib < 1 || o_.park_slots < 1 || s.marks.empty() || s.marks.back().pos < o_.park_min) return false;
         const Clock::time_point t0 = Clock::now();
@@ -878,6 +1026,24 @@ private:
         if (!fit(0, keep)) return false;
         say("parked", end, t0, cur_);
         return true;
+    }
+
+    // Waits for the eager park, if one is running; a copy that failed leaves the rows where they were, for
+    // park() to try again.  Called with m_ held, from anything that may touch the engine or the slots.
+    void finish_prepark() {
+        const bool had_parker = parker_.joinable();
+        if (had_parker) parker_.join();
+        // The last token's checkpoint may still be copying its state out on the engine's thread: nothing may read
+        // that state or reuse the engine's pinned buffers before it is through.
+        if (state_pending_) {
+            state_pending_ = false;
+            e_.state_flush();
+        }
+        if (had_parker && !parker_ok_) {
+            if (!slots_[cur_].rows.empty()) slots_[cur_].rows.pop_back();
+            if (o_.log && !parker_err_.empty())
+                std::fprintf(o_.log, "strata-poly: conversation cache: prepark failed: %s\n", parker_err_.c_str());
+        }
     }
 
     // An empty slot other than `keep`.
@@ -952,6 +1118,11 @@ private:
     std::vector<Checkpoint> due_;   // inside()'s checkpoints, until read() makes them the conversation's
     std::vector<int64_t> after_;    // where the conversation's checkpoints are once that read is done
     int64_t turn_ = -1;             // turn_at()'s place in the prompt being read; -1: none
+    int64_t keep_ = -1;             // keep_at()'s place (the shared system/tools prefix's end); -1: none
+    mutable std::thread parker_;    // prepark()'s copy, until the next request joins it
+    mutable bool parker_ok_ = true;
+    mutable std::string parker_err_;
+    bool state_pending_ = false;     // the last token's checkpoint has a state copy still to be joined
 };
 
 }  // namespace strata::poly

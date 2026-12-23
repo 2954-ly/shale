@@ -663,7 +663,7 @@ struct Session {
     Result generate(const std::vector<int32_t>& ids, const Pictures& pictures, int32_t pad, int64_t turn_at,
                     int64_t max_new, const Sampling& s, const std::atomic<bool>& stop, OnToken on_token,
                     OnProgress on_progress, const std::function<bool(int64_t)>* between = nullptr,
-                    bool prefill_only = false) {
+                    bool prefill_only = false, int64_t keep_at = -1) {
         Result r;
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
@@ -688,7 +688,19 @@ struct Session {
                                  "before do not reach; the expert cache %d -> %d experts\n",
                          double(freed) / double(1ull << 30), had, engine.cached_experts());
         }
-        kept.turn_at(turn_at);
+        // A checkpoint where the prompt's last turn opens is worth its cost only when plenty of the prompt precedes
+        // it: a chat template puts the reply's opener a few tokens before the prompt's end, and a checkpoint there
+        // only repeats the one before the last token, while it costs a state save and drains the read's pipeline in
+        // the middle of the read.  Such a late turn is not worth a checkpoint: coming back to it re-reads <256 tokens.
+        static const bool skip_late_turn = [] {
+            const char* v = std::getenv("STRATA_CKPT_SKIP_TURN");
+            return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
+        }();
+        const int64_t turn_eff = (skip_late_turn && turn_at > 0 && n - turn_at <= 256) ? -1 : turn_at;
+        kept.turn_at(turn_eff);
+        kept.keep_at(keep_at);
+        const bool dbg_gen = std::getenv("STRATA_DEBUG_READ") != nullptr;
+        if (dbg_gen) std::fprintf(stderr, "DBG gen: prompt n=%lld turn_at=%lld turn_eff=%lld keep_at=%lld resume=%lld\n", (long long) n, (long long) turn_at, (long long) turn_eff, (long long) keep_at, (long long) r.resume);
         asked += n;
         reused += r.resume;
         on_progress(r.resume, n, 0.0, true);
@@ -730,9 +742,26 @@ struct Session {
             const int64_t room = std::min<int64_t>({text ? text_run : n - 1 - i,
                                                     text ? engine.max_read() : engine.max_rows(), most});
             const int64_t m = last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
+            const auto tb0 = std::chrono::steady_clock::now();
             kept.before(i, last);
+            if (dbg_gen && ms_since(t0) >= 0.0 && std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count() > 0.2)
+                std::fprintf(stderr, "DBG gen: before(i=%lld,last=%d) took %.1f ms\n", (long long) i, (int) last,
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count());
+            // Park the prompt's rows while its last token and the reply are computed, so the next request that
+            // needs this slot does not pay for the copy.
+            const auto tp0 = std::chrono::steady_clock::now();
+            if (last) kept.prepark();
+            if (last && dbg_gen)
+                std::fprintf(stderr, "DBG gen: prepark() took %.1f ms at %.0f\n",
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count(),
+                             ms_since(t0));
             if (text && !last) {
                 kept.inside(i, m, due);
+                if (dbg_gen && !due.empty()) {
+                    std::fprintf(stderr, "DBG gen: due marks:");
+                    for (const auto& d : due) std::fprintf(stderr, " %lld%s", (long long) (i + d.first), d.second ? "" : "(drop)");
+                    std::fprintf(stderr, "\n");
+                }
                 marks.clear();
                 for (const auto& d : due) marks.push_back({(int) d.first, d.second});
                 // A long prompt is one read.  Between its layers the read says how far it is, and a request that
@@ -753,6 +782,21 @@ struct Session {
                                  with_co ? co_read.data() : nullptr, (int) co_read.size())) {
                     co_read.clear();
                     co_done = false;      // (stopped mid-read: the BCO prompts' last tokens were not stepped)
+                    // A read stopped inside the engine ended at a call boundary: every call's rows are through and
+                    // the engine holds the state at the end of the last one it finished.  That sequence is the
+                    // read's own, or a co-read's when the stop came after it: bind(0) puts the read's back, its
+                    // position is how many of these rows are done.  Keep those rows with the state, so a client
+                    // that sends the same prompt again goes on from there instead of reading it all again.
+                    engine.bind(0);
+                    const int64_t got = std::min<int64_t>(m, std::max<int64_t>(0, engine.pos() - i));
+                    if (got > 0) {
+                        kept.keep_read(ids.data() + i, got);
+                        i += got;
+                        r.read += got;
+                    }
+                    if (dbg_gen)
+                        std::fprintf(stderr, "DBG gen: cancel mid-read: kept %lld of m=%lld, at %lld (engine pos=%lld)\n",
+                                     (long long) got, (long long) m, (long long) i, (long long) engine.pos());
                     kept.rewind();
                     r.finish = "cancel";
                     break;
@@ -769,10 +813,16 @@ struct Session {
                     co_done = engine.read(ids.data() + i, 0, nullptr, 0, nullptr, co_read.data(), (int) co_read.size());
                     co_read.clear();
                 }
+                const double er_a = ms_since(t0);
                 if (last) engine.end_read();   // the last token, as the answer's, with the whole expert cache
+                const double er_b = ms_since(t0);
                 engine.eval(ids.data() + i, (int) m, last && !prefill_only);
-                if (std::getenv("STRATA_DEBUG_READ"))
-                    std::fprintf(stderr, "DBG gen: last eval n=%d at %.0f\n", (int) m, ms_since(t0));
+                if (std::getenv("STRATA_DEBUG_READ")) {
+                    const double ev_c = ms_since(t0);
+                    if (last)
+                        std::fprintf(stderr, "DBG gen: end_read(last) %.1f ms, eval(last) %.1f ms\n", er_b - er_a, ev_c - er_b);
+                    std::fprintf(stderr, "DBG gen: last eval n=%d at %.0f\n", (int) m, ev_c);
+                }
             }
             kept.read(ids.data() + i, m);
             i += m;
@@ -1197,7 +1247,8 @@ bool parse_img_keys(const char* v, std::vector<uint64_t>& out) {
 }
 
 bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t& pad, int64_t& turn_at,
-               std::string& pictures, std::vector<int32_t>& ids, bool& prefill_only, std::vector<uint64_t>& img_keys,
+               int64_t& keep_at, std::string& pictures, std::vector<int32_t>& ids, bool& prefill_only,
+               std::vector<uint64_t>& img_keys,
                const std::vector<int32_t>* bin_ids = nullptr) {
     const bool geni = line.rfind("GENI ", 0) == 0;
     prefill_only = false;
@@ -1206,6 +1257,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
     max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &p, 10);
     pad = -1;
     turn_at = -1;
+    keep_at = -1;
     for (;;) {   // key=value tokens, then the file and the ids
         while (*p == ' ') ++p;
         const char* start = p;
@@ -1229,6 +1281,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
         else if (key == "seed") s.seed = std::strtoull(v, nullptr, 10);
         else if (key == "image_pad") pad = (int32_t) std::atoi(v);
         else if (key == "turn_at") turn_at = std::strtoll(v, nullptr, 10);
+        else if (key == "keep_at") keep_at = std::strtoll(v, nullptr, 10);
         else if (key == "prefill") prefill_only = std::atoi(v) != 0;
         else if (key == "img_keys") {
             if (!parse_img_keys(v, img_keys)) img_keys.clear();
@@ -2477,6 +2530,7 @@ int serve(Session& ss) {
         std::vector<int32_t> ids;
         int32_t pad = -1;
         int64_t turn_at = -1;
+        int64_t keep_at = -1;
         std::string file;
         // VRAM [reserve_mib], the server's POST /v1/vram: the expert cache sized again between requests, to leave
         // that much VRAM to other programs; alone, back to what the engine started with
@@ -2706,7 +2760,7 @@ int serve(Session& ss) {
         }
         bool req_prefill_only = false;
         std::vector<uint64_t> img_keys;
-        if (!parse_gen(line, max_new, s, pad, turn_at, file, ids, req_prefill_only, img_keys, &bin_ids)) {
+        if (!parse_gen(line, max_new, s, pad, turn_at, keep_at, file, ids, req_prefill_only, img_keys, &bin_ids)) {
             std::printf("ERR bad request\n");
             std::fflush(stdout);
             continue;
@@ -2817,7 +2871,7 @@ int serve(Session& ss) {
                         }
                         std::fflush(stdout);
                     },
-                    (slots.empty() || req_prefill_only) ? nullptr : &between, req_prefill_only);
+                    (slots.empty() || req_prefill_only) ? nullptr : &between, req_prefill_only, keep_at);
                 co_ok = ss.co_done;
                 ss.co_read.clear();
                 pictures.release_views();

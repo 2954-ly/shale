@@ -26,11 +26,21 @@ public:
     ~Qwen4() override;
     size_t card_row_bytes() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
+    void park_prepare_extra() override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
     bool sees() const override { return true; }
 
 protected:
     using Engine::draft_rows;
+
+    // A host-to-host copy of rows: one piece of save_card_rows()/load_card_rows()'s large copies, which are spread
+    // over the CPU workers when there are several (a parked conversation's rows used to be one thread's memcpy).
+    struct RowCopy {
+        const uint8_t* src;
+        uint8_t* dst;
+        size_t bytes;
+    };
+    void run_row_copies(std::vector<RowCopy>& jobs);
 
     void load_geometry() override;
     void load_layer(int il) override;
