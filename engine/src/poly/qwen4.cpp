@@ -376,6 +376,23 @@ void Qwen4::load_geometry() {
             need(ple_offsets_[(size_t) i] + ple_vocab_sizes_[(size_t) i] <= ple_table_rows_,
                  "ple head offset + vocab_size exceeds per_layer_token_embd rows");
         has_ple_ = true;
+#if !defined(_WIN32)
+        // The PLE table is only read in random order: 16 small rows per token, scattered over the
+        // whole (up to 40 GB) shard.  The kernel's default mmap readahead turns each of those
+        // misses into a ~128 KB read (measured 510 MiB read for 3455 prompt tokens, cold rows
+        // ~1 ms per fault, against 32 MiB with MADV_RANDOM).  prepare_ple() then prefetches the
+        // exact row pages of each token before reading it, so the 16 faults overlap instead of
+        // serialising behind one NVMe latency each (Windows already issues a PrefetchVirtualMemory
+        // for them; the old Linux path had nothing).  STRATA_PLE_PREFETCH=0 restores the old
+        // behaviour for A/B tests.
+        const char* pf_env = std::getenv("STRATA_PLE_PREFETCH");
+        if (!(pf_env && pf_env[0] == '0' && pf_env[1] == '\0')) {
+            const uintptr_t start = (uintptr_t) ple_table_ & ~(uintptr_t) 4095;
+            const size_t total = saturating_mul_sz((size_t) ple_table_rows_, ple_row_bytes_);
+            const size_t len = (size_t) ((uintptr_t) ple_table_ + total - start);
+            (void) madvise((void*) start, len, MADV_RANDOM);
+        }
+#endif
     }
 
     clamp_exp_.assign((size_t) n_layer_ + 1, INFINITY);
@@ -2140,6 +2157,8 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
     float* direct_dst = nullptr;
 #endif
     float* emb_dst = direct_dst ? direct_dst : h_ple_emb_;
+    const char* pf_env = std::getenv("STRATA_PLE_PREFETCH");
+    const bool ple_prefetch = !(pf_env && pf_env[0] == '0' && pf_env[1] == '\0');
     auto dequant_tok = [&](int t) {
         const int64_t* idx = ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_;
         float* dst = emb_dst + (size_t) t * (size_t) ple_dim_;
@@ -2158,6 +2177,19 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
                 ++nr;
             }
             if (nr > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), nr, ranges, 0);
+        }
+#endif
+#if !defined(_WIN32)
+        if (ple_prefetch) {
+            // The 16 PLE rows a token needs are scattered over the whole (up to 40 GB) shard and the
+            // table is mapped MADV_RANDOM, so each row is one 4 KiB page read.  Ask for all 16 pages
+            // before touching any of them so the NVMe reads overlap instead of paying 16 serial
+            // latencies per token (measured cold: ~15 ms/token without, ~0.1-0.3 ms with).
+            const uintptr_t page_mask = 4095;
+            for (int h = 0; h < ple_n_heads_; ++h) {
+                const uint8_t* p = ple_table_ + (size_t) idx[h] * ple_row_bytes_;
+                (void) madvise((void*) ((uintptr_t) p & ~page_mask), 4096, MADV_WILLNEED);
+            }
         }
 #endif
         for (int h = 0; h < ple_n_heads_; ++h) {
@@ -2273,6 +2305,16 @@ void Qwen4::start_ple_warmer() {
     if (tp2() && tp_rank_ == 1) return;
     if (!has_ple_ || !ple_table_ || ple_table_rows_ == 0 || ple_row_bytes_ == 0 || ple_warmer_.joinable()) return;
     const size_t total = saturating_mul_sz((size_t) ple_table_rows_, ple_row_bytes_);
+    // STRATA_PLE_WARM=0: leave the mmap'd PLE table on disk (demand-paged).  The PLE is a disk-resident
+    // n-gram lookup table read sparsely (16 rows per token); preheating all of it only competes with the
+    // conversation spill cache for host RAM.
+    if (const char* ple_warm_env = std::getenv("STRATA_PLE_WARM")) {
+        if (ple_warm_env[0] == '0' && ple_warm_env[1] == '\0') {
+            std::fprintf(stderr, "strata-poly: PLE warmer off (STRATA_PLE_WARM=0): leaving %.1f GiB table to demand paging\n",
+                         (double) total / (1u << 30));
+            return;
+        }
+    }
     const size_t avail = host_ram_available();
     const size_t pending_cold = pending_cold_expert_ram_bytes();
     // Only warm once load() has finished sizing VRAM/RAM experts, and only when the host comfortably holds the
