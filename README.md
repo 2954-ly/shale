@@ -1,6 +1,6 @@
 # Shale — High-Performance Local LLM Engine for NVIDIA Turing (`sm_75`) RTX 2080 Ti 22GB
 
-**English** · [简体中文](./README_ZH.md) · [Model & BF16 Table Manifest (`MODELS.md`)](./MODELS.md) · [Speed Reproduction (`BENCHMARK_REPRO_GUIDE.md`)](./BENCHMARK_REPRO_GUIDE.md) · [AI Agent Setup (`AGENTS.md`)](./AGENTS.md) · [Presets (`presets/`)](./presets/README.md)
+**English** · [简体中文](./README_ZH.md) · [Model & BF16 Table Manifest (`MODELS.md`)](./MODELS.md) · [Speed Reproduction (`BENCHMARK_REPRO_GUIDE.md`)](./BENCHMARK_REPRO_GUIDE.md) · [AI Agent Setup (`AGENTS.md`)](./AGENTS.md) · [Presets (`presets/`)](./presets/README.md) · [NemoChonk-Nano-95B-A7B Support Summary](./docs/NEMOCHONK-SUPPORT-SUMMARY.md)
 
 > **📌 Quick Track Routing (Read Before Downloading)**
 > - **🟢 Single-GPU (1× RTX 2080 Ti 22GB) → Use `v0.6.1-single-gpu` (branch `single-gpu`)**: Latest single-GPU stable hotfix, **ONLY adapted for `GSQ-RCO IQ3_XXS`** (no other quants adapted), with deterministic `T=0` decoding, `max_tokens <= 2048` compaction exemption, and `--batch 8` concurrency.
@@ -26,6 +26,47 @@
 | **GPU Vision (`strata-vision`)** | Keep `gpu: false` on 22GB single-GPU | ✅ Co-resident `gpu: true` (`0.53–0.71 s`, use `--vram-reserve-mib 1536`) |
 
 See **[`BENCHMARK_REPRO_GUIDE.md`](./BENCHMARK_REPRO_GUIDE.md)** for full speed reproduction commands and troubleshooting.
+
+---
+
+## NemoChonk-Nano-95B-A7B-Preview (`ncx` engine)
+
+Added native support for the official **NemoChonk-Nano-95B-A7B-Preview** Strata pack (Mistral 5 NemoChonk architecture, 95B total / A7B active):
+
+- **Packs**: `NemoChonk-Nano-95B-A7B-Compact.strata` (35.53 GiB), `DMTP5.strata` (1.08 GB lossless drafter), `Vision.strata` (1.74 GB vision encoder); context up to **1,048,576 tokens**.
+- **Windows build**: verified locally on Windows 10 x64 with **Visual Studio 2022 Build Tools** MSVC `19.44.35230.0` (toolset `14.44.35207`), **CUDA Toolkit 12.8** (`nvcc 12.8.61`), CMake + Ninja, `sm_75` (`75-real`). Build with `-DSTRATA_BUILD_NEMOCHONK=ON` (built binary: `strata-nemochonk.exe`).
+- **Server integration**: NemoChonk kind/tokenizer/dialect, `NemochonkOutputParser` for `[TOOL_CALLS]NAME[ARGS]{json}` (streaming, typed JSON arguments, tool round trips), Vision image pipeline (`image=` GEN keys, `[IMG]` grid expansion), and forced DMTP-5 on Turing (`NCX_SPEC_MTP=1`, `NCX_DRAFT=1`, `NCX_SPEC_SAMPLED=1`).
+- **Performance (2× RTX 2080 Ti 22 GB, SLI/NVLink, q8_0 KV, 256K context; cards capped 75°C / 1600 MHz)**:
+  - 256K prompt probe (latest rerun): average decode **92.5 tok/s with DMTP-5 ON** vs **56.4 tok/s OFF** (+64.0%); draft accept 249/465 (53.5%).
+  - 16K speed suite (latest rerun, 256K ctx): **87.2 tok/s decode**, 931.6 tok/s prefill, draft accept 192/407 (47.2%) with DMTP-5 forced.
+  - Earlier 200K DMTP-5 run: 90.9 tok/s decode, 1071.6 tok/s prefill, draft 199/455 (43.7%).
+- **Suggested profile JSON (2× RTX 2080 Ti 22 GB, 200K context, GPU Vision, no peer-pool)** — replace `<MODELS>` / `<SHALE>`:
+  ```json
+  {
+    "arch": "nemochonk",
+    "exe": "<SHALE>/build/nemochonk/ncx-strata/strata-nemochonk.exe",
+    "gpu": [0, 1],
+    "args": ["--model", "<MODELS>/NemoChonk-Nano-95B-A7B-Compact.strata",
+             "--ctx", "200000", "--gpus", "2", "--gpu-ids", "0,1", "--kv", "q8_0"],
+    "nemochonk_dmtp5": "<MODELS>/NemoChonk-Nano-95B-A7B-DMTP5.strata",
+    "nemochonk_vision": "<MODELS>/NemoChonk-Nano-95B-A7B-Vision.strata",
+    "nemochonk_vision_device": "gpu",
+    "tokenizer": "<MODELS>/nemochonk-strata/tokenizer-serve",
+    "model_name": "nemochonk-nano-95b-a7b-compact",
+    "host": "127.0.0.1",
+    "port": 8080,
+    "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+    "user_args": ["--vram-gib", "20.8",
+                  "--dmtp5", "<MODELS>/NemoChonk-Nano-95B-A7B-DMTP5.strata"],
+    "env": {"CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+            "NCX_SPEC_MTP": "1", "NCX_DRAFT": "1", "NCX_SPEC_SAMPLED": "1"}
+  }
+  ```
+  Why: GPU Vision takes 1.68 GiB VRAM; auto `--vram-gib` (19.75) is 0.79 GiB short for the 30.72 GiB direct-peer split (1.9 GiB vision hold double-count), so `--vram-gib 20.8` + 200K ctx makes `PEER EP-2 (P2P direct)` fit all experts (GPU0 10.81 + GPU1 19.91 GiB, 100% VRAM, load 28.2s, used 19.72/22 GiB) with decode **85.6 tok/s** (−1.8% vs CPU-vision peer), prefill **928.7**, draft 190/406 (46.8%); 512×512 image request prompt_ms 27–34 ms, wall 1.54–2.09s (`Red`). `--peer-pool` drops decode to 57.9 tok/s. Details: [`docs/NEMOCHONK-SUPPORT-SUMMARY.md`](./docs/NEMOCHONK-SUPPORT-SUMMARY.md).
+- **Verified**: text/reasoning split, non-streaming/streaming tool calls, tool result round trip, Vision image query (128×128 red PNG → `Red`), 256K context load, MTP draft logging — re-verified on latest 256K rerun (max observed 51°C, 1590 MHz, 165 W / 180 W limit).
+- **Limitations**: official `.strata` packs required (unsupported raw IQ GGUF dtypes); Turing DMTP-5 is forced/non-default; Vision supports CPU (1.75 GiB RAM) or GPU (1.68 GiB VRAM; suggested profile uses GPU with `--vram-gib 20.8`); uses a `SuffixDrafter` compatibility shim for Shale 0.1.66.
+
+Full model support, performance tables, context/KV estimates and test cases: **[`docs/NEMOCHONK-SUPPORT-SUMMARY.md`](./docs/NEMOCHONK-SUPPORT-SUMMARY.md)**.
 
 ---
 
