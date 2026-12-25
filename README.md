@@ -1,6 +1,6 @@
 # Shale — High-Performance Local LLM Engine for NVIDIA Turing (`sm_75`) RTX 2080 Ti 22GB
 
-**English** · [简体中文](./README_ZH.md) · [Model & BF16 Table Manifest (`MODELS.md`)](./MODELS.md) · [Speed Reproduction (`BENCHMARK_REPRO_GUIDE.md`)](./BENCHMARK_REPRO_GUIDE.md) · [AI Agent Setup (`AGENTS.md`)](./AGENTS.md) · [Presets (`presets/`)](./presets/README.md)
+**English** · [简体中文](./README_ZH.md) · [Model & BF16 Table Manifest (`MODELS.md`)](./MODELS.md) · [Speed Reproduction (`BENCHMARK_REPRO_GUIDE.md`)](./BENCHMARK_REPRO_GUIDE.md) · [AI Agent Setup (`AGENTS.md`)](./AGENTS.md) · [Presets (`presets/`)](./presets/README.md) · [NemoChonk-Nano-95B-A7B Support Summary](./docs/NEMOCHONK-SUPPORT-SUMMARY.md)
 
 > **📌 Quick Track Routing (Read Before Downloading)**
 > - **🟢 Single-GPU (1× RTX 2080 Ti 22GB) → Use `v0.6.1-single-gpu` (branch `single-gpu`)**: Latest single-GPU stable hotfix, **ONLY adapted for `GSQ-RCO IQ3_XXS`** (no other quants adapted), with deterministic `T=0` decoding, `max_tokens <= 2048` compaction exemption, and `--batch 8` concurrency.
@@ -26,6 +26,23 @@
 | **GPU Vision (`strata-vision`)** | Keep `gpu: false` on 22GB single-GPU | ✅ Co-resident `gpu: true` (`0.53–0.71 s`, use `--vram-reserve-mib 1536`) |
 
 See **[`BENCHMARK_REPRO_GUIDE.md`](./BENCHMARK_REPRO_GUIDE.md)** for full speed reproduction commands and troubleshooting.
+
+---
+
+## NemoChonk-Nano-95B-A7B-Preview (`ncx` engine)
+
+Added native support for the official **NemoChonk-Nano-95B-A7B-Preview** Strata pack (Mistral 5 NemoChonk architecture, 95B total / A7B active):
+
+- **Packs**: `NemoChonk-Nano-95B-A7B-Compact.strata` (35.53 GiB), `DMTP5.strata` (1.08 GB lossless drafter), `Vision.strata` (1.74 GB vision encoder); context up to **1,048,576 tokens**.
+- **Windows build**: verified locally on Windows 10 x64 with **Visual Studio 2022 Build Tools** MSVC `19.44.35230.0` (toolset `14.44.35207`), **CUDA Toolkit 12.8** (`nvcc 12.8.61`), CMake + Ninja, `sm_75` (`75-real`). Build with `-DSTRATA_BUILD_NEMOCHONK=ON` (built binary: `strata-nemochonk.exe`).
+- **Server integration**: NemoChonk kind/tokenizer/dialect, `NemochonkOutputParser` for `[TOOL_CALLS]NAME[ARGS]{json}` (streaming, typed JSON arguments, tool round trips), Vision image pipeline (`image=` GEN keys, `[IMG]` grid expansion), and forced DMTP-5 on Turing (`NCX_SPEC_MTP=1`, `NCX_DRAFT=1`, `NCX_SPEC_SAMPLED=1`).
+- **Performance (2× RTX 2080 Ti 22 GB, SLI/NVLink, q8_0 KV, 200–256K context)**:
+  - 256K prompt probe average decode: **95.0 tok/s with DMTP-5 ON** vs **56.4 tok/s OFF** (+68%); draft accept 230/481 (47.8%).
+  - 16K speed suite (200K ctx): **90.9 tok/s decode**, 1071.6 tok/s prefill, draft accept 199/455 (43.7%) with DMTP-5 forced.
+- **Verified**: text/reasoning split, non-streaming/streaming tool calls, tool result round trip, Vision image query (128×128 red PNG → `Red`), 256K context load, MTP draft logging.
+- **Limitations**: official `.strata` packs required (unsupported raw IQ GGUF dtypes); Turing DMTP-5 is forced/non-default; Vision runs on CPU; uses a `SuffixDrafter` compatibility shim for Shale 0.1.66.
+
+Full model support, performance tables, context/KV estimates and test cases: **[`docs/NEMOCHONK-SUPPORT-SUMMARY.md`](./docs/NEMOCHONK-SUPPORT-SUMMARY.md)**.
 
 ---
 
