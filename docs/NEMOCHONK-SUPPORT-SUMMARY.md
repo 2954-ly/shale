@@ -46,7 +46,7 @@ Sources:
   - parses `[TOOL_CALLS]NAME[ARGS]{json}` into OpenAI `tool_calls` (typed JSON arguments preserved);
   - emits `tool_start` / `tool_args` / `tool_call` events for streaming, parallel calls and tool-result round trips;
   - no `[TOOL_CALLS]` markup leaks into content.
-- Image pipeline: `has_vision()` accepts NemoChonk engine with INFO `images=1`; `prepare()` writes images with `nemochonk_kind.write_images`, expands ids with `nemochonk_images.expand`, and passes `image=<path>` keys to the engine. Vision encoder runs on CPU (`Vision.strata`, ~1.75 GiB RAM).
+- Image pipeline: `has_vision()` accepts NemoChonk engine with INFO `images=1`; `prepare()` writes images with `nemochonk_kind.write_images`, expands ids with `nemochonk_images.expand`, and passes `image=<path>` keys to the engine. Vision encoder can run on **CPU** (`~1.75 GiB` RAM, 0 VRAM) or **GPU** (`1.68 GiB` VRAM); suggested profile uses `nemochonk_vision_device: "gpu"`.
 
 **Forced DMTP-5 on Turing (RTX 2080 Ti)**
 - Engine defaults disable DMTP-5 on Turing (`spec_mtp=false`; arch table notes DMTP-5 x0.68 on Turing).
@@ -113,9 +113,59 @@ Formula from ncx: `ndsa=8`, `kv_row_bytes` per DSA layer; KV per token = `8 × (
 
 GPU0 has ~4.35 GiB free (22.00 − 17.65 used) after trunk/experts/state; elastic KV can reclaim tail hot-expert pool (~10.81 GiB). At 1M, q8_0 needs ~1.9 GiB beyond free (possible with pool shrink); q4_0 fits full 1M with zero pool shrink. Pack maximum is 1,048,576 tokens.
 
+## Suggested profile JSON (2× RTX 2080 Ti 22 GB, 200K, GPU Vision, no peer-pool)
+
+Verified profile for **2× RTX 2080 Ti 22 GB + SLI/NVLink**, **200K context**, **q8_0 KV**, **GPU Vision**, **DMTP-5 forced**, **without `--peer-pool`**. Replace `<MODELS>` / `<SHALE>` placeholders (keep forward slashes on Windows):
+
+```json
+{
+  "arch": "nemochonk",
+  "exe": "<SHALE>/build/nemochonk/ncx-strata/strata-nemochonk.exe",
+  "gpu": [0, 1],
+  "args": [
+    "--model", "<MODELS>/NemoChonk-Nano-95B-A7B-Compact.strata",
+    "--ctx", "200000",
+    "--gpus", "2",
+    "--gpu-ids", "0,1",
+    "--kv", "q8_0"
+  ],
+  "nemochonk_dmtp5": "<MODELS>/NemoChonk-Nano-95B-A7B-DMTP5.strata",
+  "nemochonk_vision": "<MODELS>/NemoChonk-Nano-95B-A7B-Vision.strata",
+  "nemochonk_vision_device": "gpu",
+  "tokenizer": "<MODELS>/nemochonk-strata/tokenizer-serve",
+  "model_name": "nemochonk-nano-95b-a7b-compact",
+  "host": "127.0.0.1",
+  "port": 8080,
+  "sampling": {
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 20
+  },
+  "user_args": [
+    "--vram-gib", "20.8",
+    "--dmtp5", "<MODELS>/NemoChonk-Nano-95B-A7B-DMTP5.strata"
+  ],
+  "env": {
+    "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+    "NCX_SPEC_MTP": "1",
+    "NCX_DRAFT": "1",
+    "NCX_SPEC_SAMPLED": "1"
+  }
+}
+```
+
+Why these settings (measured on the reference machine, GPU cap 75°C / 1600 MHz):
+
+- **GPU Vision costs 1.68 GiB VRAM** (`vision encoder on GPU: VRAM 1.68 GiB, RAM 0.00 GiB`), on top of 30.72 GiB experts.
+- **No `--peer-pool`**: auto `--vram-gib` becomes 19.75 because the 1.9 GiB vision hold is counted again; that is 0.79 GiB short for the 30.72 GiB peer split. Setting `--vram-gib 20.8` + **200K ctx** makes direct `PEER EP-2 (P2P direct)` fit all experts: GPU0 10.81 GiB + GPU1 19.91 GiB, experts 100% VRAM, load 28.2 s, GPU used 19.72 / 22.00 GiB.
+- Reducing context alone frees only ~7 MB scratch (256K→200K); the `--vram-gib 20.8` override is what creates the 0.79 GiB room. 200K q8_0 KV reserves 1.19 GiB elastic (vs 1.53 GiB at 256K).
+- Result vs CPU-vision peer: decode **85.6 tok/s** (−1.8%), prefill **928.7 tok/s** (−0.3%), TTFT 2.342 s, wall 8.5 s, draft 190/406 (46.8%).
+- 512×512 image request: 405 prompt tokens, prompt_ms 27–34 ms, full wall 1.54–2.09 s, answers `Red`.
+- `--peer-pool` also works with GPU vision (experts 97% VRAM, hit mass 100%) but drops decode to 57.9 tok/s (−32% vs this profile); avoid it unless VRAM is smaller.
+
 ## Known limitations / notes
 
 - Official **Strata packs (`.strata`)** are required; raw Unsloth GGUF quant files with IQ dtypes (e.g. `IQ4_XS` dtype 23 / IQ3_XXS) fail in the ncx GGUF loader (`unsupported GGUF dtype`). The legacy GGUF preview config is not usable for those files.
 - DMTP-5 on Turing is outside the official default (engine prints x0.68 note); forcing it works and improved speed here with SLI/NVLink, but validate quality/acceptance on other contexts before relying on it as default.
-- Vision runs on CPU (no VRAM reservation) and image API support depends on the Shale server port; engine-side Vision pack loaded.
+- Vision supports CPU (1.75 GiB RAM, 0 VRAM) or GPU (1.68 GiB VRAM); the suggested 200K profile uses GPU Vision with `--vram-gib 20.8` so all experts stay in VRAM. Image API support depends on the Shale server port; engine-side Vision pack loaded.
 - Engine base is Shale 0.1.66; the port uses a shim for the 0.1.94 `SuffixDrafter` difference. Rebase to newer Shale/Strata later to drop the shim.
