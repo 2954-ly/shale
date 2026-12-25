@@ -113,7 +113,7 @@ Formula from ncx: `ndsa=8`, `kv_row_bytes` per DSA layer; KV per token = `8 × (
 
 GPU0 has ~4.35 GiB free (22.00 − 17.65 used) after trunk/experts/state; elastic KV can reclaim tail hot-expert pool (~10.81 GiB). At 1M, q8_0 needs ~1.9 GiB beyond free (possible with pool shrink); q4_0 fits full 1M with zero pool shrink. Pack maximum is 1,048,576 tokens.
 
-## Suggested profile JSON (2× RTX 2080 Ti 22 GB, 200K, GPU Vision, no peer-pool)
+## Default / suggested profile JSON (2× RTX 2080 Ti 22 GB, 200K, GPU Vision, no peer-pool)
 
 Verified profile for **2× RTX 2080 Ti 22 GB + SLI/NVLink**, **200K context**, **q8_0 KV**, **GPU Vision**, **DMTP-5 forced**, **without `--peer-pool`**. Replace `<MODELS>` / `<SHALE>` placeholders (keep forward slashes on Windows):
 
@@ -162,7 +162,7 @@ Why these settings (measured on the reference machine, GPU cap 75°C / 1600 MHz)
 - **No `--peer-pool`**: auto `--vram-gib` becomes 19.75 because the 1.9 GiB vision hold is counted again; that is 0.79 GiB short for the 30.72 GiB peer split. Setting `--vram-gib 20.8` + **200K ctx** makes direct `PEER EP-2 (P2P direct)` fit all experts: GPU0 10.81 GiB + GPU1 19.91 GiB, experts 100% VRAM, load 28.2 s, GPU used 19.72 / 22.00 GiB.
 - Reducing context alone frees only ~7 MB scratch (256K→200K); the `--vram-gib 20.8` override is what creates the 0.79 GiB room. 200K q8_0 KV reserves 1.19 GiB elastic (vs 1.53 GiB at 256K).
 - Result vs CPU-vision peer: decode **85.6 tok/s** (−1.8%), prefill **928.7 tok/s** (−0.3%), TTFT 2.342 s, wall 8.5 s, draft 190/406 (46.8%).
-- 512×512 image request: 405 prompt tokens, prompt_ms 27–34 ms, full wall 1.54–2.09 s, answers `Red`.
+- 512×512 image request: 405 prompt tokens, prompt_ms 27–34 ms, full wall 1.54–2.09 s, answers `Red`. Default image request (no reasoning override): wall 2.25 s, 66-char reasoning, `Red`. Full menu photo description (2,404 prompt tokens, 456 output tokens, max_tokens 600): prompt 1.24 s, decode 8.48 s, wall **18.75 s** — image requests run with `draft_n=0` (DMTP5 off for image prefills).
 - **Thinking limit**: without these keys NemoChonk defaults to high reasoning and the server gave `max_tokens` budgets around 176K; measured image requests spent 5,850–6,405 tokens (~110–120 s) in reasoning before cancel. With `reasoning_effort: "low"` + `reasoning_budget_tokens: 1536` (max ~18 s at 85.6 tok/s; default image reasoning is only ~51 chars), a default image request finishes in **1.6–2.1 s** and answers `Red`. Per request, clients can override with `reasoning_effort` (`low` / `high` / `max` / `none`) or `reasoning_budget_tokens` (e.g. `64`); `0` disables the default budget.
 - `--peer-pool` also works with GPU vision (experts 97% VRAM, hit mass 100%) but drops decode to 57.9 tok/s (−32% vs this profile); avoid it unless VRAM is smaller.
 
