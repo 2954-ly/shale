@@ -1258,7 +1258,8 @@ def param_end(text: str, final: bool = False, name: str | None = None, hold: boo
         a = text.find(PARAM_END, start)
         b = text.find(closer, start) if closer else -1
         return a if b < 0 or 0 <= a < b else b
-    at = nxt(0)
+    at, held = nxt(0), -1
+    elements = _element_closes(text)
     while at >= 0:
         if len(_QUOTED_OPEN.findall(text, 0, at)) <= text.count(FUNC_END, 0, at):
             if hold and text.startswith(PARAM_END, at) and _nested_close(text, at):
@@ -1296,19 +1297,26 @@ def param_end(text: str, final: bool = False, name: str | None = None, hold: boo
                     return at
                 if verdict == "hold":
                     return -2
-            elif after.startswith(FOLLOWERS) or _follower_form(after):    # #6032 R1: the damaged followers
-                return at
-            elif names and opener_at(after, names, final) not in (None, "pending"):
-                return at                       # #6032 R2: `<NAME>` / `</NAME>` of a declared parameter not set yet
-            elif names is not None and _stub_follows(after):
-                return at                       # #6032 R5 (recover): the model's empty stub, or a repeated closer
+            elif names and (opener := opener_at(after, names, final)) is not None:
+                return -2 if opener == "pending" else at     # #6032 R2: `<NAME>` / `</NAME>` of a declared parameter not set yet
+            elif after.startswith(FOLLOWERS) or _follower_form(after) or (names is not None and _stub_follows(after)):
+                # #6032 R1: the damaged followers; R5 (recover): the model's empty stub, or a repeated closer
+                # #11220: a `</parameter>` closing an XML `<parameter ...>` element the value itself holds is value text
+                if at not in elements or not _ELEMENT_NEXT.match(after):
+                    return at
+                if not final and PARAM_START.startswith(after[re.match(r"<[^<>]*(?:>\s*)?", after).end():]):
+                    return -2        # the call's next `<parameter=` may still follow this tag
+                later = re.search(r"</parameter>|<parameter name=|<tool_call>", after)
+                if later and later[0] == CALL_START:
+                    return at        # no other close before the next call: the value ends here
+                if held < 0 and not later:
+                    held = at
             elif not after or PARAM_START.startswith(after) or FUNC_END.startswith(after) or CALL_END.startswith(after) \
                     or any(t.startswith(after) for t in FOLLOWERS) or _follower_form(after) is None \
-                    or (names and opener_at(after, names, final) == "pending") \
                     or (names is not None and _stub_follows(after) is None):
                 return at if final else -2
         at = nxt(at + 1)
-    return -1
+    return -1 if held < 0 else held if final else -2
 
 
 def _nested_close(text: str, at: int) -> bool:
@@ -1318,6 +1326,26 @@ def _nested_close(text: str, at: int) -> bool:
         return False
     last_open = text.rfind(PARAM_START, 0, at)
     return last_open >= 0 and "\n" not in text[last_open:at]
+
+
+_ELEMENT_TAG = re.compile(r"<(?:/parameter>|parameter[\s>=](?![^<>]*/>))")      # (`<parameter .../>` opens nothing)
+# what can follow an element in a value: a tag (not a stray `<`, `</<` or `<=NAME>`), but not one before the call's next `<parameter=`
+_ELEMENT_NEXT = re.compile(r"</parameter>|(?!<[^<>]*>\s*<parameter=)</?\w")
+
+
+def _element_closes(text: str) -> dict[int, int]:
+    """#11220: where a `</parameter>` closes a `<parameter ...>` element the value itself holds (an XML file, a quoted call): its opener is on
+    the same line, or is the first text or follows a tag on its own line.  An opener further into a sentence is only a mention."""
+    opens, found = [], {}
+    for m in _ELEMENT_TAG.finditer(text):
+        if m[0] != PARAM_END:
+            opens.append(m.start())
+        elif opens:
+            start = opens.pop()
+            before = text[text.rfind("\n", 0, start) + 1:start].rstrip()
+            if "\n" not in text[start:m.start()] or not before or before.endswith(">"):
+                found[m.start()] = start
+    return found
 
 
 def close_len(text: str, at: int, closer: str | None = None) -> int:
