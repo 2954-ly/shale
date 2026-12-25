@@ -57,14 +57,14 @@ Added native support for the official **NemoChonk-Nano-95B-A7B-Preview** Strata 
     "port": 8080,
     "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
     "reasoning_effort": "low",
-    "reasoning_budget_tokens": 512,
+    "reasoning_budget_tokens": 1536,
     "user_args": ["--vram-gib", "20.8",
                   "--dmtp5", "<MODELS>/NemoChonk-Nano-95B-A7B-DMTP5.strata"],
     "env": {"CUDA_DEVICE_ORDER": "PCI_BUS_ID",
             "NCX_SPEC_MTP": "1", "NCX_DRAFT": "1", "NCX_SPEC_SAMPLED": "1"}
   }
   ```
-  Why: GPU Vision takes 1.68 GiB VRAM; auto `--vram-gib` (19.75) is 0.79 GiB short for the 30.72 GiB direct-peer split (1.9 GiB vision hold double-count), so `--vram-gib 20.8` + 200K ctx makes `PEER EP-2 (P2P direct)` fit all experts (GPU0 10.81 + GPU1 19.91 GiB, 100% VRAM, load 28.2s, used 19.72/22 GiB) with decode **85.6 tok/s** (−1.8% vs CPU-vision peer), prefill **928.7**, draft 190/406 (46.8%); 512×512 image request prompt_ms 27–34 ms, wall 1.54–2.09s (`Red`). `--peer-pool` drops decode to 57.9 tok/s. **Thinking limit**: without `reasoning_effort`/`reasoning_budget_tokens`, NemoChonk defaults to high reasoning and image requests generated 5,850–6,405 thinking tokens (~110–120 s) before cancel; `reasoning_effort: "low"` + `reasoning_budget_tokens: 512` makes a default image request finish in 1.6–2.1s (51-char reasoning). Per request override with `reasoning_effort` (`low`/`high`/`max`/`none`) or `reasoning_budget_tokens` (e.g. `64`; `0` = no default budget). Details: [`docs/NEMOCHONK-SUPPORT-SUMMARY.md`](./docs/NEMOCHONK-SUPPORT-SUMMARY.md).
+  Why: GPU Vision takes 1.68 GiB VRAM; auto `--vram-gib` (19.75) is 0.79 GiB short for the 30.72 GiB direct-peer split (1.9 GiB vision hold double-count), so `--vram-gib 20.8` + 200K ctx makes `PEER EP-2 (P2P direct)` fit all experts (GPU0 10.81 + GPU1 19.91 GiB, 100% VRAM, load 28.2s, used 19.72/22 GiB) with decode **85.6 tok/s** (−1.8% vs CPU-vision peer), prefill **928.7**, draft 190/406 (46.8%); 512×512 image request prompt_ms 27–34 ms, wall 1.54–2.09s (`Red`). `--peer-pool` drops decode to 57.9 tok/s. **Thinking limit**: without `reasoning_effort`/`reasoning_budget_tokens`, NemoChonk defaults to high reasoning and image requests generated 5,850–6,405 thinking tokens (~110–120 s) before cancel; `reasoning_effort: "low"` + `reasoning_budget_tokens: 1536` (max ~18s at 85.6 tok/s; default image reasoning is 51 chars) makes a default image request finish in 1.6–2.1s. Per request override with `reasoning_effort` (`low`/`high`/`max`/`none`) or `reasoning_budget_tokens` (e.g. `64`; `0` = no default budget). Details: [`docs/NEMOCHONK-SUPPORT-SUMMARY.md`](./docs/NEMOCHONK-SUPPORT-SUMMARY.md).
 - **Verified**: text/reasoning split, non-streaming/streaming tool calls, tool result round trip, Vision image query (128×128 red PNG → `Red`), 256K context load, MTP draft logging — re-verified on latest 256K rerun (max observed 51°C, 1590 MHz, 165 W / 180 W limit).
 - **Limitations**: official `.strata` packs required (unsupported raw IQ GGUF dtypes); Turing DMTP-5 is forced/non-default; Vision supports CPU (1.75 GiB RAM) or GPU (1.68 GiB VRAM; suggested profile uses GPU with `--vram-gib 20.8`); uses a `SuffixDrafter` compatibility shim for Shale 0.1.66.
 
