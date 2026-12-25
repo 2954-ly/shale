@@ -141,6 +141,8 @@ Verified profile for **2× RTX 2080 Ti 22 GB + SLI/NVLink**, **200K context**, *
     "top_p": 0.95,
     "top_k": 20
   },
+  "reasoning_effort": "low",
+  "reasoning_budget_tokens": 512,
   "user_args": [
     "--vram-gib", "20.8",
     "--dmtp5", "<MODELS>/NemoChonk-Nano-95B-A7B-DMTP5.strata"
@@ -161,6 +163,7 @@ Why these settings (measured on the reference machine, GPU cap 75°C / 1600 MHz)
 - Reducing context alone frees only ~7 MB scratch (256K→200K); the `--vram-gib 20.8` override is what creates the 0.79 GiB room. 200K q8_0 KV reserves 1.19 GiB elastic (vs 1.53 GiB at 256K).
 - Result vs CPU-vision peer: decode **85.6 tok/s** (−1.8%), prefill **928.7 tok/s** (−0.3%), TTFT 2.342 s, wall 8.5 s, draft 190/406 (46.8%).
 - 512×512 image request: 405 prompt tokens, prompt_ms 27–34 ms, full wall 1.54–2.09 s, answers `Red`.
+- **Thinking limit**: without these keys NemoChonk defaults to high reasoning and the server gave `max_tokens` budgets around 176K; measured image requests spent 5,850–6,405 tokens (~110–120 s) in reasoning before cancel. With `reasoning_effort: "low"` + `reasoning_budget_tokens: 512`, a default image request (no per-request effort) finishes in **1.6–2.1 s** with 51-character reasoning and answer `Red`. Per request, clients can override with `reasoning_effort` (`low` / `high` / `max` / `none`) or `reasoning_budget_tokens` (e.g. `64`); `0` disables the default budget.
 - `--peer-pool` also works with GPU vision (experts 97% VRAM, hit mass 100%) but drops decode to 57.9 tok/s (−32% vs this profile); avoid it unless VRAM is smaller.
 
 ## Known limitations / notes
