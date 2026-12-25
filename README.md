@@ -36,10 +36,11 @@ Added native support for the official **NemoChonk-Nano-95B-A7B-Preview** Strata 
 - **Packs**: `NemoChonk-Nano-95B-A7B-Compact.strata` (35.53 GiB), `DMTP5.strata` (1.08 GB lossless drafter), `Vision.strata` (1.74 GB vision encoder); context up to **1,048,576 tokens**.
 - **Windows build**: verified locally on Windows 10 x64 with **Visual Studio 2022 Build Tools** MSVC `19.44.35230.0` (toolset `14.44.35207`), **CUDA Toolkit 12.8** (`nvcc 12.8.61`), CMake + Ninja, `sm_75` (`75-real`). Build with `-DSTRATA_BUILD_NEMOCHONK=ON` (built binary: `strata-nemochonk.exe`).
 - **Server integration**: NemoChonk kind/tokenizer/dialect, `NemochonkOutputParser` for `[TOOL_CALLS]NAME[ARGS]{json}` (streaming, typed JSON arguments, tool round trips), Vision image pipeline (`image=` GEN keys, `[IMG]` grid expansion), and forced DMTP-5 on Turing (`NCX_SPEC_MTP=1`, `NCX_DRAFT=1`, `NCX_SPEC_SAMPLED=1`).
-- **Performance (2× RTX 2080 Ti 22 GB, SLI/NVLink, q8_0 KV, 200–256K context)**:
-  - 256K prompt probe average decode: **95.0 tok/s with DMTP-5 ON** vs **56.4 tok/s OFF** (+68%); draft accept 230/481 (47.8%).
-  - 16K speed suite (200K ctx): **90.9 tok/s decode**, 1071.6 tok/s prefill, draft accept 199/455 (43.7%) with DMTP-5 forced.
-- **Verified**: text/reasoning split, non-streaming/streaming tool calls, tool result round trip, Vision image query (128×128 red PNG → `Red`), 256K context load, MTP draft logging.
+- **Performance (2× RTX 2080 Ti 22 GB, SLI/NVLink, q8_0 KV, 256K context; cards capped 75°C / 1600 MHz)**:
+  - 256K prompt probe (latest rerun): average decode **92.5 tok/s with DMTP-5 ON** vs **56.4 tok/s OFF** (+64.0%); draft accept 249/465 (53.5%).
+  - 16K speed suite (latest rerun, 256K ctx): **87.2 tok/s decode**, 931.6 tok/s prefill, draft accept 192/407 (47.2%) with DMTP-5 forced.
+  - Earlier 200K DMTP-5 run: 90.9 tok/s decode, 1071.6 tok/s prefill, draft 199/455 (43.7%).
+- **Verified**: text/reasoning split, non-streaming/streaming tool calls, tool result round trip, Vision image query (128×128 red PNG → `Red`), 256K context load, MTP draft logging — re-verified on latest 256K rerun (max observed 51°C, 1590 MHz, 165 W / 180 W limit).
 - **Limitations**: official `.strata` packs required (unsupported raw IQ GGUF dtypes); Turing DMTP-5 is forced/non-default; Vision runs on CPU; uses a `SuffixDrafter` compatibility shim for Shale 0.1.66.
 
 Full model support, performance tables, context/KV estimates and test cases: **[`docs/NEMOCHONK-SUPPORT-SUMMARY.md`](./docs/NEMOCHONK-SUPPORT-SUMMARY.md)**.

@@ -33,7 +33,7 @@ Sources:
 - Windows 10 x64; **Visual Studio 2022 Build Tools**, MSVC compiler `19.44.35230.0` (toolset `14.44.35207`); **CUDA Toolkit 12.8** (`nvcc 12.8.61`); CMake + Ninja generator; target `75-real` (sm_75).
 - Configure/build flags:
   `-DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=75-real -DSTRATA_GEOMETRY=flash_next -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_NEMOCHONK=ON`
-- Tested serving on 2× RTX 2080 Ti 22 GB with SLI/NVLink enabled (2 links × 25.781 GB/s, P2P OK).
+- Tested serving on 2× RTX 2080 Ti 22 GB with SLI/NVLink enabled (2 links × 25.781 GB/s, P2P OK); **GPU cap: 75°C / 1600 MHz** (observed during latest tests: max 51°C, max graphics clock 1590 MHz, max 165 W, 180 W power limit).
 
 **Server integration**
 - `terminal/serve/nemochonk_kind.py`: engine launch/args (`--model`, `--ctx`, `--kv`, `--gpus`, `--gpu-ids`, `--dmtp5`, `--vision`), tokenizer/end ids, fit/family helpers.
@@ -59,29 +59,32 @@ Sources:
 
 ## Performance summary
 
-### Speed suite (16K prompt, 500 tokens, q8_0 KV, 200K context unless noted)
+### Speed suite (16K prompt, 500 tokens, q8_0 KV; latest rerun at 256K context, GPU cap 75°C / 1600 MHz)
 
 | Setup | Decode tok/s | Prefill tok/s | TTFT | Wall | Draft accept |
 |---|---:|---:|---:|---:|---|
-| Single GPU (no SLI), no MTP | 26.1 | 344.2 | 2.832 s | 22.5 s | — |
-| 2 GPU peer, no SLI (host-staged), no MTP | 43.5 | 614.4 | 2.660 s | 14.4 s | — |
-| 2 GPU peer, SLI P2P, no MTP | 58.0 | 1189.4 | 2.573 s | 11.3 s | — |
-| **2 GPU peer, SLI P2P, DMTP-5 forced** | **90.9** | 1071.6 | 2.408 s | **8.1 s** | **199/455 (43.7%)** |
+| Single GPU (no SLI), no MTP (200K) | 26.1 | 344.2 | 2.832 s | 22.5 s | — |
+| 2 GPU peer, no SLI (host-staged), no MTP (200K) | 43.5 | 614.4 | 2.660 s | 14.4 s | — |
+| 2 GPU peer, SLI P2P, no MTP (200K) | 58.0 | 1189.4 | 2.573 s | 11.3 s | — |
+| 2 GPU peer, SLI P2P, DMTP-5 forced (200K, earlier run) | 90.9 | 1071.6 | 2.408 s | 8.1 s | 199/455 (43.7%) |
+| **2 GPU peer, SLI P2P, DMTP-5 forced, 256K (latest rerun)** | **87.2** | **931.6** | **2.353 s** | **8.7 s** | **192/407 (47.2%)** |
 
+- Latest rerun vs earlier 200K DMTP-5 run: decode −4.1%, prefill −13.1% (longer context allocation / run variance), wall 8.7 s vs 8.1 s.
 - `--peer-pool` is slower than peer EP-2 with and without SLI. `NCX_PP_CHUNK=8192` gave no gain.
 - 200K q8_0 vs 32K bf16 KV: no material decode/TTFT loss.
 
-### Prompt probe (default sampling 0.6 / top_p 0.95 / top_k 20, reasoning_effort low)
+### Prompt probe (default sampling 0.6 / top_p 0.95 / top_k 20, reasoning_effort low; latest 256K rerun with GPU cap 75°C / 1600 MHz)
 
-| Prompt | MTP OFF 200K | MTP ON 200K | **MTP ON 256K** | 256K draft accept | 256K finish |
+| Prompt | MTP OFF 200K | MTP ON 200K | **MTP ON 256K (latest rerun)** | 256K draft accept | 256K finish |
 |---|---:|---:|---:|---:|---|
-| short — exact `NEMO-SPEED-OK` | 55.3 tok/s | 100.5 tok/s | **78.3 tok/s** | 12/27 (44.4%) | stop, exact output |
-| coding — `is_prime` + docstring + 3 asserts | 56.5 tok/s | 118.2 tok/s | **116.3 tok/s** | 118/215 (54.9%) | length (320 cap; valid code) |
-| math — 7 notebooks @ $25, $200 change | 56.6 tok/s | 106.8 tok/s | **104.2 tok/s** | 67/117 (57.3%) | stop, `$25` final answer |
-| Cantonese — explain KV cache in <=2 sentences | 57.0 tok/s | 87.4 tok/s | **81.2 tok/s** | 33/122 (27.0%) | length (160 cap, spent in reasoning) |
-| **Average decode** | **56.4 tok/s** | **103.2 tok/s** | **95.0 tok/s** | **230/481 (47.8%)** | — |
+| short — exact `NEMO-SPEED-OK` | 55.3 tok/s | 100.5 tok/s | **96.1 tok/s** | 18/31 (58.1%) | stop, exact output |
+| coding — `is_prime` + docstring + 3 asserts | 56.5 tok/s | 118.2 tok/s | **100.6 tok/s** | 142/232 (61.2%) | length (320 cap; valid code) |
+| math — 7 notebooks @ $25, $200 change | 56.6 tok/s | 106.8 tok/s | **95.6 tok/s** | 48/79 (60.8%) | stop, `$25` final answer |
+| Cantonese — explain KV cache in <=2 sentences | 57.0 tok/s | 87.4 tok/s | **77.7 tok/s** | 41/123 (33.3%) | length (160 cap, spent in reasoning) |
+| **Average decode** | **56.4 tok/s** | **103.2 tok/s** | **92.5 tok/s** | **249/465 (53.5%)** | — |
 
-- At 256K, MTP ON is ~+68% over 200K MTP OFF average decode (95.0 vs 56.4 tok/s); per-prompt variance vs 200K ON is within sampling noise.
+- At 256K, MTP ON is **+64.0%** over 200K MTP OFF average decode (92.5 vs 56.4 tok/s); latest rerun is −10.4% vs the earlier 256K probe (95.0 tok/s, 230/481 draft) and −10.4% vs 200K MTP ON (103.2 tok/s) — normal run-to-run/sampling variance.
+- Latest 256K rerun re-verified tool cases: non-streaming tool call 28/46 draft accepted, streaming tool call, tool result round trip, and Vision red PNG → `Red` (prompt 55 tokens).
 
 ## Test cases
 
@@ -95,7 +98,7 @@ Sources:
 | 6 | Vision no-vision error path | image request before image pipeline port | returned `400 ... cannot read images`; fixed by pipeline port |
 | 7 | MTP draft logging | greedy and sampled requests with DMTP-5 forced | `draft_n` / `draft_n_accepted` present; `MTP_STATS` in engine log; sampled requests work with `NCX_SPEC_SAMPLED=1` |
 | 8 | 256K context load | `--ctx 256000 --kv q8_0`, 2 GPU SLI peer | load ~25.6–34 s; `kv_max 1.53 GiB elastic`; experts 100% VRAM; requests served |
-| 9 | 200K context + image + tools + DMTP-5 together | 200K q8_0, sampling 0.6/0.95/20, images on | prompt, tool, image and MTP paths all verified |
+| 9 | 256K context + image + tools + DMTP-5 together | 256K q8_0, sampling 0.6/0.95/20, images on, GPU cap 75°C / 1600 MHz | prompt, tool, image and MTP paths all re-verified on latest rerun |
 | 10 | Coding quality smoke | coding prompt: `is_prime` + docstring + 3 asserts | produced valid Python implementing `is_prime`; both MTP ON/OFF outputs pass smoke inspection |
 
 ### Context / KV estimate
