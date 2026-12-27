@@ -166,9 +166,64 @@ Why these settings (measured on the reference machine, GPU cap 75°C / 1600 MHz)
 - **Thinking limit**: without these keys NemoChonk defaults to high reasoning and the server gave `max_tokens` budgets around 176K; measured image requests spent 5,850–6,405 tokens (~110–120 s) in reasoning before cancel. With `reasoning_effort: "low"` + `reasoning_budget_tokens: 1536` (max ~18 s at 85.6 tok/s; default image reasoning is only ~51 chars), a default image request finishes in **1.6–2.1 s** and answers `Red`. Per request, clients can override with `reasoning_effort` (`low` / `high` / `max` / `none`) or `reasoning_budget_tokens` (e.g. `64`); `0` disables the default budget.
 - `--peer-pool` also works with GPU vision (experts 97% VRAM, hit mass 100%) but drops decode to 57.9 tok/s (−32% vs this profile); avoid it unless VRAM is smaller.
 
+## Official GSQ-RCO GGUF profile (IQ3_XXS + shared Strata DMTP5/Vision)
+
+Verified profile for the official ISTA-DASLab **`NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf`** (34.47 GiB) on **2× RTX 2080 Ti 22 GB + SLI/NVLink**, **200K context**, **q8_0 KV**, **GPU Vision**, **DMTP-5 forced**, **no `--peer-pool`**. It **shares the same `DMTP5.strata` + `Vision.strata` packs** as the Compact `.strata` pack. Replace `<MODELS>` / `<SHALE>` placeholders (keep forward slashes on Windows):
+
+```json
+{
+  "arch": "nemochonk",
+  "exe": "<SHALE>/build/nemochonk/ncx-strata/strata-nemochonk.exe",
+  "gpu": [0, 1],
+  "args": [
+    "--model", "<MODELS>/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf",
+    "--ctx", "200000",
+    "--gpus", "2",
+    "--gpu-ids", "0,1",
+    "--kv", "q8_0"
+  ],
+  "nemochonk_dmtp5": "<MODELS>/nemochonk-strata/NemoChonk-Nano-95B-A7B-DMTP5.strata",
+  "nemochonk_vision": "<MODELS>/nemochonk-strata/NemoChonk-Nano-95B-A7B-Vision.strata",
+  "nemochonk_vision_device": "gpu",
+  "tokenizer": "<MODELS>/nemochonk-strata/tokenizer-serve",
+  "model_name": "nemochonk-nano-95b-a7b-preview-iq3_xxs",
+  "host": "127.0.0.1",
+  "port": 8080,
+  "sampling": {
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 20
+  },
+  "reasoning_effort": "low",
+  "reasoning_budget_tokens": 1536,
+  "user_args": [
+    "--vram-gib", "20.8",
+    "--dmtp5", "<MODELS>/nemochonk-strata/NemoChonk-Nano-95B-A7B-DMTP5.strata"
+  ],
+  "env": {
+    "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+    "NCX_SPEC_MTP": "1",
+    "NCX_DRAFT": "1",
+    "NCX_SPEC_SAMPLED": "1"
+  }
+}
+```
+
+Why these settings (measured on the reference 2× RTX 2080 Ti 22 GB, SLI/NVLink, 1650 MHz lock):
+
+- **Share the Strata packs**: the official GSQ-RCO IQ3_XXS GGUF loads with the same `DMTP5.strata` and `Vision.strata` as the Compact pack. Engine log: `GGUF opened: 40 blocks (28 MoE x 512 experts = 30.49 GiB packed experts)`, `PEER EP-2 (P2P direct)`, `vision encoder on GPU: VRAM 1.68 GiB`, `DMTP-5 loaded: 64/512 experts (204.0 MiB, top_k=6, rmode=0)`.
+- **`user_args` must contain both `--vram-gib 20.8` and `--dmtp5 <DMTP5.strata>`**: on Turing the server normally drops a non-user `--dmtp5` (DMTP-5 off by default) and strips generated memory flags. With both, the plan is `context 0.78 + trunk 2.37 + state 0.04 (kv_max 1.19) + scratch 0.79 + experts 12.75 = 19.16 / 19.53 GiB`; experts are 100% VRAM (GPU0 10.60 + GPU1 19.89 GiB), GPU used **17.93 / 22.00 GiB**, load ~35 s.
+- **Use the official Strata `tokenizer-serve`**: its `chat_template.jinja` handles tool-call dicts with or without a `function` wrapper. The older preview tokenizer can return `500 internal error (UndefinedError: 'dict object' has no attribute 'function')`; after switching, a non-standard `tool_calls` request returns a normal answer and no template errors.
+- **Perf (200K, 1650 MHz lock, SLI P2P direct)**:
+  - 16K speed suite: **93.9 tok/s decode**, **849.1 tok/s prefill**, TTFT 2.477 s, wall 8.0 s, draft **191/424 (45.0%)**.
+  - 4-prompt probe (same prompts as Compact tables, reasoning_effort low): short **128.0** (draft 17/26), coding **121.6** (139/249), math **119.1** (69/109), Cantonese **87.3** (33/137); **average 114.0 tok/s**, draft **258/521 (49.5%)** vs Compact 200K 103.2 (+10.5%).
+  - Vision 512×512 red image: `Red`, wall 1.41 s, prompt 405 tokens, prompt_ms 40.9 (image requests still use `draft_n=0`). Text `17*23` → `391`.
+  - Cantonese test: 160-token probe cap truncates in reasoning (`length`, empty content — same as the old Compact run); with `max_tokens` 320 / 512 both `finish=stop` with a correct Cantonese answer (98.4 / 106.6 tok/s, walls 3.92 s / 2.65 s).
+- This profile was tested on ncx after Strata v0.2.44 ncx CUDA changes; earlier Compact numbers were collected under the old 1600 MHz lock/setup, so cross-setup deltas are combined-environment comparisons, not a single-factor isolation.
+
 ## Known limitations / notes
 
-- Official **Strata packs (`.strata`)** are required; raw Unsloth GGUF quant files with IQ dtypes (e.g. `IQ4_XS` dtype 23 / IQ3_XXS) fail in the ncx GGUF loader (`unsupported GGUF dtype`). The legacy GGUF preview config is not usable for those files.
+- Official **NemoChonk Strata packs (`.strata`)** and official ISTA-DASLab **GSQ-RCO GGUF builds** (e.g. `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf`) are supported, including sharing the Strata `DMTP5.strata` / `Vision.strata` packs with the GGUF. Raw/community GGUF quant files with IQ dtypes (e.g. `IQ4_XS` dtype 23 / `IQ3_XXS` preview) fail in the ncx GGUF loader (`unsupported GGUF dtype`). The legacy GGUF preview config is not usable for those files.
 - DMTP-5 on Turing is outside the official default (engine prints x0.68 note); forcing it works and improved speed here with SLI/NVLink, but validate quality/acceptance on other contexts before relying on it as default.
 - Vision supports CPU (1.75 GiB RAM, 0 VRAM) or GPU (1.68 GiB VRAM); the suggested 200K profile uses GPU Vision with `--vram-gib 20.8` so all experts stay in VRAM. Image API support depends on the Shale server port; engine-side Vision pack loaded.
 - Engine base is Shale 0.1.66; the port uses a shim for the 0.1.94 `SuffixDrafter` difference. Rebase to newer Shale/Strata later to drop the shim.
