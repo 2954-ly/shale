@@ -48,6 +48,8 @@ python3 -c "import jinja2; print(jinja2.__version__)"
 
 最新版预设 JSON 均已内置完整的 `"env": { "STRATA_*": ... }` 块，`serve.server` 启动 `strata-poly` 时会自动注入。核心策略：
 
+- **草稿器选型（峰值 vs 日常）**：**极限峰值速度（`913–997 tok/s`）是在 `MTP W=16` 下测得**；**日常编码、Agent 长程干活仍推荐预设默认的 `DFlash2 W=8`**（综合 `396–452 tok/s`，节奏更稳、干活更轻松；如需切 `MTP W=16` 复测峰值，见 [`../BENCHMARK_REPRO_GUIDE.md`](../BENCHMARK_REPRO_GUIDE.md)）；
+
 - **防截断**：`"reasoning_budget_tokens": 0`、`"answer_room": true`、`"min_max_tokens": 98304`；
 - **防循环口径（全部提供、全部默认关闭）**：`"reasoning_loop_recovery": false`、`"reasoning_plan_loop_recovery": false`、`"content_loop_recovery": false`、`"tool_loop_guard": false`（如需开启可直接改 JSON，无需重编）；
 - **采样参数**：`"temperature": 0.7, "top_p": 0.9, "top_k": 20, "presence_penalty": 0.4`；
