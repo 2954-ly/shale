@@ -3627,6 +3627,38 @@ __global__ void __launch_bounds__(128, 6) persistent_slice_fused_moe_s4_split2_k
     }
 }
 
+#if !defined(__HIPCC__)
+#include "iq3_soa_gate_up_sm75.cuh"
+
+static bool gate_up_sm75_enabled(int dev) {
+    static const bool requested = [] {
+        const char* v = std::getenv("STRATA_MOE_GATE_UP_SM75");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) == 1;
+    }();
+    if (!requested || dev < 0 || dev >= 64) return false;
+    static std::once_flag probed[64];
+    static bool enabled[64] = {};
+    std::call_once(probed[dev], [&] {
+        cudaDeviceProp p{};
+        enabled[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.major == 7 && p.minor == 5;
+        if (enabled[dev]) std::fprintf(stderr, "strata-poly: SM75 MoE Gate/Up active (8 warps)\n");
+    });
+    return enabled[dev];
+}
+#endif
+
+// Match route_rows_and_group_lpt_sm75: the two group layouts have different
+// offsets for n, slot and work_ctr. The 8-warp kernel only reads MoeLptGroups.
+static constexpr bool needs_lpt128(int rows, int used) {
+    return rows > 8 || rows * used > 64;
+}
+static constexpr bool gate_up_sm75_shape(int slices, int rows, int used) {
+    return slices == 8 && rows > 1 && used == 8 && !needs_lpt128(rows, used);
+}
+static_assert(gate_up_sm75_shape(8, 2, 8) && gate_up_sm75_shape(8, 8, 8));
+static_assert(!gate_up_sm75_shape(8, 9, 8) && !gate_up_sm75_shape(8, 16, 8));
+static_assert(!gate_up_sm75_shape(8, 1, 8) && !gate_up_sm75_shape(4, 8, 8));
+
 template <int GU_T, int DN_T, bool DET_INT32>
 void launch_persistent_s8(const void* const* table, size_t down_offset, const MoeLptGroups* grp,
                           const float* wts, const Q81Blk* xq, float clamp_limit, int n_tokens, int n_used,
@@ -3701,7 +3733,28 @@ void launch_persistent_s8(const void* const* table, size_t down_offset, const Mo
         n_ctas = (n_tokens <= 1) ? std::min(sm_count, n_used * n_slices)
                : (n_tokens <= 6) ? (2 * sm_count) : (3 * sm_count);
     }
-    const int is_grp128 = (n_tokens > 8 || n_tokens * n_used > 64) ? 1 : 0;
+    const int is_grp128 = needs_lpt128(n_tokens, n_used);
+#if !defined(__HIPCC__)
+    // Only instantiate the Gate/Down format pairs used by the single-card IQ3_XXS model (n_slices == 8).
+    // Leave single-token, FP32, TP=2 (n_slices == 4), and other format combinations on their original paths.
+    if constexpr (DET_INT32 &&
+                  ((GU_T == 16 && (DN_T == 17 || DN_T == 21)) ||
+                   (GU_T == 17 && (DN_T == 18 || DN_T == 21 || DN_T == 22)) ||
+                   (GU_T == 18 && (DN_T == 18 || DN_T == 21)) ||
+                   (GU_T == 21 && (DN_T == 21 || DN_T == 22)) ||
+                   (GU_T == 22 && (DN_T == 18 || DN_T == 21 || DN_T == 22)))) {
+        if (gate_up_sm75_shape(n_slices, n_tokens, n_used) && gate_up_sm75_enabled(dev)) {
+            static std::once_flag configured[64];
+            std::call_once(configured[dev], [&] {
+                (void) cudaFuncSetAttribute(persistent_gate_up_sm75<GU_T, DN_T, false>,
+                                            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            });
+            persistent_gate_up_sm75<GU_T, DN_T, false><<<2 * sm_count, dim3(32, 8), 0, st>>>(
+                table, down_offset, grp, wts, xq, clamp_limit, n_used, reinterpret_cast<int32_t*>(out_buf));
+            return;
+        }
+    }
+#endif
     persistent_slice_fused_moe_s8_kernel<GU_T, DN_T, DET_INT32><<<n_ctas, dim3(32, 4), 0, st>>>(
         table, down_offset, grp, wts, xq, clamp_limit, n_used, n_slices,
         DET_INT32 ? nullptr : reinterpret_cast<float*>(out_buf),
