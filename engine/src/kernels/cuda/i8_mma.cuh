@@ -1904,7 +1904,35 @@ int i8m_m12_opt_mask() {
     return mask;
 }
 
-template <int T, int NJ, bool SMEM_BIG_GRID = false>
+// Phase-1 SWAR sign expansion for sm_75 MoE prefill (opt-in via STRATA_PF_MOE_V07=1, default 0 = off):
+//   bit 0 (1): Direct-sign SWAR (drops s_sg SMEM table & init) for IQ3_S (T=21), IQ2_S (T=22), IQ2_XS (T=17) [0-ULP]
+int i8m_moe_v07_mask() {
+    static const int mask = [] {
+        const char* v = std::getenv("STRATA_PF_MOE_V07");
+        if (v == nullptr || v[0] == '\0') return 0;
+        const int x = std::atoi(v);
+        return x <= 0 ? 0 : x;
+    }();
+    return mask;
+}
+
+// Branchless SWAR 8-weight sign application helpers for i8m_k128_kernel (SWAR_SIGN=true):
+// Non-zero grid bytes (IQ3_S): (g ^ mask) + (mask & 0x01010101) has strictly zero inter-byte carry.
+__device__ __forceinline__ void i8m_signed8_swar_nz(uint32_t gx, uint32_t gy, uint32_t sb8, uint32_t& qx, uint32_t& qy) {
+    const uint32_t b0 = ((sb8 & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint32_t b1 = ((sb8 >> 4)   * 0x00204081u) & 0x01010101u;
+    qx = (gx ^ (b0 * 0xFFu)) + b0;
+    qy = (gy ^ (b1 * 0xFFu)) + b1;
+}
+// Grid with 0x00 bytes (IQ2_S, IQ2_XS): zero-borrow exact negation for all byte magnitudes in 0..127.
+__device__ __forceinline__ void i8m_signed8_swar_z(uint32_t gx, uint32_t gy, uint32_t sb8, uint32_t& qx, uint32_t& qy) {
+    const uint32_t m0 = (((sb8 & 0xFu) * 0x00204081u) & 0x01010101u) * 0xFFu;
+    const uint32_t m1 = (((sb8 >> 4)   * 0x00204081u) & 0x01010101u) * 0xFFu;
+    qx = ((0x80808080u - (gx & m0)) ^ 0x80808080u) | (gx & ~m0);
+    qy = ((0x80808080u - (gy & m1)) ^ 0x80808080u) | (gy & ~m1);
+}
+
+template <int T, int NJ, bool SMEM_BIG_GRID = false, bool SWAR_SIGN = false>
 struct I8mSmem128 {
     static_assert(NJ == 2 || NJ == 4 || NJ == 8);
     static constexpr int WR   = 64;
@@ -1912,7 +1940,7 @@ struct I8mSmem128 {
     static constexpr int LD   = 32;   // 128 bytes/row, 0 padding, 3-bit XOR swizzled on 16B chunks
     static constexpr bool kBigGrid = SMEM_BIG_GRID && i8_gg_type(T) && ((NJ == 4) || (NJ == 2 && i8_grid_words(T) <= 1024));
     static constexpr int GW   = ((!i8_gg_type(T) || kBigGrid) && i8_grid_words(T) > 4) ? ((i8_grid_words(T) + 3) / 4 * 4) : 0;
-    static constexpr int SG   = i8_sign_type(T) ? 512 : 0;
+    static constexpr int SG   = (!SWAR_SIGN && i8_sign_type(T)) ? 512 : 0;
     static constexpr bool TWO = i8m_two(T);
     static constexpr bool MN  = i8_min_type(T);
     static constexpr bool PK  = MN && !TWO;
@@ -1930,7 +1958,7 @@ struct I8mSmem128 {
     static constexpr size_t bytes = (size_t) total * 4;
 };
 
-template <int T, int NJ, int SOA_MODE, bool SMEM_BIG_GRID = false, bool OUT_F16 = false>
+template <int T, int NJ, int SOA_MODE, bool SMEM_BIG_GRID = false, bool OUT_F16 = false, bool SWAR_SIGN = false>
 __global__ void __launch_bounds__(256, (NJ == 2 ? 3 : 2))
 i8m_k128_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_bytes,
                 int n_out, int K,
@@ -1940,7 +1968,7 @@ i8m_k128_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_byte
                 const long long* __restrict__ at, float* __restrict__ Y, long long ldy,
                 const uint32_t* __restrict__ tasks = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-    using SM = I8mSmem128<T, NJ, SMEM_BIG_GRID>;
+    using SM = I8mSmem128<T, NJ, SMEM_BIG_GRID, SWAR_SIGN>;
     static_assert(SM::bytes <= 32768, "I8mSmem128 must fit <= 32 KiB for 2 CTAs/SM on sm_75");
     static_assert(!i8m_min16(T), "Q2_K MIN16 uses K_STAGE=256 fallback");
     constexpr int WR   = 64;
@@ -1992,7 +2020,7 @@ i8m_k128_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_byte
         for (int i = tid; i < i8_grid_words(T); i += NT) s_grid[i] = grid_rd[i];
         grid_rd = s_grid;
     }
-    if constexpr (i8_sign_type(T)) {
+    if constexpr (!SWAR_SIGN && i8_sign_type(T)) {
         const uint32_t b = (uint32_t) tid;
         uint32_t sb = b;
         if constexpr (T != 21 && T != 22) sb = (b & 127u) | (((uint32_t) __popc(b & 127u) & 1u) << 7);
@@ -2138,6 +2166,44 @@ i8m_k128_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_byte
                 i8_convert_dense_soa32<T>(wr_buf, ib, kv, q, f0, f1, mn);
             } else if constexpr (T == 11) {
                 i8m_q3k_convert(wr_buf, ib, q, f0, f1);
+            } else if constexpr (SWAR_SIGN && T == 21) {
+                const uint32_t qh = wr_buf[4];
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t i0g = (wr_buf[l >> 1] >> (16 * (l & 1))) & 255u;
+                    const uint32_t i1g = (wr_buf[l >> 1] >> (16 * (l & 1) + 8)) & 255u;
+                    const uint32_t g0  = grid_rd[i0g | ((qh << (8 - 2 * l)) & 256u)];
+                    const uint32_t g1  = grid_rd[i1g | ((qh << (7 - 2 * l)) & 256u)];
+                    i8m_signed8_swar_nz(g0, g1, (wr_buf[2] >> (8 * l)) & 255u, q[2 * l], q[2 * l + 1]);
+                }
+                const int m0 = 1 + 2 * (int) ((wr_buf[5] >> (4 * (ib & 1))) & 15u);
+                f0 = f1 = i8_half(wr_buf[3]) * (float) m0;
+            } else if constexpr (SWAR_SIGN && T == 22) {
+                const uint2* g2 = (const uint2*) grid_rd;
+                const uint32_t qh = wr_buf[3];
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const uint2 eg = g2[((wr_buf[0] >> (8 * l)) & 255u) | ((qh << (8 - 2 * l)) & 0x300u)];
+                    i8m_signed8_swar_z(eg.x, eg.y, (wr_buf[1] >> (8 * l)) & 255u, q[2 * l], q[2 * l + 1]);
+                }
+                const uint32_t sc = wr_buf[4];
+                const float base = i8_half(wr_buf[2]) * 0.125f;
+                f0 = base * (float) (2u * (sc & 15u) + 1u);
+                f1 = base * (float) (2u * (sc >> 4) + 1u);
+            } else if constexpr (SWAR_SIGN && T == 17) {
+                const uint2* g2 = (const uint2*) grid_rd;
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t c = (wr_buf[l >> 1] >> (16 * (l & 1))) & 0xFFFFu;
+                    const uint2 eg = g2[c & 511u];
+                    const uint32_t s7 = c >> 9;
+                    const uint32_t s8 = s7 | (((uint32_t) __popc(s7) & 1u) << 7);
+                    i8m_signed8_swar_z(eg.x, eg.y, s8, q[2 * l], q[2 * l + 1]);
+                }
+                const uint32_t sc = wr_buf[3];
+                const float base = i8_half(wr_buf[2]) * 0.125f;
+                f0 = base * (float) (2u * (sc & 15u) + 1u);
+                f1 = base * (float) (2u * ((sc >> 4) & 15u) + 1u);
             } else {
                 uint32_t w[I8NW<T>];
                 int m0, m1;
@@ -2278,7 +2344,7 @@ i8m_k128_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_byte
     if (from) __syncthreads();
     fetch(0);
     for (int hs = 0; hs < hstages; ++hs) {
-        if (hs > 0 || ((SM::GW > 0 || i8_sign_type(T)) && !from)) __syncthreads();
+        if (hs > 0 || ((SM::GW > 0 || SM::SG > 0) && !from)) __syncthreads();
         put(hs);
         __syncthreads();
         if (hs + 1 < hstages) fetch(hs + 1);
@@ -2373,20 +2439,20 @@ i8m_k128_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_byte
 #endif
 }
 
-template <int T, int NJ, int SOA_MODE, bool SMEM_BIG_GRID = false, bool OUT_F16 = false>
+template <int T, int NJ, int SOA_MODE, bool SMEM_BIG_GRID = false, bool OUT_F16 = false, bool SWAR_SIGN = false>
 bool i8m_k128_launch(int dev, dim3 grid, cudaStream_t s, const uint8_t* W, size_t mat_bytes, size_t row_bytes,
                      int n_out, int K, const uint8_t* X, const float* XD, const float* XS, const int32_t* bounds,
                      int ch, const int32_t* ids, const int32_t* from, const long long* at, float* Y, long long ldy,
                      const uint32_t* tasks = nullptr) {
-    constexpr size_t bytes = I8mSmem128<T, NJ, SMEM_BIG_GRID>::bytes;
+    constexpr size_t bytes = I8mSmem128<T, NJ, SMEM_BIG_GRID, SWAR_SIGN>::bytes;
     static bool attr[64];
     if (!attr[dev]) {
-        (void) cudaFuncSetAttribute(i8m_k128_kernel<T, NJ, SOA_MODE, SMEM_BIG_GRID, OUT_F16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
-        (void) cudaFuncSetAttribute(i8m_k128_kernel<T, NJ, SOA_MODE, SMEM_BIG_GRID, OUT_F16>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void) cudaFuncSetAttribute(i8m_k128_kernel<T, NJ, SOA_MODE, SMEM_BIG_GRID, OUT_F16, SWAR_SIGN>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
+        (void) cudaFuncSetAttribute(i8m_k128_kernel<T, NJ, SOA_MODE, SMEM_BIG_GRID, OUT_F16, SWAR_SIGN>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         attr[dev] = true;
     }
-    i8m_k128_kernel<T, NJ, SOA_MODE, SMEM_BIG_GRID, OUT_F16><<<grid, 256, bytes, s>>>(W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, ch,
-                                                                                      ids, from, at, Y, ldy, tasks);
+    i8m_k128_kernel<T, NJ, SOA_MODE, SMEM_BIG_GRID, OUT_F16, SWAR_SIGN><<<grid, 256, bytes, s>>>(W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, ch,
+                                                                                                 ids, from, at, Y, ldy, tasks);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -2492,8 +2558,14 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
             }
             if (kgy > 65535) return false;
             const dim3 kgrid((unsigned) ((n_out + 63) / 64), (unsigned) kgy);
-            return i8m_k128_launch<T, KNJ, SOA_MODE, KBG, KF16>(dev, kgrid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS,
-                                                                bounds, (int) kch, ids, from, at, Y, ldy, ktasks);
+            if constexpr (T == 21 || T == 22 || T == 17) {
+                if (i8m_moe_v07_mask() & 1) {
+                    return i8m_k128_launch<T, KNJ, SOA_MODE, KBG, KF16, true>(dev, kgrid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS,
+                                                                              bounds, (int) kch, ids, from, at, Y, ldy, ktasks);
+                }
+            }
+            return i8m_k128_launch<T, KNJ, SOA_MODE, KBG, KF16, false>(dev, kgrid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS,
+                                                                       bounds, (int) kch, ids, from, at, Y, ldy, ktasks);
         };
         auto launch_moe_k128 = [&](auto nj_tag, auto bg_tag) -> bool {
             return out_f16 ? launch_k128_with_tasks(nj_tag, bg_tag, std::true_type{})
