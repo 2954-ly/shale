@@ -14,8 +14,10 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -108,6 +110,10 @@ protected:
     void on_after_first_part(const int32_t* tokens, int n) override;
     void on_loaded() override;
     void on_after_whole_pass() override;
+    bool read_prefetch_enabled() const override;
+    void begin_read_prefetch(const int32_t* tokens, int64_t pos, int n,
+                             const std::pair<int, int>* chunks, int n_chunks) override;
+    void end_read_prefetch(bool completed) override;
     void on_copy_seq(int from, int to) override;
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
@@ -364,6 +370,14 @@ private:
     bool gr_deferred_moe_det_ = false;
     std::atomic<bool> ple_warm_stop_{false};
     std::thread ple_warmer_;
+    std::atomic<bool> ple_read_stop_{false};
+    std::atomic<bool> ple_read_go_{false};
+    std::atomic<int64_t> ple_read_prefetched_start_{-1};
+    std::atomic<int64_t> ple_read_prefetched_end_{-1};
+    std::mutex ple_read_mtx_;
+    std::condition_variable ple_read_cv_;
+    std::thread ple_read_prefetch_;
+    std::vector<int64_t> ple_pvm_scratch_;
     int prev_b6_rows_ = -1;
 
     // Image rotary axes

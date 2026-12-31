@@ -124,6 +124,7 @@ void Qwen4::begin_pass() {
 }
 
 Qwen4::~Qwen4() {
+    end_read_prefetch(false);
     stop_ple_warmer();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     if (prev_b6_rows_ >= 0) kernels::native_mmvq_set_b6_rows(prev_b6_rows_);
@@ -2037,6 +2038,176 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
 
 // ---- PLE N-gram Engram (blk.1) ----
 
+static int q4_ple_prefetch_mask() {
+    static const int mask = [] {
+        const char* v = std::getenv("STRATA_PLE_PREFETCH");
+        if (v == nullptr || v[0] == '\0') return 0;   // opt-in: bit0=PrefetchVirtualMemory in prepare_ple, bit1=async cross-chunk lookahead in read()
+        const int x = std::atoi(v);
+        return x <= 0 ? 0 : x;
+    }();
+    return mask;
+}
+
+#if defined(_WIN32)
+static bool q4_pvm_prefetch_rows(const uint8_t* base, const int64_t* idx, size_t count,
+                                 size_t row_bytes, uint64_t max_rows,
+                                 std::vector<int64_t>& sorted_tmp,
+                                 const std::atomic<bool>* stop_flag = nullptr) {
+    if (!base || !idx || count == 0 || row_bytes == 0 || max_rows == 0) return false;
+    using PvmFn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+    static const PvmFn pvm = reinterpret_cast<PvmFn>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory")));
+    if (!pvm) return false;
+
+    sorted_tmp.clear();
+    sorted_tmp.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        const int64_t id = idx[i];
+        if (id >= 0 && (uint64_t) id < max_rows) sorted_tmp.push_back(id);
+    }
+    if (sorted_tmp.empty()) return false;
+    std::sort(sorted_tmp.begin(), sorted_tmp.end());
+
+    constexpr size_t kBatch = 4096;
+    thread_local std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+    ranges.clear();
+    ranges.reserve(std::min(sorted_tmp.size(), kBatch));
+    const HANDLE proc = GetCurrentProcess();
+    uintptr_t prev_end_page = 0;
+    for (int64_t id : sorted_tmp) {
+        const uintptr_t a = reinterpret_cast<uintptr_t>(base + (size_t) id * row_bytes);
+        const uintptr_t p1 = (a + row_bytes - 1u) & ~uintptr_t(4095);
+        if (p1 <= prev_end_page) continue;
+        prev_end_page = p1;
+        WIN32_MEMORY_RANGE_ENTRY e{};
+        e.VirtualAddress = reinterpret_cast<PVOID>(a);
+        e.NumberOfBytes = row_bytes;
+        ranges.push_back(e);
+        if (ranges.size() >= kBatch) {
+            if (stop_flag && stop_flag->load(std::memory_order_relaxed)) return false;
+            if (!pvm(proc, (ULONG_PTR) ranges.size(), ranges.data(), 0)) return false;
+            ranges.clear();
+        }
+    }
+    if (!ranges.empty()) {
+        if (stop_flag && stop_flag->load(std::memory_order_relaxed)) return false;
+        if (!pvm(proc, (ULONG_PTR) ranges.size(), ranges.data(), 0)) return false;
+    }
+    return true;
+}
+#endif
+
+bool Qwen4::read_prefetch_enabled() const {
+#if defined(_WIN32)
+    return (q4_ple_prefetch_mask() & 2) && has_ple_ && runs(ple_layer_) && ple_table_ &&
+           ple_table_rows_ > 0 && ple_row_bytes_ > 0 && images_.empty();
+#else
+    return false;
+#endif
+}
+
+void Qwen4::begin_read_prefetch(const int32_t* tokens, int64_t pos, int n,
+                                const std::pair<int, int>* chunks, int n_chunks) {
+#if defined(_WIN32)
+    end_read_prefetch(true);
+    if (!has_ple_ || !runs(ple_layer_) || !ple_table_ || ple_table_rows_ == 0 || ple_row_bytes_ == 0) return;
+    if (!(q4_ple_prefetch_mask() & 2) || !tokens || !chunks || n_chunks <= 1) return;
+    if (!images_.empty()) return;   // keep image-bearing reads strictly on synchronous path
+
+    const auto ring_snap = ple_ring_[(size_t) bound_];
+    std::vector<std::pair<int, int>> spans(chunks + 1, chunks + n_chunks);
+    const int64_t start_pos = pos + spans.front().first;
+    ple_read_stop_.store(false, std::memory_order_relaxed);
+    ple_read_go_.store(false, std::memory_order_relaxed);
+    ple_read_prefetched_start_.store(start_pos, std::memory_order_release);
+    ple_read_prefetched_end_.store(start_pos, std::memory_order_release);
+
+    ple_read_prefetch_ = std::thread([this, tokens, pos, n, spans = std::move(spans), ring_snap] {
+        // Wait until chunk 0 finishes its own PrefetchVirtualMemory so chunk 0 gets 100% exclusive NVMe queue depth.
+        {
+            std::unique_lock<std::mutex> lk(ple_read_mtx_);
+            ple_read_cv_.wait(lk, [this] {
+                return ple_read_go_.load(std::memory_order_acquire) ||
+                       ple_read_stop_.load(std::memory_order_acquire);
+            });
+        }
+        if (ple_read_stop_.load(std::memory_order_relaxed)) return;
+
+        std::vector<int64_t> chunk_idx;
+        std::vector<int64_t> sorted_tmp;
+        std::vector<int64_t> tok_idx;
+        std::vector<int64_t> tok_tmp;
+
+        for (const auto& sp : spans) {
+            if (ple_read_stop_.load(std::memory_order_relaxed)) break;
+            const int off = sp.first;
+            const int m = sp.second;
+            const int end = std::min(n, off + m);
+            if (end <= off) continue;
+            const int cnt = end - off;
+
+            // Prefetch token_embd.weight rows for this chunk alongside PLE rows.
+            if (tok_embd_ && tok_row_ > 0 && n_vocab_ > 0) {
+                tok_idx.resize((size_t) cnt);
+                for (int t = 0; t < cnt; ++t) tok_idx[(size_t) t] = (int64_t) tokens[off + t];
+                q4_pvm_prefetch_rows(tok_embd_, tok_idx.data(), tok_idx.size(),
+                                     tok_row_, (uint64_t) n_vocab_, tok_tmp, &ple_read_stop_);
+                if (ple_read_stop_.load(std::memory_order_relaxed)) break;
+            }
+
+            chunk_idx.resize((size_t) cnt * (size_t) ple_n_heads_);
+            for (int t = 0; t < cnt; ++t) {
+                const int gi = off + t;
+                const int64_t p = pos + gi;
+                int64_t ctx[8];
+                ctx[0] = (int64_t) tokens[gi];
+                bool cut = false;
+                for (int s = 1; s < ple_ngram_; ++s) {
+                    const int64_t pp = p - s;
+                    int32_t pt = -1;
+                    if (!cut && pp >= 0) {
+                        if (pp >= pos) pt = tokens[(size_t) (pp - pos)];
+                        else pt = ring_snap[(size_t) (pp & (kPleRing - 1))];
+                    }
+                    cut = cut || pt < 0 || pt == ple_eos_;
+                    ctx[s] = cut ? (int64_t) ple_eos_ : (int64_t) pt;
+                }
+                int64_t* dst = chunk_idx.data() + (size_t) t * (size_t) ple_n_heads_;
+                for (int ng = 2; ng <= ple_ngram_; ++ng) {
+                    uint64_t mixed = (uint64_t) ctx[0] * ple_mult_[0];
+                    for (int j = 1; j < ng; ++j) mixed ^= (uint64_t) ctx[j] * ple_mult_[(size_t) j];
+                    const int base = (ng - 2) * ple_per_gram_;
+                    for (int g = 0; g < ple_per_gram_; ++g) {
+                        const int h = base + g;
+                        dst[h] = (int64_t) (mixed % ple_vocab_sizes_[(size_t) h] + ple_offsets_[(size_t) h]);
+                    }
+                }
+            }
+            // Publish only a contiguous range of successfully submitted chunks.
+            if (!q4_pvm_prefetch_rows(ple_table_, chunk_idx.data(), chunk_idx.size(),
+                                      ple_row_bytes_, ple_table_rows_, sorted_tmp, &ple_read_stop_)) break;
+            if (ple_read_stop_.load(std::memory_order_relaxed)) break;
+            ple_read_prefetched_end_.store(pos + end, std::memory_order_release);
+        }
+    });
+#else
+    (void) tokens; (void) pos; (void) n; (void) chunks; (void) n_chunks;
+#endif
+}
+
+void Qwen4::end_read_prefetch(bool completed) {
+    {
+        std::lock_guard<std::mutex> lk(ple_read_mtx_);
+        ple_read_stop_.store(true, std::memory_order_release);
+    }
+    ple_read_cv_.notify_all();
+    if (ple_read_prefetch_.joinable()) ple_read_prefetch_.join();
+    ple_read_go_.store(false, std::memory_order_relaxed);
+    ple_read_prefetched_start_.store(-1, std::memory_order_release);
+    ple_read_prefetched_end_.store(-1, std::memory_order_release);
+    (void) completed;
+}
+
 void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal) {
     if (!has_ple_ || !runs(ple_layer_) || n <= 0) return;
     if (xh_f16_x_ == ple_emb_) clear_xh_f16();
@@ -2112,6 +2283,29 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
     float* direct_dst = nullptr;
 #endif
     float* emb_dst = direct_dst ? direct_dst : h_ple_emb_;
+#if defined(_WIN32)
+    bool ple_prefetched = false;
+    const int prefetch_mask = q4_ple_prefetch_mask();
+    if ((prefetch_mask & 3) && ple_table_ && ple_table_rows_ > 0 && ple_row_bytes_ > 0) {
+        if ((prefetch_mask & 2) && !rows_of_) {
+            const int64_t start = ple_read_prefetched_start_.load(std::memory_order_acquire);
+            const int64_t end = ple_read_prefetched_end_.load(std::memory_order_acquire);
+            ple_prefetched = start >= 0 && pos_ >= start && pos_ + n <= end;
+        }
+        if (!ple_prefetched && (prefetch_mask & 1) && n >= kStageRows) {
+            ple_prefetched = q4_pvm_prefetch_rows(ple_table_, ple_idx_.data(), (size_t) n * (size_t) ple_n_heads_,
+                                                  ple_row_bytes_, ple_table_rows_, ple_pvm_scratch_);
+        }
+        // Release background lookahead thread for chunks 1..N-1 right after chunk 0 finishes its exclusive PVM call.
+        if (ple_read_prefetch_.joinable() && !ple_read_go_.load(std::memory_order_relaxed)) {
+            {
+                std::lock_guard<std::mutex> lk(ple_read_mtx_);
+                ple_read_go_.store(true, std::memory_order_release);
+            }
+            ple_read_cv_.notify_one();
+        }
+    }
+#endif
     auto dequant_tok = [&](int t) {
         const int64_t* idx = ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_;
         float* dst = emb_dst + (size_t) t * (size_t) ple_dim_;
@@ -2119,7 +2313,7 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
         // pages one at a time costs ~2 ms a token on a cold mapping (see ngram.hpp). Issue them in
         // one PrefetchVirtualMemory call so the faults overlap, as the original engine does.
 #if defined(_WIN32)
-        {
+        if (!ple_prefetched) {
             WIN32_MEMORY_RANGE_ENTRY ranges[16];
             ULONG_PTR nr = 0;
             const int nh = ple_n_heads_ < 16 ? ple_n_heads_ : 16;
