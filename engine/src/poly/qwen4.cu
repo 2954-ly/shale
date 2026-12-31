@@ -3085,7 +3085,7 @@ q4_qsa_topk_2pass_f16_sm75_kernel(const uint16_t* __restrict__ score, int score_
     }
     const uint4* sc8 = reinterpret_cast<const uint4*>(sc + b_al0);
     const int n8 = (b_al1 - b_al0) >> 3;
-    auto hist_u4 = [&](uint4 v) __attribute__((always_inline)) {
+    auto hist_u4 = [&](uint4 v) {
         if ((v.x | v.y | v.z | v.w) == 0u) {
             zero_cnt += 8u;
             return;
