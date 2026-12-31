@@ -342,6 +342,12 @@ void q4_qsa_score_f16(const float* idx_q, const uint16_t* idx_pool_f16, float* s
                       int max_blocks, int idx_heads, int idx_dim, int idx_block,
                       int64_t pos, int rows, void* stream, const long long* at = nullptr);
 
+// Single-device decode only. Check capability at initialization, before graph capture.
+// A non-null pool_s selects split-plane INT8. Otherwise pool must contain FP16 keys.
+bool q4_qsa_tc_available();
+bool q4_qsa_try_tc(const float* q, const void* pool, const uint16_t* pool_s, void* scores, bool half_scores,
+                   int blocks, int heads, int dim, int block, int64_t pos, int rows, void* stream, const long long* at);
+
 /// Wave C1 bit2(4): Split-Plane INT8 QSA indexer pool store & score (128 B int8 + 2 B fp16 scale per block).
 struct Q4IdxSeqsI8 {
     static constexpr int kMax = Q4IdxSeqs::kMax;

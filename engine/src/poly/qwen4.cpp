@@ -1247,6 +1247,10 @@ void Qwen4::alloc_caches() {
     score_ = (float*) dmalloc(score_floats_ * sizeof(float), "the attention's scores");
     if (qsa_sel_cap_ > 0 && !basinkv_on()) {
         score_f16_ = (q4_pf_512k_v06_mask() & 8) != 0;
+        // Select the scorer independently of allocation, KV precision and Top-K.
+        const char* tc = std::getenv("STRATA_QSA_SCORE_TC");
+        const bool requested = tc && tc[0] == '1' && tc[1] == '\0';
+        qsa_score_tc_ = requested && !tp2() && (idx_pool_i8_ || idx_pool_f16_) && q4_qsa_tc_available();
         const size_t ws_bytes = q4_qsa_topk_ws_bytes(8);
         qsa_topk_ws_ = dmalloc(ws_bytes, "QSA parallel top-k workspace");
         ck(cudaMemset(qsa_topk_ws_, 0, ws_bytes), "QSA top-k workspace zero");
@@ -4089,28 +4093,35 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
             const int m = std::min(q_chunk, n - off);
             const int hot_margin = std::max(16, n - off);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+            const bool scored = qsa_score_tc_ && q4_qsa_try_tc(
+                idx_q_ + (size_t) off * iq, B.idx_pool, idx_pool_i8_ ? B.idx_pool_s : nullptr,
+                score_, score_f16_, max_blocks, idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, at);
             if (score_f16_) {
                 auto* sc16 = reinterpret_cast<uint16_t*>(score_);
-                if (idx_pool_i8_) {
-                    q4_qsa_score_i8_f16out(idx_q_ + (size_t) off * iq, static_cast<const int8_t*>(B.idx_pool), B.idx_pool_s,
-                                           sc16, max_blocks, max_blocks, idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, at);
-                } else if (idx_pool_f16_) {
-                    q4_qsa_score_f16_f16out(idx_q_ + (size_t) off * iq, (const uint16_t*) B.idx_pool,
+                if (!scored) {
+                    if (idx_pool_i8_) {
+                        q4_qsa_score_i8_f16out(idx_q_ + (size_t) off * iq, static_cast<const int8_t*>(B.idx_pool), B.idx_pool_s,
+                                               sc16, max_blocks, max_blocks, idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, at);
+                    } else if (idx_pool_f16_) {
+                        q4_qsa_score_f16_f16out(idx_q_ + (size_t) off * iq, (const uint16_t*) B.idx_pool,
+                                                sc16, max_blocks, max_blocks, idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, at);
+                    } else {
+                        q4_qsa_score_f16out(idx_q_ + (size_t) off * iq, (const float*) B.idx_pool,
                                             sc16, max_blocks, max_blocks, idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, at);
-                } else {
-                    q4_qsa_score_f16out(idx_q_ + (size_t) off * iq, (const float*) B.idx_pool,
-                                        sc16, max_blocks, max_blocks, idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, at);
+                    }
                 }
                 q4_qsa_topk_f16(sc16, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                                 top_blocks, B.idx_block, pos + off, m, st_, at, qsa_topk_ws_);
-            } else if (idx_pool_i8_) {
-                q4_qsa_score_i8(idx_q_ + (size_t) off * iq, static_cast<const int8_t*>(B.idx_pool), B.idx_pool_s,
-                                score_, max_blocks, max_blocks, idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, at);
-                q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
-                            top_blocks, B.idx_block, pos + off, m, st_, at, qsa_topk_ws_);
-            } else if (idx_pool_f16_) {
-                q4_qsa_score_f16(idx_q_ + (size_t) off * iq, (const uint16_t*) B.idx_pool, score_, max_blocks, max_blocks,
-                                 idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, at);
+            } else if (idx_pool_i8_ || idx_pool_f16_) {
+                if (!scored) {
+                    if (idx_pool_i8_) {
+                        q4_qsa_score_i8(idx_q_ + (size_t) off * iq, static_cast<const int8_t*>(B.idx_pool), B.idx_pool_s,
+                                        score_, max_blocks, max_blocks, idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, at);
+                    } else {
+                        q4_qsa_score_f16(idx_q_ + (size_t) off * iq, (const uint16_t*) B.idx_pool, score_, max_blocks, max_blocks,
+                                         idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, at);
+                    }
+                }
                 q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                             top_blocks, B.idx_block, pos + off, m, st_, at, qsa_topk_ws_);
             } else

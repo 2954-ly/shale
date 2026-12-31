@@ -2097,20 +2097,10 @@ q4_qsa_score_sub8_cs_kernel(const float* __restrict__ idx_q, const void* __restr
     }
 }
 
-// Wave C1 bit2(4): Decode Split-Plane INT8 QSA Score (SMEM Q quantization + 1x uint4 __ldcs + 4x __dp4a, STACK:0 / LOCAL:0).
-template <int ROWS, typename ScoreT = float>
-__global__ void __launch_bounds__(256)
-q4_qsa_score_sub8_cs_i8_kernel(const float* __restrict__ idx_q, const int8_t* __restrict__ pool_q,
-                               const uint16_t* __restrict__ pool_s, ScoreT* __restrict__ score,
-                               int score_stride, int max_blocks, int idx_heads, int idx_dim,
-                               int idx_block, long long pos, const long long* __restrict__ at) {
-    __shared__ alignas(16) int8_t s_q[ROWS][4][128];
-    __shared__ float s_qs[ROWS][4];
-
-    const int tid  = (int) threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-
+// Both small-batch INT8 scorers must quantize Q identically. One warp per head.
+template<int ROWS>
+__device__ __forceinline__ void q4_qsa_pack_queries(const float* idx_q, int8_t (&s_q)[ROWS][4][128],
+                                                    float (&s_qs)[ROWS][4], int warp, int lane) {
 #pragma unroll
     for (int wh = warp; wh < ROWS * 4; wh += 8) {
         const int t = wh >> 2;
@@ -2135,6 +2125,23 @@ q4_qsa_score_sub8_cs_i8_kernel(const float* __restrict__ idx_q, const int8_t* __
         *reinterpret_cast<uint32_t*>(&s_q[t][h][lane * 4]) = qpack;
         if (lane == 0) s_qs[t][h] = qs;
     }
+}
+
+// Wave C1 bit2(4): Decode Split-Plane INT8 QSA Score (SMEM Q quantization + 1x uint4 __ldcs + 4x __dp4a, STACK:0 / LOCAL:0).
+template <int ROWS, typename ScoreT = float>
+__global__ void __launch_bounds__(256)
+q4_qsa_score_sub8_cs_i8_kernel(const float* __restrict__ idx_q, const int8_t* __restrict__ pool_q,
+                               const uint16_t* __restrict__ pool_s, ScoreT* __restrict__ score,
+                               int score_stride, int max_blocks, int idx_heads, int idx_dim,
+                               int idx_block, long long pos, const long long* __restrict__ at) {
+    __shared__ alignas(16) int8_t s_q[ROWS][4][128];
+    __shared__ float s_qs[ROWS][4];
+
+    const int tid  = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    q4_qsa_pack_queries<ROWS>(idx_q, s_q, s_qs, warp, lane);
     __syncthreads();
 
     const int sub = tid >> 3;
@@ -2189,6 +2196,8 @@ q4_qsa_score_sub8_cs_i8_kernel(const float* __restrict__ idx_q, const int8_t* __
 }
 
 #if !defined(STRATA_USE_HIP)
+#include "qwen4_qsa_score_sm75.cuh"
+
 static constexpr int kQsaTopkCandCap = 4096;
 struct Q4QsaTopkRowWs {
     uint32_t g_hist[2048];
@@ -7382,6 +7391,63 @@ size_t q4_qsa_topk_ws_bytes(int max_rows) {
 }
 
 void q4_qsa_score_tiled(bool on) { g_qsa_score_tiled = on; }
+
+#if !defined(STRATA_USE_HIP)
+bool q4_qsa_tc_available() {
+    if (!g_qsa_index_opt || !g_qsa_score_tiled) return false;
+    int device = 0, major = 0, minor = 0;
+    if (cudaGetDevice(&device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess ||
+        major != 7 || minor != 5) return false;
+    // A lower-architecture PTX fallback would not contain the MMA instructions.
+    cudaFuncAttributes attr{};
+    return cudaFuncGetAttributes(&attr, q4_qsa_imma_sm75<1, float>) == cudaSuccess && attr.ptxVersion >= 75;
+}
+
+template<int Rows, typename Score>
+static void q4_launch_score_tc(const float* q, const void* pool, const uint16_t* pool_s, Score* out,
+                               int blocks, int64_t pos, void* stream, const long long* at) {
+    if (pool_s) {
+        q4_qsa_imma_sm75<Rows, Score><<<grid_div(blocks, 128), 256, 0, cs(stream)>>>(
+            // Keep the same runtime rsqrtf as DP4A. Constant folding can change the result by one ULP.
+            q, static_cast<const int8_t*>(pool), pool_s, out, blocks, blocks, 128, pos, at);
+    } else {
+        const int threads = blocks >= 32768 ? 32 : 64;
+        q4_qsa_hmma_sm75<Rows, Score><<<grid_div(blocks, threads / 2), threads, 0, cs(stream)>>>(
+            q, pool, out, blocks, blocks, pos, at);
+    }
+}
+
+bool q4_qsa_try_tc(const float* q, const void* pool, const uint16_t* pool_s, void* scores, bool half_scores,
+                   int blocks, int heads, int dim, int block, int64_t pos, int rows, void* stream, const long long* at) {
+    if (heads != 4 || dim != 128 || block != 4 || blocks < 1 || blocks > 65536 ||
+        rows < 1 || rows > 8 || !g_qsa_index_opt || !g_qsa_score_tiled ||
+        ((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(pool)) & 15u)) return false;
+    auto launch = [&](auto* out) {
+        switch (rows) {
+            case 1: q4_launch_score_tc<1>(q, pool, pool_s, out, blocks, pos, stream, at); break;
+            case 2: q4_launch_score_tc<2>(q, pool, pool_s, out, blocks, pos, stream, at); break;
+            case 3: q4_launch_score_tc<3>(q, pool, pool_s, out, blocks, pos, stream, at); break;
+            case 4: q4_launch_score_tc<4>(q, pool, pool_s, out, blocks, pos, stream, at); break;
+            case 5: q4_launch_score_tc<5>(q, pool, pool_s, out, blocks, pos, stream, at); break;
+            case 6: q4_launch_score_tc<6>(q, pool, pool_s, out, blocks, pos, stream, at); break;
+            case 7: q4_launch_score_tc<7>(q, pool, pool_s, out, blocks, pos, stream, at); break;
+            case 8: q4_launch_score_tc<8>(q, pool, pool_s, out, blocks, pos, stream, at); break;
+        }
+    };
+    if (half_scores) launch(static_cast<uint16_t*>(scores));
+    else launch(static_cast<float*>(scores));
+    launched("q4_qsa_try_tc");
+    static const bool logged = [=] {
+        std::fprintf(stderr, "strata-poly: QSA sm_75 %s scoring active (%d-bit scores)\n",
+                     pool_s ? "IMMA" : "HMMA", half_scores ? 16 : 32);
+        return true;
+    }();
+    (void) logged;
+    return true;
+}
+#endif
 
 template <bool F16_POOL, typename ScoreT>
 static void q4_qsa_score_impl(const float* idx_q, const void* idx_pool, ScoreT* score, int score_stride,
