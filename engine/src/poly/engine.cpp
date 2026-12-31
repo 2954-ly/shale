@@ -6575,10 +6575,57 @@ static int pf_m14_opt_mask_local() {
 #endif
 }
 
+#if defined(_WIN32)
+static void prefetch_tok_table_win32(const uint8_t* base, size_t row_bytes, int n_vocab,
+                                     const int32_t* tokens, int n) {
+    static const int mask = [] {
+        const char* v = std::getenv("STRATA_PLE_PREFETCH");
+        if (v == nullptr || v[0] == '\0') return 0;
+        const int x = std::atoi(v);
+        return x <= 0 ? 0 : x;
+    }();
+    if (!(mask & 1) || !base || row_bytes == 0 || n < 4) return;
+    using PvmFn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+    static const PvmFn pvm = reinterpret_cast<PvmFn>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory")));
+    if (!pvm) return;
+    thread_local std::vector<int32_t> uniq;
+    thread_local std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+    uniq.clear();
+    uniq.reserve((size_t) n);
+    for (int t = 0; t < n; ++t) {
+        const int32_t id = tokens[t];
+        if (id >= 0 && id < n_vocab) uniq.push_back(id);
+    }
+    if (uniq.empty()) return;
+    std::sort(uniq.begin(), uniq.end());
+    uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+    ranges.clear();
+    ranges.reserve(uniq.size());
+    uintptr_t prev_end_page = 0;
+    for (int32_t id : uniq) {
+        const uintptr_t a = reinterpret_cast<uintptr_t>(base + (size_t) id * row_bytes);
+        const uintptr_t p1 = (a + row_bytes - 1u) & ~uintptr_t(4095);
+        if (p1 <= prev_end_page) continue;
+        prev_end_page = p1;
+        WIN32_MEMORY_RANGE_ENTRY e{};
+        e.VirtualAddress = reinterpret_cast<PVOID>(a);
+        e.NumberOfBytes = row_bytes;
+        ranges.push_back(e);
+    }
+    if (!ranges.empty()) {
+        (void) pvm(GetCurrentProcess(), (ULONG_PTR) ranges.size(), ranges.data(), 0);
+    }
+}
+#endif
+
 void Engine::embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) const {
     for (int t = 0; t < n; ++t)
         if ((tokens[t] < 0 || tokens[t] >= n_vocab_) && !image_at(pos + t))
             throw std::runtime_error("a token id is outside the vocabulary");
+#if defined(_WIN32)
+    prefetch_tok_table_win32(tok_embd_, tok_row_, n_vocab_, tokens, n);
+#endif
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row;
     const float scale = embed_scale();
     const auto one = [&](int t) {
@@ -6596,6 +6643,9 @@ void Engine::embed_rows_1stream(const int32_t* tokens, int64_t pos, int n, float
     for (int t = 0; t < n; ++t)
         if ((tokens[t] < 0 || tokens[t] >= n_vocab_) && !image_at(pos + t))
             throw std::runtime_error("a token id is outside the vocabulary");
+#if defined(_WIN32)
+    prefetch_tok_table_win32(tok_embd_, tok_row_, n_vocab_, tokens, n);
+#endif
     const size_t e_row = (size_t) n_embd_;
     const float scale = embed_scale();
     const auto one = [&](int t) {
@@ -6636,6 +6686,9 @@ void Engine::embed_rows_1stream_f16(const int32_t* tokens, int64_t pos, int n, u
     for (int t = 0; t < n; ++t)
         if ((tokens[t] < 0 || tokens[t] >= n_vocab_) && !image_at(pos + t))
             throw std::runtime_error("a token id is outside the vocabulary");
+#if defined(_WIN32)
+    prefetch_tok_table_win32(tok_embd_, tok_row_, n_vocab_, tokens, n);
+#endif
     const size_t e_row = (size_t) n_embd_;
     const float scale = embed_scale();
     const auto one = [&](int t) {
@@ -12887,6 +12940,25 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             }
         } settle{aside_.get()};
         const int64_t fast_pos0 = pos_;
+        struct ReadPrefetchGuard {
+            Engine& e;
+            bool active = false;
+            bool completed = false;
+            explicit ReadPrefetchGuard(Engine& eng) : e(eng) {}
+            void start(const int32_t* tok, int64_t p, int total, const std::pair<int, int>* chunks, int n_chunks) {
+                e.begin_read_prefetch(tok, p, total, chunks, n_chunks);
+                active = true;
+            }
+            ~ReadPrefetchGuard() {
+                if (active) e.end_read_prefetch(completed);
+            }
+        } read_prefetch_guard(*this);
+        std::vector<std::pair<int, int>> chunk_spans;
+        if (n_calls > 1 && read_prefetch_enabled()) {
+            chunk_spans.reserve((size_t) n_calls);
+            for (int c = 0; c < n_calls; ++c) chunk_spans.emplace_back(calls_[(size_t) c].at, calls_[(size_t) c].m);
+            read_prefetch_guard.start(tokens, pos_, n, chunk_spans.data(), n_calls);
+        }
         for (int c = 0; c < n_calls; ++c) {
             const Call& call = calls_[(size_t) c];
             if (next_) {
@@ -13004,6 +13076,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 throw std::runtime_error("TP=2 NVLink comm error bitmask=" + std::to_string(eb));
         }
 #endif
+        read_prefetch_guard.completed = true;
         if (n > 0) on_read_done(fast_pos0, n);
         return true;
     }

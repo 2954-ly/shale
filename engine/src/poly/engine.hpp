@@ -878,6 +878,13 @@ protected:
     virtual void on_after_first_part(const int32_t* tokens, int n) { (void) tokens; (void) n; }
     /// Shale v0.5 D4-3 fix: called right after a whole-pass graph (or direct replay) finishes launching on st_.
     virtual void on_after_whole_pass() {}
+    /// Optional read-level host table prefetch hook (Windows PrefetchVirtualMemory lookahead).
+    virtual bool read_prefetch_enabled() const { return false; }
+    virtual void begin_read_prefetch(const int32_t* tokens, int64_t pos, int n,
+                                     const std::pair<int, int>* chunks, int n_chunks) {
+        (void) tokens; (void) pos; (void) n; (void) chunks; (void) n_chunks;
+    }
+    virtual void end_read_prefetch(bool completed) { (void) completed; }
     /// Whether layer `il` can participate in a whole-pass CUDA graph for `n` tokens at the current pos_.
     virtual bool layer_fixed_for_whole(int il, int n) const {
         (void) n;
