@@ -420,6 +420,7 @@ private:
     bool idx_pool_f16_ = false;
     bool idx_pool_i8_ = false;
     bool score_f16_ = false;
+    bool qsa_score_tc_ = false;
     size_t idx_pool_block_bytes() const {
         if (idx_pool_i8_) return (size_t) idx_dim_ + sizeof(uint16_t);
         return (size_t) idx_dim_ * (idx_pool_f16_ ? sizeof(uint16_t) : sizeof(float));

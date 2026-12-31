@@ -475,6 +475,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                 ${_strata_gpu_runtime_target})
   add_test(NAME poly_qwen4_test COMMAND poly_qwen4_test)
   set_tests_properties(poly_qwen4_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  if(STRATA_ENABLE_CUDA)
+    add_executable(poly_qwen4_qsa_score_test src/poly/qwen4_qsa_score_test.cu src/poly/qwen4.cu src/poly/kernels.cu)
+    target_include_directories(poly_qwen4_qsa_score_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                 ${_strata_gpu_include_directories})
+    target_link_libraries(poly_qwen4_qsa_score_test PRIVATE strata_poly_mmq strata_kernels ${_strata_gpu_blas_target}
+                                                            ${_strata_gpu_runtime_target})
+    add_test(NAME poly_qwen4_qsa_score_test COMMAND poly_qwen4_qsa_score_test)
+    set_tests_properties(poly_qwen4_qsa_score_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  endif()
   # Native strata-poly DFlash2 drafter (dflash2_poly.cu): synthetic causal/non-causal CPU reference parity across
   # BF16/Q8_0/Q4_0, tap-layer bounds validation, graph vs non-graph parity, plus optional real-weight parity & bench.
   add_executable(poly_dflash2_test src/poly/dflash2_poly_test.cu src/poly/dflash2_poly.cu src/poly/kernels.cu)
