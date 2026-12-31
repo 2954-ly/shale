@@ -2764,22 +2764,29 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         const int dev1 = dev_ids.size() >= 2 ? dev_ids[1] : 1;
         if (ndev < 2 || dev0 == dev1)
             throw std::runtime_error("--tp 2 requires 2 visible CUDA GPUs");
+        auto set_env_default = [](const char* k, const char* v) {
+#if defined(_WIN32)
+            if (std::getenv(k) == nullptr) _putenv_s(k, v);
+#else
+            setenv(k, v, 0);
+#endif
+        };
         // SHALE_V08_TP2_PHASE2A
         // SHALE_V08_TP2_PHASE2B_P2
-        setenv("STRATA_GDN_MMA_TURING", "1", 0);
+        set_env_default("STRATA_GDN_MMA_TURING", "1");
         // SHALE_V08_TP2_PHASE2D_PF10K_P1
-        setenv("STRATA_PF_F16ACC_SM75", "3", 0);
+        set_env_default("STRATA_PF_F16ACC_SM75", "3");
         // SHALE_V08_TP2_PHASE2E_COMBO1: lock in proven Step 3C TP=2 defaults (CTA_V06=2 + DF2 CB_Q4=1, env-overridable)
         // SHALE_V08_TP2_PHASE2E_TURBO: restore lossless DF2 selector codebook (CB_Q4=0) + default GR_DOWN_SPLITS=8 on TP=2
-        setenv("STRATA_PF_F16ACC_MIN_N", "256", 0);
+        set_env_default("STRATA_PF_F16ACC_MIN_N", "256");
         // SHALE_V08_TP2_PHASE2G_STEP2: align --serve checkpoint stride with --prompt-batch > 2048 so PB=4096 runs as true 4096-tok chunks
-        setenv("STRATA_MOE_CTA_V06", "2", 0);
-        setenv("STRATA_GR_DOWN_SPLITS", "16", 0);
+        set_env_default("STRATA_MOE_CTA_V06", "2");
+        set_env_default("STRATA_GR_DOWN_SPLITS", "16");
         // SHALE_V08_TP2_PHASE6D_ALLROUND: lock proven TP=2 optimal MoE CTA count (env-overridable)
-        setenv("STRATA_TP2_MOE_CTAS", "102", 0);
+        set_env_default("STRATA_TP2_MOE_CTAS", "102");
         if (o.prompt_batch > 2048) {
             const std::string ev_s = std::to_string(o.prompt_batch);
-            setenv("STRATA_CKPT_EVERY", ev_s.c_str(), 0);
+            set_env_default("STRATA_CKPT_EVERY", ev_s.c_str());
         }
         Options to = o;
         const char* mtp_env = std::getenv("STRATA_TP2_MTP");
