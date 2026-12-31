@@ -195,7 +195,8 @@ void q4_gdn_decode_fused_pp_ind(const float* qkv_gate, const float* beta_alpha, 
                                 const int* d_bank, bool windowed_swap,
                                 const float* o_norm, float* out, void* out_xq, int s_dim, int v_heads,
                                 int k_heads, int rows, float eps, void* stream, float* snap_past,
-                                size_t past_stride, unsigned snaps_past);
+                                size_t past_stride, unsigned snaps_past,
+                                const uint16_t* gate_weights = nullptr, const float* gate_input = nullptr);
 
 /// Shale v0.5 D3: Zero-snapshot ping-pong fused GDN decode (reads s_in, writes s_out, zero state snapshots).
 void q4_gdn_decode_fused_pp(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
@@ -292,6 +293,14 @@ int q4_d6b_v05_mask();
 void q4_moe_persistent_gr_write_norm_quant(float* r, const float* fo, const float* sg, const void* moe_acc,
                                            const float* prev_inject, const float* w_norm, float* xn, void* xq,
                                            int n_embd, int hc, int rows, float eps, bool det_int32, void* stream);
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+void q4_route_shared_input(int rows, const void* gate, const void* up, const void* xq, float* h, void* q8,
+                           unsigned* cnt, float clamp, const void* router, const void* sg, const float* xn,
+                           float* logits, float* score, void* stream);
+void q4_route_shared_output(int rows, const float* logits, int32_t* ids, float* weights, void* groups, void* zero,
+                            const void* down, const void* q8, float* fo, void* stream);
+#endif
 
 /// Shale v0.5 D2-4: fused SharedExp Dual-Plane Q8_0 SoA gate+up GEMV + SwiGLU clamp + Q8_1 quantization.
 bool q4_shexp_q8_soa_swiglu_q8_1(const void* w_gate_soa, const void* w_up_soa, const void* x_q8_1,

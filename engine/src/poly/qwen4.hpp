@@ -302,6 +302,10 @@ private:
     void flush_df2_pending();
     void upload_df2_ring(int64_t pos0, int64_t n);
     bool fuse_sh_gate(const Layer& L, int il, int n) const;
+    bool fuse_route_shared(const Layer& L, int il, int n) const;
+    bool route_shared_sm75_ = false;
+    bool front_sm75_ = false, residual_sm75_ = false;
+    bool logged_gdn_sm75_ = false, logged_attn_sm75_ = false, logged_residual_sm75_ = false;
 
     std::vector<Block> blocks_;
     std::vector<bool> rec_layers_;

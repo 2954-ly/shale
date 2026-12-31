@@ -9,6 +9,9 @@
 #include "mmq.hpp"
 #include "q35_scratch_arena.hpp"
 #include "qwen4_kernels.hpp"
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+#include "qwen4_verify_sm75.hpp"
+#endif
 #include "draft_head_q4.hpp"
 // SHALE_V08_TP2_PHASE2F_STEP2
 namespace strata::poly {
@@ -19,6 +22,7 @@ void q4_draft_head_split22_pick_lse(const void* split22_head, const float* x, vo
 }
 #include "runtime.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/iq3_soa_moe.hpp"
 #include "strata/poly/cold_budget.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
@@ -172,6 +176,22 @@ void Qwen4::load_geometry() {
                      "(STRATA_QWEN4_GRAPHS=1 restores them)\n");
     }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (qwen4_sm75() && !tp2()) {
+        auto enabled = [](const char* name) {
+            const char* value = std::getenv(name);
+            return value && std::atoi(value) == 1;
+        };
+        front_sm75_ = enabled("STRATA_Q4_FRONT_SM75");
+        if (enabled("STRATA_Q4_RESIDUAL_SM75")) {
+            residual_sm75_ = verify_sm75::residual_supported();
+            if (!residual_sm75_)
+                std::fprintf(stderr, "strata-poly: SM75 cooperative residual unavailable, using ordinary GR\n");
+        }
+        const char* route_shared = std::getenv("STRATA_Q4_ROUTE_SHARED_SM75");
+        const char* lpt = std::getenv("STRATA_MOE_V05");
+        route_shared_sm75_ = route_shared && std::atoi(route_shared) == 1 &&
+                             (!lpt || !*lpt || (std::atoi(lpt) & 1)) && kernels::moe_persistent_enabled();
+    }
     if (qwen4_sm75() && std::getenv("STRATA_Q8_V70") == nullptr) {
 #if defined(_WIN32)
         _putenv_s("STRATA_Q8_V70", "1");
@@ -2329,11 +2349,28 @@ void Qwen4::gdn(Block& B, int n) {
     // (8 launches -> 3 launches, eliminating 150 launches/step and all intermediate split/quant DRAM traffic).
     // SHALE_V08_TP2_PHASE4B_FIX: include n == 16 in fused 3-kernel q4_gdn_decode_fused_pp_ind path!
     if (!rows_of_ && B.wqkv_gate.p && B.beta_alpha.p && s_dim_ == 128 && n <= 16) {
-        const Dev* ws[2] = {&B.wqkv_gate, &B.beta_alpha};
-        float* ys[2] = {qkv_gate_, beta_alpha_};
-        if (!lin_mixed(ws, ys, 2, n)) {
+        // In the graph, fold the BF16 projection into the convolution grid.
+        // Its outputs still feed the original ping-pong state and snapshot path.
+        const bool fused_gates = !tp2() && front_sm75_ && recording_ && windowed_ && n >= 4 && n <= 8 &&
+                                 gdn_pp_active_ && B.gdn_idx >= 0 && n <= gdn_pp_max_win_ &&
+                                 (q4_d4_v05_mask() & 1) && d_gdn_bank_ && gdn_small_snap_ &&
+                                 n_embd_ == 2048 && v_heads_ == 32 && k_heads_ == 16 &&
+                                 B.wqkv_gate.soa == 1 && B.wo.soa == 1 && B.beta_alpha.type == kTypeBF16 &&
+                                 B.wqkv_gate.scale == 1.f && B.wo.scale == 1.f && B.beta_alpha.scale == 1.f &&
+                                 B.wqkv_gate.n_in == 2048 && B.wqkv_gate.n_out == 12288 &&
+                                 B.beta_alpha.n_in == 2048 && B.beta_alpha.n_out == 64 &&
+                                 B.wo.n_in == 4096 && B.wo.n_out == 2048;
+        if (fused_gates) {
             lin(B.wqkv_gate, xn_, qkv_gate_, n, xq_);
-            lin(B.beta_alpha, xn_, beta_alpha_, n, xq_);
+            if (!std::exchange(logged_gdn_sm75_, true))
+                std::fprintf(stderr, "strata-poly: SM75 GDN front active\n");
+        } else {
+            const Dev* ws[2] = {&B.wqkv_gate, &B.beta_alpha};
+            float* ys[2] = {qkv_gate_, beta_alpha_};
+            if (!lin_mixed(ws, ys, 2, n)) {
+                lin(B.wqkv_gate, xn_, qkv_gate_, n, xq_);
+                lin(B.beta_alpha, xn_, beta_alpha_, n, xq_);
+            }
         }
         const bool q_wo = B.wo.p && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
                           !(mmq_ && n >= kStageRows && Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in)) &&
@@ -2351,7 +2388,9 @@ void Qwen4::gdn(Block& B, int n) {
                     q4_gdn_decode_fused_pp_ind(qkv_gate_, beta_alpha_, fp(B.conv), B.past, qkv_log_g, alpha_log_g, beta_log_g,
                                                fp(B.dt), fp(B.a), B.s, B.s_alt, d_gdn_bank_, true,
                                                fp(B.o_norm), gated_, q_wo ? q8_ : nullptr, s_dim_, v_heads_, k_heads_, n,
-                                               rms_eps_, st_, snap_past_g, small_snap_stride_, snaps_past);
+                                               rms_eps_, st_, snap_past_g, small_snap_stride_, snaps_past,
+                                               fused_gates ? static_cast<const uint16_t*>(B.beta_alpha.p) : nullptr,
+                                               fused_gates ? xn_ : nullptr);
                 } else {
                     const int b_in = gdn_active_bank_;
                     const int b_out = 1 - b_in;
@@ -3877,10 +3916,29 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
 #endif
     }
 #endif
-    head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
-                   st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
-    if (rk4) q_fwht256_inplace(q_, n, n_head_, st_);
-    attn_store(B, pos, n, qkv_proj_done);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (!tp2() && !rk4 && front_sm75_ && windowed_ && recording_ && !rows_of_ && n >= 4 && n <= 8 && q8 && at &&
+        kv_ring() == 0 && opt_.kv_format == KvFmt::kQ8_0 && !basinkv_on() &&
+        n_head_ == 16 && n_kv_ == 2 && head_dim_ == 256 && n_rot_ > 0 && n_rot_ <= 256 &&
+        n_rot_ % 2 == 0 && (!axes || sections_ > 0) && B.q_norm.p && B.k_norm.p) {
+        if (!qkv_proj_done) {
+            const Dev* ws[2] = {&B.wk, &B.wv};
+            float* ys[2] = {kraw_, v_};
+            if (!lin_mixed(ws, ys, 2, n)) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+        }
+        verify_sm75::prepare_attention({qg_, kraw_, v_, fp(B.q_norm), fp(B.k_norm), q_, B.k_codes, B.v_codes,
+                                        B.k_scales, B.v_scales, axes, at, kv_rs_ ? size_t(kv_rs_) : size_t(512),
+                                        n_rot_, sections_, theta_scale_, rms_eps_}, n, st_);
+        if (!std::exchange(logged_attn_sm75_, true))
+            std::fprintf(stderr, "strata-poly: SM75 attention front active\n");
+    } else
+#endif
+    {
+        head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
+                       st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
+        if (rk4) q_fwht256_inplace(q_, n, n_head_, st_);
+        attn_store(B, pos, n, qkv_proj_done);
+    }
 
     const size_t rk4_cs   = (size_t) n_kv_ * (size_t) (head_dim_ / 2);
     const size_t rk4_k_ss = (size_t) n_kv_ * (size_t) (head_dim_ / 64);
@@ -4641,18 +4699,44 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
         }
     }
 #endif
+    auto fused_residual = [&](const GrWeights& w, bool expert) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        if (tp2() || !residual_sm75_ || !windowed_ || !recording_ || rows_of_ || n < 4 || n > 8 ||
+            !eff_xq || !gr_lo_q8_ || !gr_q8_cnt_ || !gr_gate_ || !w.norm.p ||
+            hc_ != 4 || hc_lr_ != 256 || n_embd_ != 2048 || hc_dim_ != 8192 ||
+            !w.down_inject.p || !w.up.p || w.down_inject.soa != 2 || w.up.soa != 2 ||
+            w.down_inject.scale != 1.f || w.up.scale != 1.f ||
+            (int) w.down_inject.type != 8 || (int) w.up.type != 8 ||
+            w.down_inject.n_in != hc_dim_ || w.down_inject.n_out != hc_lr_ + hc_ ||
+            w.up.n_in != hc_lr_ || w.up.n_out != hc_dim_ ||
+            (expert && (!deferred_moe_det || !sg_ || !d_))) return false;
+        verify_sm75::residual({r_, expert ? fo_ : ao_, expert ? sg_ : nullptr, expert ? d_ : nullptr,
+                               expert ? gr_inj_ffn_ : gr_inj_attn_, fp(w.norm), gr_xn_, q8_,
+                               w.down_inject.p, w.up.p, gr_gate_, gr_lo_q8_, expert ? gr_inj_attn_ : gr_inj_ffn_,
+                               xn_, eff_xq, gr_q8_cnt_, n, rms_eps_}, st_);
+        if (!std::exchange(logged_residual_sm75_, true))
+            std::fprintf(stderr, "strata-poly: SM75 cooperative residual active\n");
+        return true;
+#else
+        (void) w;
+        (void) expert;
+        return false;
+#endif
+    };
 #if !defined(STRATA_GPU_METAL)
     if (deferred_moe) {
-        auto needs_q8 = [&](const Dev& d) {
-            return d.p && d.type != kTypeF32 && d.type != kTypeBF16 &&
-                   !(mmq_ && n >= kStageRows && Mmq::fits((int) d.type, d.n_out, d.n_in));
-        };
-        const Dev& w_first = B.hc_attn.down_inject.p ? B.hc_attn.down_inject : B.hc_attn.down;
-        const bool q_first = needs_q8(w_first) && (n_embd_ % 32 == 0);
-        q4_moe_persistent_gr_write_norm_quant(r_, fo_, sg_, d_, gr_inj_ffn_, fp(B.hc_attn.norm),
-                                              gr_xn_, q_first ? q8_ : nullptr, n_embd_, hc_, n,
-                                              rms_eps_, deferred_moe_det, st_);
-        gr_finish(B.hc_attn, q_first, xn_, eff_xq, gr_inj_attn_, n, nullptr, false, false, skip_attn_f32);
+        if (!fused_residual(B.hc_attn, true)) {
+            auto needs_q8 = [&](const Dev& d) {
+                return d.p && d.type != kTypeF32 && d.type != kTypeBF16 &&
+                       !(mmq_ && n >= kStageRows && Mmq::fits((int) d.type, d.n_out, d.n_in));
+            };
+            const Dev& w_first = B.hc_attn.down_inject.p ? B.hc_attn.down_inject : B.hc_attn.down;
+            const bool q_first = needs_q8(w_first) && (n_embd_ % 32 == 0);
+            q4_moe_persistent_gr_write_norm_quant(r_, fo_, sg_, d_, gr_inj_ffn_, fp(B.hc_attn.norm),
+                                                  gr_xn_, q_first ? q8_ : nullptr, n_embd_, hc_, n,
+                                                  rms_eps_, deferred_moe_det, st_);
+            gr_finish(B.hc_attn, q_first, xn_, eff_xq, gr_inj_attn_, n, nullptr, false, false, skip_attn_f32);
+        }
     } else
 #endif
     if (hc_half) {
@@ -4930,7 +5014,8 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     } else {
         if (tp2()) tp2_allreduce(ao_, n, n_embd_, ao_f16, (uint32_t) (2 * il));
         if (!ao_f16) dbg("attn", il, ao_, n_embd_);
-        gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, eff_xq, gr_inj_ffn_, n, true, false, ao_f16);
+        if (ao_f16 || !fused_residual(B.hc_ffn, false))
+            gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, eff_xq, gr_inj_ffn_, n, true, false, ao_f16);
         want_fo_f16_ = false;
         fo_is_f16_ = false;
     }
@@ -5350,7 +5435,44 @@ bool Qwen4::route_card_group(int, int n, int32_t* ids, float* w, void* group_buf
     return route_rows_and_group_sm75(rl_, n_expert_, n_used_, n, ids, w, group_buf, st_);
 }
 
-bool Qwen4::route_card_group_lpt(int, int n, int32_t* ids, float* w, void* group_buf, void* zero_out, int n_embd) {
+// A single predicate protects all three hooks in the whole-trunk graph. The first
+// launch produces logits, the shared gate score and Q8_1 hidden rows. The second
+// groups the experts and writes shared Down before the persistent routed kernel.
+// Keep the eligibility checks in sync with Engine::moe_card's persistent path.
+bool Qwen4::fuse_route_shared(const Layer& L, int il, int n) const {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
+    (void) L;
+    (void) il;
+    (void) n;
+    return false;
+#else
+    if (tp2() || !route_shared_sm75_ || !whole_rec_ || n < 4 || n > 8 || il < 0 || il >= n_layer_ ||
+        !L.gu_soa || !L.d_soa || L.card == 0 || !all_moe_ids_supported_ || !all_cached() ||
+        L.mixed() || !L.h_s_gate.empty() || !L.h_s_up.empty() || !L.h_s_down.empty() ||
+        situ_beta_ > 0 || gelu_ || !moe_sum_later(n) || !d_grp_ || n_used_ != 8 || n_expert_ != 256 ||
+        n_embd_ != 2048 || n_ff_shexp_ != 512 || n_ff_exp_ != 512 || !xq_ || !h_ || !q8_ || !gr_q8_cnt_ ||
+        !(q4_gr_v05_mask() & 8) || !fuse_sh_gate(L, il, n) || L.gate_inp.type != kTypeBF16 ||
+        L.gate_inp.n_in != 2048 || L.gate_inp.n_out != 256 || blocks_[il].sh_gate_inp.n_out != 1)
+        return false;
+    const auto shared_q8 = [](const Dev& w, int in, int out) {
+        return w.p && (int) w.type == 8 && w.soa == 2 && w.scale == 1.0f && w.n_in == in && w.n_out == out;
+    };
+    return shared_q8(L.sh_gate, 2048, 512) && shared_q8(L.sh_up, 2048, 512) && shared_q8(L.sh_down, 512, 2048);
+#endif
+}
+
+bool Qwen4::route_card_group_lpt(int il, int n, int32_t* ids, float* w, void* group_buf, void* zero_out, int n_embd) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (il >= 0 && il < n_layer_ && fuse_route_shared(layers_[il], il, n)) {
+        q4_route_shared_output(n, rl_, ids, w, group_buf, zero_out, layers_[il].sh_down.p, q8_, fo_, st_);
+        static const bool logged = [] {
+            std::fprintf(stderr, "strata-poly: SM75 router + shared expert fusion active (two launches)\n");
+            return true;
+        }();
+        (void) logged;
+        return true;
+    }
+#endif
     return route_rows_and_group_lpt_sm75(rl_, n_expert_, n_used_, n, ids, w, group_buf, zero_out, n_embd, st_);
 }
 
@@ -5371,6 +5493,13 @@ bool Qwen4::fuse_sh_gate(const Layer& L, int il, int n) const {
 
 void Qwen4::router_scores(const Layer& L, int n) {
     const int il = (int) (&L - layers_.data());
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (fuse_route_shared(L, il, n)) {
+        q4_route_shared_input(n, L.sh_gate.p, L.sh_up.p, xq_, h_, q8_, gr_q8_cnt_, clamp_shexp_[il],
+                              L.gate_inp.p, blocks_[il].sh_gate_inp.p, xn_, rl_, sg_, st_);
+        return;
+    }
+#endif
     if (fuse_sh_gate(L, il, n)) {
         lin_pair(L.gate_inp, blocks_[(size_t) il].sh_gate_inp, xn_, rl_, sg_, n, xq_);
         return;
@@ -5379,6 +5508,7 @@ void Qwen4::router_scores(const Layer& L, int n) {
 }
 
 void Qwen4::moe_shared(const Layer& L, int il, int n) {
+    if (fuse_route_shared(L, il, n)) return;
     fo_is_f16_ = false;
 #if !defined(STRATA_GPU_METAL)
     const bool q_down = L.sh_down.p && L.sh_down.type != kTypeF32 && L.sh_down.type != kTypeBF16 &&
