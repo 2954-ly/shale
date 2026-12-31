@@ -79,9 +79,8 @@ struct Chat {
 
     // A request as the server makes it: the prompt, where its last turn begins, then `reply` generated tokens.
     // Returns where the prompt was taken up, and leaves the tokens the engine then holds in `ids`.
-    int64_t ask(std::vector<int32_t>& ids, int reply = 3, int64_t turn = -1) {
-        const int64_t n = (int64_t) ids.size(), from = kept.resume(ids);
-        kept.turn_at(turn);
+    int64_t ask(std::vector<int32_t>& ids, int reply = 3, int64_t turn = -1, bool text_only = true) {
+        const int64_t n = (int64_t) ids.size(), from = kept.resume(ids, turn, text_only);
         check(from >= 0 && from < n && e.at == from, "a prompt is taken up before its last token");
         for (int64_t i = from; i < n;) {
             const bool last = i == n - 1;
@@ -96,7 +95,7 @@ struct Chat {
                 e.h ^= 0x5EEDull;
                 const int64_t back = kept.rewind();
                 check(back <= i && e.at == back && e.holds(kept.seq()), "a read given up leaves the last checkpoint");
-                return ask(ids, reply, turn);
+                return ask(ids, reply, turn, text_only);
             }
             if (far > 0 && !last) {
                 kept.inside(i, m, due);
@@ -618,11 +617,12 @@ void evict_to_ram_budget_cases() {
 // Any order of prompts over conversations that share starts, under any options: the engine always ends up
 // holding the prompt.  Now and then the conversation is saved as a session file, and one saved earlier comes back.
 // Half the rounds have a pinned conversation, which some prompts start with.
-void any_order() {
+void any_order(bool adaptive = false) {
     std::mt19937 rng(11);
     const int64_t every[] = {0, 64, 256, 1000}, budget[] = {0, 1, 64};
     for (int round = 0; round < 60; ++round) {
         CacheOptions o;
+        o.adaptive_prefix = adaptive;
         o.checkpoints = (int) (rng() % 5);
         o.every = every[rng() % 4];
         o.park_mib = budget[rng() % 3];
@@ -668,6 +668,98 @@ void any_order() {
 }
 
 }  // namespace
+
+void adaptive_prefix() {
+    CacheOptions o = options(0);
+    // Same document, three different questions. Only the eviction policy changes.
+    const auto shared = text(50, 32768);
+    for (bool enabled : {false, true}) {
+        o.adaptive_prefix = enabled;
+        Chat repeated(o);
+        for (int j = 0; j < 3; ++j) {
+            auto input = shared + text(100 + j, j == 2 ? 143 : 148);
+            const auto turn = (int64_t) input.size() - 12;
+            input[(size_t) turn] = 123456;
+            const auto at = repeated.ask(input, 3, turn);
+            if (j == 2) check(at == (enabled ? 32768 : 28672), "recover one more 4K span on the third question");
+        }
+    }
+    o.adaptive_prefix = true;
+    const std::vector<int32_t> doc = text(21, 22089);
+    Chat inline_doc(o);
+    for (int j = 0; j < 4; ++j) {
+        auto input = doc + text(22 + j, 9000);
+        const int64_t got = inline_doc.ask(input);
+        check(got == (j == 0 ? 0 : j == 1 ? 16384 : 20480), "learn a repeated split within a turn");
+    }
+    auto changed = doc + text(45, 99);
+    changed[1234] ^= 1;
+    check(inline_doc.ask(changed) <= 1234, "an edit before the split invalidates it");
+
+    Chat turns(o);
+    for (int j = 0; j < 3; ++j) {
+        auto input = doc + text(30 + j, 18000);
+        input[doc.size()] = input[input.size() - 15] = 123456;
+        const int64_t got = turns.ask(input, 3, (int64_t) input.size() - 15);
+        check(got == (j ? 20480 : 0), "retain the previous turn across a long variable suffix");
+    }
+    for (int budget : {0, 1, 2, 3, 4, 6}) {
+        o.checkpoints = budget;
+        Chat c(o);
+        auto first = text(31, 7200);
+        first[4096] = first[7100] = 123456;
+        c.ask(first, 0, 7100);
+        auto second = first;
+        second[4097] ^= 1;
+        const auto at = c.ask(second, 0, 7100);
+        check(at <= 4097 && (budget < 4 || at == 4096), "a periodic mark and a turn share one split");
+    }
+
+    Chat images(options(0));
+    CacheOptions enabled = options(0);
+    enabled.adaptive_prefix = true;
+    Chat mixed(enabled);
+    for (int j = 0; j < 3; ++j) {
+        auto input = doc + text(22 + j, 9000);
+        auto other = input;
+        check(images.ask(input, 0, -1, false) == mixed.ask(other, 0, -1, false),
+              "non-text requests keep the default eviction policy");
+    }
+
+    // Eviction changes which states are saved, never the prefill split points.
+    {
+        CacheOptions def;
+        def.every = 1024;
+        def.checkpoints = 4;
+        def.adaptive_prefix = false;
+        Fake e_def;
+        Conversations<Fake> c_def(e_def, def);
+        std::vector<std::pair<int64_t, uint8_t*>> marks_def;
+        c_def.inside(0, 8500, marks_def);
+        check(marks_def.size() == 8, "default inside() preserves all periodic split points");
+        int kept_def = 0;
+        for (const auto& m : marks_def) if (m.second != nullptr) ++kept_def;
+        check(kept_def == 4, "default inside() allocates buffers only for kept checkpoints");
+
+        CacheOptions adp = def;
+        adp.adaptive_prefix = true;
+        Fake e_adp;
+        Conversations<Fake> c_adp(e_adp, adp);
+        std::vector<std::pair<int64_t, uint8_t*>> marks_adp;
+        auto input = text(41, 8500);
+        input[1024] = input[8192] = 123456;
+        c_adp.resume(input, 8192);
+        c_adp.inside(0, 8500, marks_adp);
+        check(marks_adp.size() == marks_def.size(), "adaptive mode preserves the split count");
+        int kept_adp = 0;
+        for (size_t i = 0; i < marks_def.size(); ++i) {
+            check(marks_adp[i].first == marks_def[i].first, "split positions match");
+            if (marks_adp[i].second) ++kept_adp;
+        }
+        check(kept_adp == kept_def, "adaptive mode respects the same checkpoint budget");
+        check(!marks_def[0].second && marks_adp[0].second, "protect the predicted boundary");
+    }
+}
 
 // A long prompt read in one go has more checkpoints due than a conversation keeps.  Only the ones it keeps get a
 // state, and they are the ones that reading up to each checkpoint in turn leaves: where a prompt that goes on
@@ -725,7 +817,9 @@ int main() {
         shared_start();
         last_turn();
         limits();
+        adaptive_prefix();
         any_order();
+        any_order(true);
     }
     far = 0;
     session_files();
@@ -737,6 +831,7 @@ int main() {
     for (const int64_t f : {6000, 700}) {
         far = f;
         any_order();
+        any_order(true);
     }
     quits = 0;
     long_read();

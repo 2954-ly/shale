@@ -45,6 +45,7 @@ struct CacheOptions {
     std::function<bool(size_t)> admit;                 ///< whether the host can spare this many bytes; unset: it can
     std::function<std::optional<uint64_t>()> available;///< live free host RAM sampler; unset: disabled
     FILE* log = nullptr;       ///< where parking is reported; the server reads these lines
+    bool adaptive_prefix = false;  ///< reserve one existing checkpoint for repeated text
 };
 
 template<class E>
@@ -66,14 +67,18 @@ public:
     }
 
     /// Leaves the engine at the furthest point of `ids` that can be come back to, and returns that position.
-    int64_t resume(const std::vector<int32_t>& ids) {
+    /// The server knows where the reply turn starts. Keep it even when the next prompt
+    /// renders that reply differently (for example, without its thinking).
+    int64_t resume(const std::vector<int32_t>& ids, int64_t turn = -1, bool text_only = true) {
         std::lock_guard<std::recursive_mutex> lk(m_);
         const int64_t n = (int64_t) ids.size();
-        turn_ = -1;
+        turn_ = turn;
+        prefix_ = -1;
         size_t best = cur_;
-        int64_t at = 0, same = 0;
+        int64_t at = 0, same = 0, shared = 0;
         for (size_t i = 0; i < slots_.size(); ++i) {
             const int64_t c = common(slots_[i].seq, ids), r = reach(i, c, n);
+            shared = std::max(shared, c);
             if (r > at || (r == at && i == cur_)) best = i, at = r, same = c;
         }
         ++clock_;
@@ -82,6 +87,7 @@ public:
         int64_t best_far = at, best_same = 0;
         for (size_t i = 0; i < pinned_.size(); ++i) {
             const int64_t c = common(pinned_[i].slot.seq, ids);
+            shared = std::max(shared, c);
             const int64_t f = marked(pinned_[i].slot, c, n);
             if (f > best_far ||
                 (f == best_far && best_pin < pinned_.size() &&
@@ -94,6 +100,25 @@ public:
                 best_pin = i;
                 best_same = c;
             }
+        }
+        // A recurring split inside a document is often far from a retained periodic mark.
+        // Learn the split even on a miss. The first read can also anticipate a new user
+        // turn when the template uses the same opener for user and assistant. These are
+        // placement hints only: reach()/marked() still require exact token equality.
+        if (o_.adaptive_prefix && text_only && o_.checkpoints >= 4 && o_.every > 0 && n > o_.every) {
+            int64_t boundary = -1;
+            if (turn > 0 && turn < n) {
+                for (int64_t j = turn - 1; j >= o_.every; --j) {
+                    if (ids[(size_t) j] == ids[(size_t) turn]) {
+                        boundary = j;
+                        break;
+                    }
+                }
+            }
+            // Only change eviction. A new split at the exact mismatch can change the
+            // prefill kernel's batch shape and, in turn, even a greedy continuation.
+            if (shared >= o_.every && shared < n - 1) boundary = shared;
+            if (boundary >= o_.every) prefix_ = boundary - boundary % o_.every;
         }
         if (best_pin < pinned_.size() && best_far > at) {
             pinned_[best_pin].stamp = clock_;
@@ -166,7 +191,8 @@ public:
         for (const Checkpoint& m : cur().marks) after_.push_back(m.pos);
         for (const int64_t p : due) {
             after_.push_back(p);
-            while (after_.size() > (size_t) o_.checkpoints) after_.erase(after_.begin() + (std::ptrdiff_t) drop_of(after_));
+            while (after_.size() > (size_t) o_.checkpoints)
+                after_.erase(after_.begin() + (std::ptrdiff_t) drop_of(after_, prefix_));
         }
         for (const int64_t p : due) {
             const bool stays = std::find(after_.begin(), after_.end(), p) != after_.end();
@@ -780,17 +806,18 @@ private:
         while (s.marks.size() > (size_t) o_.checkpoints) {
             std::vector<int64_t> pos;
             for (const Checkpoint& m : s.marks) pos.push_back(m.pos);
-            s.marks.erase(s.marks.begin() + (std::ptrdiff_t) drop_of(pos));
+            s.marks.erase(s.marks.begin() + (std::ptrdiff_t) drop_of(pos, prefix_));
         }
         return b;
     }
 
     // Of more checkpoints than are kept, the one that goes: the one whose neighbours are closest together.  The
     // last two stay, the end of this prompt and of the one before being where a client most often comes back to.
-    static size_t drop_of(const std::vector<int64_t>& pos) {
+    static size_t drop_of(const std::vector<int64_t>& pos, int64_t keep = -1) {
         size_t drop = 0;
         int64_t gap = INT64_MAX;
         for (size_t k = 0; k + 2 < pos.size(); ++k) {
+            if (pos[k] == keep) continue;
             const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
             if (g < gap) gap = g, drop = k;
         }
@@ -951,7 +978,8 @@ private:
     size_t evictions_ = 0;
     std::vector<Checkpoint> due_;   // inside()'s checkpoints, until read() makes them the conversation's
     std::vector<int64_t> after_;    // where the conversation's checkpoints are once that read is done
-    int64_t turn_ = -1;             // turn_at()'s place in the prompt being read; -1: none
+    int64_t turn_ = -1;             // reply turn in the prompt being read; -1: none
+    int64_t prefix_ = -1;           // periodic mark protected from eviction for this read
 };
 
 }  // namespace strata::poly

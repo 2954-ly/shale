@@ -63,6 +63,16 @@
 
 ---
 
+### Repeated text prompts
+
+Add `--adaptive-prefix` to the engine arguments to protect a periodic checkpoint
+near a shared text prefix. This option is off by default. It requires at least
+four checkpoints (`--prompt-cache`) and a positive `--prompt-cache-every`.
+The engine uses previous token matches or a repeated turn opener to choose
+which checkpoint to keep. It still checks token equality before reuse.
+This may evict a different useful checkpoint. The budget and prefill split
+points stay the same. Requests with images use the ordinary eviction policy.
+
 ## 3. Environment Variable Summary (`v0.1` → `v0.8.1-tp2`)
 
 Every preset JSON embeds its complete `"env"` map so `python3 -m serve.server --engine strata --config <preset.json>` injects all required `STRATA_*` switches automatically. Key switches:

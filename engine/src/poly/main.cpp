@@ -667,7 +667,7 @@ struct Session {
         // Re-arm DFlash2 BEFORE resume() & prefill so a prior request's breaker pause never starves this request's taps!
         engine.set_df2_active(use_df2);
         engine.images(pictures.at.data(), (int) pictures.at.size());
-        r.resume = kept.resume(ids);
+        r.resume = kept.resume(ids, turn_at, pictures.at.empty());
         if (const size_t freed = engine.trim_kv(n)) {
             const int had = engine.cached_experts();
             engine.mind_vram();
@@ -675,7 +675,6 @@ struct Session {
                                  "before do not reach; the expert cache %d -> %d experts\n",
                          double(freed) / double(1ull << 30), had, engine.cached_experts());
         }
-        kept.turn_at(turn_at);
         asked += n;
         reused += r.resume;
         on_progress(r.resume, n, 0.0, true);
@@ -2615,6 +2614,7 @@ void usage() {
                  "                         0 = a prompt is read from its start unless it goes on from the last token)\n"
                  "  --prompt-cache-every N a checkpoint every N prompt tokens, besides the one at a prompt's end\n"
                  "                         (default 2048, 0 = none)\n"
+                 "  --adaptive-prefix      keep a shared text boundary in the prompt cache (needs >=4 checkpoints)\n"
                  "  --conversation-cache-mib N   RAM for parked conversations, so that several can take turns\n"
                  "                         without being read again (default 0 = off; auto: 40%% of the RAM free\n"
                  "                         once loaded, above the floor below, at most 8192)\n"
@@ -2875,6 +2875,7 @@ int main(int argc, char** argv) {
         else if (a == "--stage-read-mib") o.stage_read_mib = std::atoi(val());
         else if (a == "--cpu-share") o.cpu_share = (float) std::atof(val());
         else if (a == "--prompt-cache") cache.o.checkpoints = std::atoi(val());
+        else if (a == "--adaptive-prefix") cache.o.adaptive_prefix = true;
         else if (a == "--prompt-cache-every") cache.o.every = std::atoll(val());
         else if (a == "--conversation-cache-mib") {
             const std::string v = val();
