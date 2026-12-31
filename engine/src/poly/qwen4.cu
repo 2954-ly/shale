@@ -4,6 +4,12 @@
 // Pure CUDA/HIP C++ (no CUDA-only inline PTX) so CUDA and wave32 HIP build identically.
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "qwen4_kernels.hpp"
+#if !defined(__HIPCC__)
+#include "qwen4_verify_sm75.hpp"
+#include <cooperative_groups.h>
+#endif
+#include "strata/kernels/iq3_soa_moe.hpp"
+#include <type_traits>
 #include "fattn_q8_sm75.hpp"
 #include "fdec_int8tc_sm75.hpp"
 #include "strata/kernels/dense_soa_sm75.hpp"
@@ -18,6 +24,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 
@@ -7893,13 +7900,18 @@ void q4_set_i32(int* dst, int val, void* stream) {
     launched("q4_set_i32");
 }
 
+#if !defined(__HIPCC__)
+#include "qwen4_front_sm75.cuh"
+#endif
+
 void q4_gdn_decode_fused_pp_ind(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
                                 float* past, float* qkv_log, float* alpha_log, float* beta_log,
                                 const float* dt, const float* a, float* s_bank0, float* s_bank1,
                                 const int* d_bank, bool windowed_swap,
                                 const float* o_norm, float* out, void* out_xq, int s_dim, int v_heads,
                                 int k_heads, int rows, float eps, void* stream, float* snap_past,
-                                size_t past_stride, unsigned snaps_past) {
+                                size_t past_stride, unsigned snaps_past,
+                                const uint16_t* gate_weights, const float* gate_input) {
     if (rows <= 0) return;
     if (s_dim != 128)
         throw std::invalid_argument("q4_gdn_decode_fused_pp_ind: requires s_dim == 128");
@@ -7907,10 +7919,18 @@ void q4_gdn_decode_fused_pp_ind(const float* qkv_gate, const float* beta_alpha, 
     const int conv_dim = conv_heads * s_dim;
     const unsigned sn_p = snap_past ? snaps_past : 0u;
 
-    launch_pdl(q4_gdn_conv_l2_gates_kernel, dim3(conv_heads + 1), dim3(s_dim), 0, cs(stream),
-               qkv_gate, beta_alpha, conv_w, past, qkv_log, alpha_log, beta_log, dt, a,
-               s_dim, k_heads, v_heads, rows, eps, snap_past, past_stride, sn_p);
-    launched("q4_gdn_conv_l2_gates");
+#if !defined(__HIPCC__)
+    if (gate_weights && gate_input) {
+        verify_sm75::prepare_gdn({gate_weights, gate_input, conv_w, dt, a, qkv_gate, past, qkv_log, alpha_log,
+                                  beta_log, snap_past, past_stride, eps}, rows, stream);
+    } else
+#endif
+    {
+        launch_pdl(q4_gdn_conv_l2_gates_kernel, dim3(conv_heads + 1), dim3(s_dim), 0, cs(stream),
+                   qkv_gate, beta_alpha, conv_w, past, qkv_log, alpha_log, beta_log, dt, a,
+                   s_dim, k_heads, v_heads, rows, eps, snap_past, past_stride, sn_p);
+        launched("q4_gdn_conv_l2_gates");
+    }
 
     const int columns = std::min(s_dim, 128 / WARP);
     const int blocks = v_heads * ((s_dim + columns - 1) / columns);
@@ -10040,8 +10060,8 @@ void q4_moe_persistent_gr_write_norm_quant(float* r, const float* fo, const floa
 // Grid: n_out / 8 (64 CTAs = 1 full wave on 68 SMs for n_out=512), Block: 256 (8 warps = 1 warp/row).
 // Reads x ONCE for both gate & up, reduces in warp registers (0 SMEM), last CTA of each 4-CTA group quantizes Q8_1.
 template <int NCOLS>
-__global__ void __launch_bounds__(256, 2)
-q4_shexp_q8_soa_swiglu_q8_1_kernel(const uint8_t* __restrict__ wg_soa, const uint8_t* __restrict__ wu_soa,
+static __device__ __forceinline__ void
+shared_gate_up_block(const uint8_t* __restrict__ wg_soa, const uint8_t* __restrict__ wu_soa,
                                    const QB* __restrict__ x, float* __restrict__ h_scratch,
                                    QB* __restrict__ out_q8, unsigned* __restrict__ q8_cnt,
                                    int n_in, int n_out, float limit) {
@@ -10212,6 +10232,20 @@ q4_shexp_q8_soa_swiglu_q8_1_kernel(const uint8_t* __restrict__ wg_soa, const uin
         q8_put(out_q8 + (size_t) warp * (size_t) (n_out >> 5), g0 + lane, hv);
     }
 }
+
+template <int NCOLS>
+__global__ void __launch_bounds__(256, 2)
+q4_shexp_q8_soa_swiglu_q8_1_kernel(const uint8_t* __restrict__ wg_soa, const uint8_t* __restrict__ wu_soa,
+                                   const QB* __restrict__ x, float* __restrict__ h_scratch,
+                                   QB* __restrict__ out_q8, unsigned* __restrict__ q8_cnt,
+                                   int n_in, int n_out, float limit) {
+    shared_gate_up_block<NCOLS>(wg_soa, wu_soa, x, h_scratch, out_q8, q8_cnt, n_in, n_out, limit);
+}
+
+#if !defined(__HIPCC__)
+#include "route_lpt_sm75.cuh"
+#include "qwen4_route_shared_sm75.cuh"
+#endif
 
 template <int NCOLS>
 static void launch_shexp_q8_soa_m(const void* wg, const void* wu, const void* x, float* h_scratch,
@@ -11050,6 +11084,10 @@ void q4_qsa_dec_cache_lookup_fill(int32_t* sel_ids, const int32_t* sel_count, in
         kv_stride, sc_stride, v_cs, v_ss, idx_block);
     launched("q4_qsa_dec_cache_lookup_fill");
 }
+#endif
+
+#if !defined(__HIPCC__)
+#include "qwen4_residual_sm75.cuh"
 #endif
 
 }  // namespace strata::poly
