@@ -58,6 +58,10 @@ public:
     size_t size() const { return hist_.size(); }
     const std::vector<int32_t>& history() const { return hist_; }
 
+    // Port shims for Strata 0.1.94 nemochonk calls (newer SuffixDrafter has env-config and stats hooks).
+    void configure_from_env() {}
+    void observe(int /*proposed*/, int /*accepted*/, int /*source_override*/ = -1) {}
+
 private:
     void bump_epoch();
     void push_one(int32_t token);
