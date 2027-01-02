@@ -29,6 +29,22 @@ struct Q2Mode {
     bool has_bias = false;
 };
 
+/* SHALE_Q38_WAVE68A_Q3LUT_HOTCAP: 3-bit T-MAC mode selector (default g32_sym: B3/G32/sym 3.50 bpw, 448 B/tile, 0 padding) */
+Q2Mode resolve_q3_mode() noexcept {
+    static const Q2Mode mode = [] {
+        Q2Mode m{32, false};
+        const char* v = std::getenv("STRATA_TMAC_Q3_MODE");
+        if (!v || !*v) return m;
+        if (std::strcmp(v, "g32_sym") == 0) return Q2Mode{32, false};
+        if (std::strcmp(v, "g64_sym") == 0) return Q2Mode{64, false};
+        if (std::strcmp(v, "g32_aff") == 0) return Q2Mode{32, true};
+        if (std::strcmp(v, "g64_aff") == 0) return Q2Mode{64, true};
+        std::fprintf(stderr, "strata: STRATA_TMAC_Q3_MODE=%s ignored (use g32_sym|g64_sym|g32_aff|g64_aff)\n", v);
+        return m;
+    }();
+    return mode;
+}
+
 Q2Mode resolve_q2_mode() noexcept {
     static const Q2Mode mode = [] {
         Q2Mode m{32, false};
@@ -101,9 +117,10 @@ void quantize_group(const float* w, int g, int bits, bool has_bias, uint8_t* cod
             out_scale = den > 0.0f ? (num / den) : 0.0f;
             return;
         }
-        // B = 3 or 4 symmetric odd bipolar levels: fast inline rounding (no libm nearbyint PLT calls).
+        /* SHALE_Q38_WAVE68B_UNIFIED_Q3TMAC_GPU: Peak-cosine amax Lloyd-Max init + 2 refinement passes for 3-bit/4-bit symmetric bipolar */
         const float half_fmax = 0.5f * fmax;
         s = (0.92f * amax) / fmax;
+        for (int ref_it = 0; ref_it < 2; ++ref_it)
         {
             const float inv_s = s > 1e-30f ? (0.5f / s) : 0.0f;
             float num = 0.0f, den = 0.0f;
@@ -472,6 +489,12 @@ TmacFormat tmac_format_for(Type t, bool force_q2) noexcept {
         // 4-bit and higher (NVFP4, MXFP4, IQ4_NL, IQ4_XS, Q4_0, Q4_K, Q5_K, Q6_K, Q8_0): 4-plane symmetric (4.5 bpw).
         return TmacFormat{4, 32, false};
     }
+}
+
+TmacFormat tmac_format_for_q3(Type t) noexcept {
+    (void) t;
+    const Q2Mode m = resolve_q3_mode();
+    return TmacFormat{3, m.group_size, m.has_bias};
 }
 
 size_t tmac_block_bytes(TmacFormat fmt) noexcept {

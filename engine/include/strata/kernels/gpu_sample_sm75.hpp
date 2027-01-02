@@ -68,6 +68,7 @@ struct GpuSampleExecParams {
                                                -1, -1, -1, -1, -1, -1, -1};
     int32_t win_drop[kGpuSampleMaxRows - 1] = {-1, -1, -1, -1, -1, -1, -1, -1,
                                                -1, -1, -1, -1, -1, -1, -1};
+    int32_t tree_fs = 0;
 };
 
 struct GpuSampleState {
@@ -116,6 +117,7 @@ struct GpuSampleParams {
     const int32_t* pen_ids = nullptr;
     const int32_t* pen_cnt = nullptr;
     int   n_pen           = 0;
+    int   tree_fs         = 0;
 };
 
 /// STRATA_GPU_SAMPLE=1 (default ON on CUDA; set =0 to stay on original D2H logits + CPU Sampler::pick).

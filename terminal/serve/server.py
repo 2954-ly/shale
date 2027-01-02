@@ -103,6 +103,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     PAR_COUNTERS,
     PICTURE_FORMATS,
     PLAN_LOOP_CHARS,
+    LOOP_WRAP_UP,
     PLANNING_WRAP_UP,
     PP_CHUNK_MAX,
     PP_FLOOR_TOK_S,
@@ -1516,6 +1517,38 @@ class StrataEngine:
             yield
         finally:
             ctl.release()
+
+    def vision_send(self, cmd: str) -> None:
+        if not self.alive() or self.proc is None or self.proc.stdin is None:
+            return
+        with self._exclusive_control():
+            try:
+                self.proc.stdin.write(cmd + "\n")
+                self.proc.stdin.flush()
+            except (OSError, ValueError):
+                pass
+
+    def vision_cmd(self, cmd: str, timeout: float = 120.0) -> str:
+        with self._exclusive_control():
+            if not self.alive() or self.proc is None or self.proc.stdin is None:
+                raise EngineDied("the engine is not running")
+            self.proc.stdin.write(cmd + "\n")
+            self.proc.stdin.flush()
+            deadline = time.time() + timeout
+            while True:
+                try:
+                    line = self.lines.get(timeout=max(0.1, deadline - time.time()))
+                except queue.Empty:
+                    raise RuntimeError(f"in-process vision timed out after {timeout:.0f} s") from None
+                if line is None:
+                    raise EngineDied("the engine ended during vision encoding")
+                line = line.strip()
+                if line.startswith("VERR "):
+                    raise ValueError(line[5:].strip() or "in-process vision error")
+                if line.startswith("ERR "):
+                    raise ValueError(line[4:].strip() or "engine rejected vision command")
+                if line.startswith("VOK "):
+                    return line
 
     def vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None) -> dict:
         with self._exclusive_control():
@@ -4179,6 +4212,148 @@ class Vision:
             pass
 
 
+class InProcessVision:
+    """Route C (C1+C2): Drives strata-poly's in-process streamed GPU vision tower via VINSHM/VENCS/VENC/VREL.
+    Uses 0 MiB extra resident VRAM by borrowing the engine's idle prompt_map_ arena between requests."""
+
+    def __init__(self, engine, cfg: dict):
+        self.engine = engine
+        self.max_tokens = Vision.token_limit(cfg)
+        self.max_size = Vision.max_size_of(cfg.get("max_size"))
+        self.dir = Vision.work_dir()
+        self.lock = threading.Lock()
+        self.cache: dict[str, tuple[Path | VisionShmEntry, int]] = {}
+        self._in_shm: VisionShmIn | None = None
+        self.elastic = False
+        self.on_cpu = False
+        self.cpu_only = False
+        self.cpu_note = None
+        self.reader = "inproc-gpu"
+        self.supports_shm = True
+        self.stopped = False
+
+    def alive(self) -> bool:
+        info = getattr(self.engine, "info", None) or {}
+        return bool(self.engine is not None and self.engine.alive() and info.get("inproc_vision") == 1)
+
+    def unload(self):
+        in_shm = self._in_shm
+        self._in_shm = None
+        if in_shm is not None:
+            in_shm.close()
+
+    def restart(self):
+        pass
+
+    def close(self):
+        self.unload()
+
+    def shutdown(self):
+        self.unload()
+        for obj, _ in list(self.cache.values()):
+            if isinstance(obj, VisionShmEntry):
+                obj.mark_evicted()
+        self.cache.clear()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _ensure_dir(self) -> bool:
+        if not self.dir.is_dir():
+            self.dir.mkdir(parents=True, exist_ok=True)
+            return True
+        return False
+
+    def all_cached(self, sources: list) -> bool:
+        try:
+            box = self.max_size
+            with self.lock:
+                self._ensure_dir()
+                for src in sources:
+                    raw = src if isinstance(src, bytes) else Vision.load(src)
+                    data = Vision.normalize(raw, box) if box else Vision.normalize(raw)
+                    key = hashlib.sha256(data).hexdigest()[:32]
+                    if key not in self.cache:
+                        return False
+                return True
+        except (ValueError, OSError):
+            return False
+
+    def encode_all(self, sources: list, cancel=None) -> list[tuple[Path | VisionShmEntry, int]]:
+        out: list[tuple[Path | VisionShmEntry, int]] = []
+        for src in sources:
+            if cancel is not None and cancel.is_set():
+                raise ClientGone()
+            out.append(self.encode(src, keep=[p for p, _ in out]))
+        return out
+
+    def encode(self, source: str | bytes, keep=()) -> tuple[Path | VisionShmEntry, int]:
+        raw = source if isinstance(source, bytes) else Vision.load(source)
+        box = self.max_size
+        data = Vision.normalize(raw, box) if box else Vision.normalize(raw)
+        key = hashlib.sha256(data).hexdigest()[:32]
+        with self.lock:
+            self._ensure_dir()
+            if key in self.cache:
+                self.cache[key] = self.cache.pop(key)
+                return self.cache[key]
+            if not self.alive():
+                raise ValueError("in-process GPU vision is not active in strata-poly (check --vision-mmproj and build)")
+            if shm_enabled() and shm_available():
+                in_shm = self._in_shm
+                if in_shm is None or in_shm.capacity < len(data):
+                    if in_shm is not None:
+                        in_shm.close()
+                        self._in_shm = None
+                    cap = (max(len(data), 1 << 20) + 65535) & ~65535
+                    in_name = next_shm_name("sv_in")
+                    self.engine.vision_cmd(f"VINSHM {in_name} {cap}", timeout=VISION_ENCODE_S)
+                    in_shm = VisionShmIn(in_name, cap)
+                    self._in_shm = in_shm
+                in_shm.write(data)
+                out_name = next_shm_name("sv")
+                line = self.engine.vision_cmd(f"VENCS shm:{in_shm.name}:{len(data)} shm:{out_name}", timeout=VISION_ENCODE_S)
+                parts = line.split()
+                tokens = int(parts[1])
+                nx, ny, enc_ms = (parts[2], parts[3], parts[4]) if len(parts) >= 5 else ("?", "?", "?")
+                nbytes = int(parts[5])
+                print(f"[strata] vision: encoded {tokens} tok ({nx}x{ny}) in {enc_ms} ms (inproc-gpu shm)", flush=True)
+                entry = VisionShmEntry(out_name, nbytes, key[:16], tokens)
+                self.engine.vision_send(f"VREL {out_name}")
+                out_obj: Path | VisionShmEntry = entry
+            else:
+                img = self.dir / f"{key}.img"
+                out = self.dir / f"{key}.sve"
+                img.write_bytes(data)
+                try:
+                    line = self.engine.vision_cmd(f"VENC {img} {out}", timeout=VISION_ENCODE_S)
+                finally:
+                    img.unlink(missing_ok=True)
+                parts = line.split()
+                tokens = int(parts[1])
+                nx, ny, enc_ms = (parts[2], parts[3], parts[4]) if len(parts) >= 5 else ("?", "?", "?")
+                print(f"[strata] vision: encoded {tokens} tok ({nx}x{ny}) in {enc_ms} ms (inproc-gpu file)", flush=True)
+                out_obj = out
+            self.cache[key] = (out_obj, tokens)
+            self.warn_if_over_limit(tokens)
+            held_ids = {id(p) for p in keep} | {id(out_obj)}
+            held_strs = {str(p) for p in keep} | {str(out_obj)}
+            for old in list(self.cache):
+                if len(self.cache) <= 64:
+                    break
+                cand = self.cache[old][0]
+                if id(cand) not in held_ids and str(cand) not in held_strs:
+                    evicted_obj = self.cache.pop(old)[0]
+                    if isinstance(evicted_obj, VisionShmEntry):
+                        evicted_obj.mark_evicted()
+                    else:
+                        evicted_obj.unlink(missing_ok=True)
+            return self.cache[key]
+
+    def warn_if_over_limit(self, tokens: int) -> None:
+        limit = getattr(self, "max_tokens", 0)
+        if limit and tokens > 4 * limit:
+            print(f"[strata] images: one picture became {tokens} image tokens, over 4x vision.max_tokens={limit}", flush=True)
+
+
 def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     """#458 (opt-in): the engine arguments for "effort_position": "end" - the id of "system" as --tail-role-token, so
     the engine checkpoints in front of the trailing effort turn - or None when the config leaves it at the top (the
@@ -4410,6 +4585,17 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if isinstance(pin_mib, int) and not isinstance(pin_mib, bool) and pin_mib > 0 and "--pin-cache-mib" not in args:
             args += ["--pin-cache-mib", str(pin_mib)]
         args += poly_basinkv_args(cfg, args)
+        vcfg = cfg.get("vision")
+        if isinstance(vcfg, dict) and vcfg.get("in_process") is True and vcfg.get("mmproj"):
+            mmproj = vcfg["mmproj"]
+            if not os.path.isabs(mmproj):
+                mmproj = os.path.abspath(os.path.join(cfg.get("cwd") or ".", mmproj))
+            if "--vision-mmproj" not in args:
+                args += ["--vision-mmproj", mmproj]
+            if "--vision-max-tokens" not in args:
+                args += ["--vision-max-tokens", str(Vision.token_limit(vcfg))]
+            if vcfg.get("min_tokens") and "--vision-min-tokens" not in args:
+                args += ["--vision-min-tokens", str(vcfg["min_tokens"])]
     args = conversation_cache_min_tokens_args(args, exe or cfg.get("exe"))
     return draft_costs_args(cfg, learned_profile_args(cfg, args), exe or cfg.get("exe"))
 
@@ -4952,7 +5138,6 @@ class Service:
         self.reasoning_loop_recovery = False
         self.reasoning_plan_loop_recovery = False        # opt-in: catch a short planning loop and ask for the next action
         self.content_loop_recovery = False               # opt-in: stop an answer that repeats a planning loop
-        self.tool_loop_guard = False                     # opt-in: suppress/retry repeated identical tool calls
         self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
@@ -7533,7 +7718,7 @@ class Service:
         # whole-call retry below.  The history sanitiser itself is family-independent.
         guard = getattr(self._history_guard, "info", None) or {}
         self._history_guard.info = None
-        guard_enabled = self.tool_loop_guard and bool(guard.get("tool_loop_detected")) and self.family in (None, "qwen4") \
+        guard_enabled = bool(guard.get("tool_loop_detected")) and self.family in (None, "qwen4") \
             and self.call_format == "function"
         guard_seen = set(guard.get("executed_signatures") or ())
         guard_retries = 0
@@ -7649,6 +7834,7 @@ class Service:
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
         plan_looped, plan_report, next_plan_check = False, None, LOOP_CHECK_EVERY   # opt-in: short planning loops
+        loop_wrapped, wrap_loop = False, False                                       # opt-in: recover_wrap close-on-repeat
         content_looped, content_report, next_content_check = False, None, LOOP_CHECK_EVERY  # opt-in: answer-side loop
         content_text = ""                               # tail of the answer text while content_loop_recovery is on
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
@@ -7888,7 +8074,12 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
                                     break
-                                if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
+                                allow_loop_check = (
+                                    (not recovery_count)
+                                    if self.reasoning_loop_recovery != "recover_wrap"
+                                    else (not loop_wrapped)
+                                )
+                                if (self.reasoning_loop_recovery and allow_loop_check and parser.state == "reasoning"
                                         and n >= next_loop_check and not parser.buf and not parser.pending
                                         and not detok.pending()):
                                     next_loop_check = n + LOOP_CHECK_EVERY
@@ -7897,9 +8088,15 @@ class Service:
                                         if self.reasoning_loop_recovery == "stop":
                                             looped = True        # #728: end the reply here, as for a repeated token
                                             break
-                                        if not emb:              # "recover": not for a request with pictures
-                                            recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
-                                            if recover_prompt is not None:
+                                        if not emb:              # "recover" / "recover_wrap": not for a request with pictures
+                                            if not recovery_count:
+                                                recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
+                                                if recover_prompt is not None:
+                                                    break
+                                            if self.reasoning_loop_recovery == "recover_wrap":
+                                                loop_wrapped = True
+                                                wrap = True
+                                                wrap_loop = True
                                                 break
                                 if (self.reasoning_plan_loop_recovery and not plan_looped
                                         and parser.state == "reasoning" and n >= next_plan_check
@@ -8014,6 +8211,9 @@ class Service:
                             if trace is not None:
                                 trace["reasoning_recoveries"] = recovery_count
                                 trace["reasoning_repeat_coverage"] = round(repeat_coverage, 3)
+                            if self.reasoning_loop_recovery == "recover_wrap":
+                                reasoning_text = ""
+                                next_loop_check = n + LOOP_CHECK_EVERY
                             print(f"[strata] repeated reasoning detected at {n} tokens "
                                   f"(coverage={repeat_coverage:.3f}); resuming the same output with the low-effort "
                                   "instruction (reasoning_loop_recovery)", flush=True)
@@ -8129,7 +8329,7 @@ class Service:
                         if wrap:
                             budget = st["thinking_budget"] = None
                             sampling, restore_sampling_pending = base_sampling, False
-                            wrap_text = PLANNING_WRAP_UP if wrap_plan else REASONING_WRAP_UP
+                            wrap_text = LOOP_WRAP_UP if wrap_loop else (PLANNING_WRAP_UP if wrap_plan else REASONING_WRAP_UP)
                             if self.call_format == "inkling":
                                 # #273: Inkling 2's thinking is a block of its own.  End it as the model does and open
                                 # the next one, whose kind (text, or a call's tool name) the model writes; a forced
@@ -8148,7 +8348,11 @@ class Service:
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
                         if wrap:
-                            if wrap_plan:
+                            if wrap_loop:
+                                print(f"[strata] repeated reasoning detected at {n} tokens (coverage={repeat_coverage:.3f}); "
+                                      "closing the thinking and requesting the final answer (recover_wrap)", flush=True)
+                                wrap_loop = False
+                            elif wrap_plan:
                                 cues, tokens, coverage = plan_report or (0, 0, 0.0)
                                 print(f"[strata] planning loop detected at {n} tokens ({cues} planning phrases, "
                                       f"{tokens} tokens, repeated coverage={coverage:.3f}): closing the thinking "
@@ -8167,6 +8371,8 @@ class Service:
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
                             break
+                        wrap = False
+                        wrap_plan = False
                         prompt = prompt + seg + extra
                     if cancel.is_set():
                         finish = "cancel"
@@ -8260,8 +8466,15 @@ class Service:
                             if hit_msg and pcie_share:
                                 hit_msg += f" (+{pcie_share*100:.1f}% of the routed experts over PCIe)"
                             rate_txt = f"{rate:.1f} tok/s" if rate is not None else "no speed"
+                            p_reused = last.get("reused")
+                            p_read = last.get("prompt_read")
+                            p_ms = last.get("prompt_ms")
+                            pf_msg = ""
+                            if p_ms is not None and p_reused is not None:
+                                r_cnt = p_read if p_read is not None else max(0, seen - int(p_reused))
+                                pf_msg = f", prompt {seen} (reused {int(p_reused)}, read {int(r_cnt)}) in {float(p_ms):.0f} ms"
                             print(f"[strata] done: {n} tokens in {el:.0f} s ({rate_txt}) "
-                                  f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
+                                  f"({finish}, cancel={cancel.is_set()}){hit_msg}{pf_msg}", flush=True)
                             if finish == "length" and parser.state in ("reasoning", "rcall") and by_context:
                                 print(f"[strata] the reply reached the end of the context while still thinking, so it "
                                       f"has no answer: only {max_new} tokens were left of the {ctx}. A larger "
@@ -10968,14 +11181,13 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
     budget = cfg.get("reasoning_budget_tokens")        # #123: a default thinking budget for every request
     if budget is not None:
         budget_tokens(budget)
-    loops = cfg.get("reasoning_loop_recovery", False)  # #728: false (default) | "stop" | "recover" (true)
+    loops = cfg.get("reasoning_loop_recovery", False)  # #728: false (default) | "stop" | "recover" (true) | "recover_wrap"
     if loops is True:
         loops = "recover"
-    if loops is not False and loops not in ("stop", "recover"):
-        raise ValueError(f"\"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", not {loops!r}")
+    if loops is not False and loops not in ("stop", "recover", "recover_wrap"):
+        raise ValueError(f"\"reasoning_loop_recovery\" must be false, \"stop\", \"recover\" or \"recover_wrap\", not {loops!r}")
     plan_loops = flag("reasoning_plan_loop_recovery")   # opt-in: short planning loops are wrapped up to ask for action
     content_loops = flag("content_loop_recovery")       # opt-in: an answer that repeats a planning loop is stopped early
-    tool_loop_guard = flag("tool_loop_guard")           # opt-in: suppress/retry repeated identical tool calls
     try:
         timeout = float(cfg.get("before_load_timeout_s") or BEFORE_LOAD_TIMEOUT_S)
     except (TypeError, ValueError):
@@ -11006,7 +11218,6 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "reasoning_loop_recovery": loops,
         "reasoning_plan_loop_recovery": plan_loops,
         "content_loop_recovery": content_loops,
-        "tool_loop_guard": tool_loop_guard,
         "idle_unload_s": over["idle_unload_s"] if "idle_unload_s" in over else
         number("idle_unload_s", float, "a number of seconds"),
         "min_free_vram_mib": over["min_free_vram_mib"] if "min_free_vram_mib" in over else
@@ -11061,7 +11272,11 @@ def start_model(cfg: dict, tok, lazy: bool = False):
         print(f"[strata] sampling defaults from the config: {pretty}", flush=True)
     for line in card_roles_lines(cfg):             # the card roles: said first; every card Off stops here, before anything touches a card
         print(line, flush=True)
-    if cfg.get("vision"):
+    inproc_vcfg = None
+    if isinstance(cfg.get("vision"), dict) and cfg["vision"].get("in_process") is True and poly_engine(cfg):
+        inproc_vcfg = dict(cfg["vision"])
+        print("[strata] images: using in-process streamed GPU vision inside strata-poly (0 MiB extra resident VRAM)", flush=True)
+    elif cfg.get("vision"):
         elastic = cfg["vision"].get("elastic") is True
         print("the vision encoder starts with the first picture (elastic) ..." if elastic else
               "loading the vision encoder ..." if not lazy else
@@ -11149,6 +11364,8 @@ def start_model(cfg: dict, tok, lazy: bool = False):
                              linux_desktop()) if not groups and not split else None
     if note:                                        # #560 #516: before --open starts a browser on that card
         print(note, flush=True)
+    if inproc_vcfg is not None:
+        vision = InProcessVision(engine, inproc_vcfg)
     return engine, vision, sampling_defaults, effort_end, groups
 
 
@@ -11711,11 +11928,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if budget:
             print(f"[strata] thinking budget: {budget} tokens (reasoning_budget_tokens; a request can set its own)",
                   flush=True)
-    recovery = cfg.get("reasoning_loop_recovery", False)   # #728: false (default) | "stop" | "recover" (true)
+    recovery = cfg.get("reasoning_loop_recovery", False)   # #728: false (default) | "stop" | "recover" (true) | "recover_wrap"
     if recovery is True:
         recovery = "recover"
-    if recovery is not False and recovery not in ("stop", "recover"):
-        raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", "
+    if recovery is not False and recovery not in ("stop", "recover", "recover_wrap"):
+        raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\", \"recover\" or \"recover_wrap\", "
                          f"not {recovery!r}")
     svc.reasoning_loop_recovery = recovery
     plan_loops = cfg.get("reasoning_plan_loop_recovery", False)   # opt-in: short planning loops are wrapped up to ask for action
@@ -11729,10 +11946,6 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if not isinstance(content_loops, bool):
         raise SystemExit(f"[strata] config \"content_loop_recovery\" must be true or false, not {content_loops!r}")
     svc.content_loop_recovery = content_loops
-    tool_loop_guard = cfg.get("tool_loop_guard", False)  # opt-in: suppress/retry repeated identical tool calls
-    if not isinstance(tool_loop_guard, bool):
-        raise SystemExit(f"[strata] config \"tool_loop_guard\" must be true or false, not {tool_loop_guard!r}")
-    svc.tool_loop_guard = tool_loop_guard
     if content_loops:
         print("[strata] content-loop guard: on (an answer that only repeats a plan is stopped early; "
               "content_loop_recovery)", flush=True)

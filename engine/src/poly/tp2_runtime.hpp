@@ -193,7 +193,39 @@ struct Tp2Runtime {
     uint32_t dec_step_seq = 0;
     uint32_t pf_seq = 0;
     bool wire_f32_exact = false;   // env STRATA_TP2_AR_F32=1
+    bool pf_ar_f32 = false;        // env STRATA_TP2_PF_AR_F32=1 (prefill-only FP32 AR/RS, keeps decode FP16 + HC_SPLIT)
     bool initialized = false;
+    // VENUS_P2_NVLINK_PROXY_RELAY: Rank 0 (PCIe x16) -> Rank 1 (PCIe x4) NVLink P2P relay for cold expert staging
+    static constexpr size_t kRelayChunkBytes = size_t(4) << 20;
+    int pf_relay_pct = 0;
+    uint8_t* relay_buf[2] = {nullptr, nullptr};
+    cudaStream_t relay_h2d_st = nullptr;
+    cudaStream_t relay_p2p_st = nullptr;
+    cudaEvent_t relay_h2d_done[2] = {nullptr, nullptr};
+    cudaEvent_t relay_p2p_done[2] = {nullptr, nullptr};
+    cudaEvent_t relay_r1_start = nullptr;
+    cudaEvent_t relay_r0_done = nullptr;
+    bool pf_relay_active() const { return initialized && pf_relay_pct > 0 && relay_buf[0] != nullptr && relay_buf[1] != nullptr; }
+    // VENUS_P3_HRES_RELAY: separate low-priority NVLink proxy relay for Rank 1 (x4) residual H2D
+    int pf_hres_relay_pct = 0;
+    uint8_t* hres_relay_buf[2] = {nullptr, nullptr};
+    cudaStream_t hres_h2d_st = nullptr;
+    cudaStream_t hres_p2p_st = nullptr;
+    cudaEvent_t hres_h2d_done[2] = {nullptr, nullptr};
+    cudaEvent_t hres_p2p_done[2] = {nullptr, nullptr};
+    cudaEvent_t hres_r1_start[2] = {nullptr, nullptr};
+    cudaEvent_t hres_r0_done[2] = {nullptr, nullptr};
+    bool pf_hres_relay_active() const { return initialized && pf_hres_relay_pct > 0 && hres_relay_buf[0] != nullptr && hres_relay_buf[1] != nullptr; }
+    // VENUS_P5_HRES_D2H_RELAY: Rank 1 (x4) -> NVLink P2P -> Rank 0 (x16) D2H relay for residual writeback
+    int pf_hres_d2h_relay_pct = 0;
+    uint8_t* hres_d2h_buf[2] = {nullptr, nullptr};
+    cudaStream_t hres_d2h_p2p_st = nullptr;
+    cudaStream_t hres_d2h_st = nullptr;
+    cudaEvent_t hres_d2h_p2p_done[2] = {nullptr, nullptr};
+    cudaEvent_t hres_d2h_done[2] = {nullptr, nullptr};
+    cudaEvent_t hres_d2h_r1_start[2] = {nullptr, nullptr};
+    cudaEvent_t hres_d2h_r0_done[2] = {nullptr, nullptr};
+    bool pf_hres_d2h_relay_active() const { return initialized && pf_hres_d2h_relay_pct > 0 && hres_d2h_buf[0] != nullptr && hres_d2h_buf[1] != nullptr; }
 
     void init(int dev0, int dev1, int max_dec_tokens, int max_pf_tokens, int hidden,
               int n_q_head = 16, int n_kv_head = 2, int n_gdn_k = 16, int n_gdn_v = 32,
@@ -263,6 +295,12 @@ struct Tp2Runtime {
     // Vocab-Parallel LM Head Local Argmax (raw logit, exact global token id)
     void vocab_argmax(int rank, const float* logits, int T, float* best_v, int* best_i, cudaStream_t st) const;
     void vocab_argmax_likeliest(int rank, const float* logits, int T, void* out_likeliest, cudaStream_t st) const;
+
+    // VENUS_P2_NVLINK_PROXY_RELAY: Transfer pinned host bytes to Rank 1 VRAM via Rank 0 PCIe x16 + NVLink P2P
+    bool pf_relay_h2d_to_rank1(const void* h_src, void* d1_dst, size_t n_bytes, cudaStream_t r1_stream) const;
+    bool pf_hres_relay_h2d_to_rank1(const void* h_src, void* d1_dst, size_t n_bytes, cudaStream_t r1_stream, int slot = 0) const;
+    bool pf_hres_relay_d2h_from_rank1(const void* d1_src, void* h_dst, size_t n_bytes, cudaStream_t r1_stream, int slot = 0) const;
+    void pf_relay_sync() const;
 
     uint32_t check_errors() const;
 };

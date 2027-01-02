@@ -15,11 +15,10 @@
 #pragma once
 
 #include "cpu_experts.hpp"
-#include "strata/kernels/gpu_sample_sm75.hpp"
-// SHALE_V08_TP2_PHASE1B
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
 #include "tp2_runtime.hpp"
 #endif
+#include "strata/kernels/gpu_sample_sm75.hpp"
 #include "strata/kernels/lmhead_prune_sm75.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
@@ -38,7 +37,6 @@
 #include <string>
 #include <thread>
 #include <utility>
-#include <unordered_map>
 #include <vector>
 
 namespace strata {
@@ -118,6 +116,7 @@ struct Options {
                                   ///< is none, their pages in the file locked (Linux: up to ulimit -l)
     bool cold_lut = false;        ///< repack RAM-resident cold experts to T-MAC bit-plane LUT format (--cold-lut)
     bool cold_q2_lut = false;     ///< quantize and repack RAM-resident cold experts to 2-bit T-MAC LUT (--cold-q2-lut)
+    bool cold_q3_lut = false;     ///< SHALE_Q38_WAVE68A_Q3LUT_HOTCAP: quantize and repack RAM-resident cold experts to 3-bit T-MAC LUT (--cold-q3-lut)
     bool stay_near = true;       ///< with several NUMA nodes, keep the CPU threads on the one that holds the experts
     bool graphs = true;           ///< a token's fixed launches are recorded once, a CUDA graph a layer, and replayed
     bool kv_grow = true;          ///< the attention caches get VRAM as the sequence grows, where the card can map it
@@ -167,10 +166,10 @@ struct Options {
                                   ///< before it picks its experts; their weights stay the router's own
                                   ///< (--cache-bias, qwen35moe and inkling2_loop, route_cached()); 0: the router's own
                                   ///< picks
+    int tp = 1;                   ///< Wave 70B: tensor parallel degree (1 or 2 over NVLink)
     int expert_gpu = -1;          ///< Inkling 2: a second CUDA device (this process's number) for the routed experts
                                   ///< the first card has no room for (--expert-gpu, expert_card.hpp); -1: none
     int expert_gpu_reserve_mib = -1;   ///< VRAM that card keeps free beside them (--expert-gpu-reserve-mib); -1: 512
-    int tp = 1;                   ///< Shale v0.8 tensor parallelism: 1 (default) or 2 (2x NVLink TP=2)
     std::string layer_split;      ///< the layers across the CUDA devices this process sees, in their order: "auto"
                                   ///< (by each card's free VRAM) or the first layer of each later card ("20,30");
                                   ///< empty, or one device: the current card alone
@@ -207,6 +206,7 @@ struct Layer {
     const uint8_t* exp_gate = nullptr;  ///< n_expert experts back to back, in the mapped file
     const uint8_t* exp_up = nullptr;
     const uint8_t* exp_down = nullptr;
+    std::vector<uint8_t> tp2_down_buf; ///< Wave 70B TP=2 column-sliced down_exps buffer
     uint32_t gu_type = 0, d_type = 0;
     size_t gu_bytes = 0, d_bytes = 0;  ///< one expert's gate (or up), and its down
     size_t gu_stride = 0;              ///< from an expert's gate to the next one's: twice gu_bytes in a file that
@@ -224,6 +224,8 @@ struct Layer {
     Dev s_gate, s_up, s_down;
     std::vector<float> h_s_gate, h_s_up, h_s_down;
     std::vector<uint8_t*> slot;        ///< per expert: gate | up | down in VRAM, or null
+    std::vector<uint8_t*> warm_slot;   ///< SHALE_Q38_WAVE5_CPU_VRAM: Tier-1 compressed VRAM slot (Q2_K/Q2_0 or Q2_K/Q4_0), or null
+    uint8_t* warm_base = nullptr;      ///< SHALE_Q38_WAVE6_DUAL_PF: base pointer of this layer's contiguous warm slots in warm_vram_
     size_t slot_bytes = 0;             ///< from a slot of the layer to the one behind it: whole blocks of both types
     std::vector<int32_t> ahead;        ///< experts a full prompt batch stages before it routes
     int trade = -1;                    ///< layers with the same number can take each other's slots: same size
@@ -231,13 +233,13 @@ struct Layer {
                                        ///< 0 no (the architecture routes this layer on the host), -1 not tried
     bool gu_soa = false;               ///< Shale v0.3: cached gate|up slots are in Tile-Local SoA (0 B padding)
     bool d_soa = false;                ///< Shale v0.3: cached down slots are in Tile-Local SoA (0 B padding)
-    std::vector<uint8_t> tp2_down_buf; ///< Shale v0.8 TP=2: column-sliced down_exps staging buffer
     // What a call of a few tokens hands the card, recorded (Engine::run()): by the call's tokens, and the head
     // also by Engine::head_key()
     std::vector<void*> heads;          ///< up to the router
     std::vector<void*> shared;         ///< the shared expert
     std::vector<void*> tail;           ///< after the experts
     std::vector<void*> card_moe;       ///< the routed experts, routed on the card (moe_card())
+    std::vector<void*> w70f_moe;       ///< Wave 70F: 0-sync GPU MoE per-layer graphs
     /// the head of step()'s rows in one call (Engine::batch_heads()): by the rows, their sequences and head keys
     std::map<std::vector<int>, void*> rows_heads;
     /// the tail of step()'s rows in one call, where it reads them too (Engine::tail_by_rows()): by the rows, their
@@ -254,7 +256,12 @@ struct Stats {
     int64_t deferred_experts = 0;  ///< CPU-missed experts deferred to the next MoE step by Options::defer_rank
     int64_t ahead_sent = 0, ahead_used = 0;   ///< experts uploaded ahead of their layer (vram_ahead()), and run so
     int64_t tmac_cpu_experts = 0;  ///< CPU experts computed through T-MAC bit-plane LUT kernels
-    double cpu_ms = 0, route_wait_ms = 0;
+    double cpu_ms = 0, route_wait_ms = 0, defer_wait_ms = 0; /* SHALE_Q38_WAVE43_WARM_SWAP */
+    int64_t imm_steal_experts = 0, imm_steal_slots = 0; /* SHALE_Q38_WAVE65_DUALPIPE_STEAL */
+    int64_t tree_rounds = 0, tree_hits = 0; /* SHALE_Q38_WAVE69C_TREE_VERIFY */
+    /* SHALE_Q38_WAVE68I_PROF: env-gated STRATA_W68_PROF=1 decode breakdown */
+    int64_t prof_rounds = 0, prof_sum_n = 0, prof_imm_n = 0, prof_warm_chunks = 0, prof_hot_chunks = 0;
+    double prof_up_ms = 0, prof_prep_ms = 0, prof_launch_ms = 0, prof_imm_ms = 0, prof_tail_ms = 0;
 };
 
 /// The most likely token of n logits: the first of the largest.
@@ -315,10 +322,6 @@ public:
     /// The real token id of a compact draft-head index (unchanged without a map).
     int32_t draft_real_id(int32_t i) const {
         return draft_ids_.empty() || i < 0 || i >= (int32_t) draft_ids_.size() ? i : draft_ids_[(size_t) i];
-    }
-    /* SHALE_V082_TP2_MAX_SPEED: full 80K draft-head index -> real vocab id for TP=2 Rank-0 T>0 spec_reject */
-    int32_t draft_real_id_full(int32_t i) const {
-        return draft_ids_full_.empty() || i < 0 || i >= (int32_t) draft_ids_full_.size() ? i : draft_ids_full_[(size_t) i];
     }
     int n_embd() const { return n_embd_; }
     int max_context() const { return opt_.max_context; }
@@ -390,11 +393,7 @@ public:
               const std::function<bool(int, int)>* turn = nullptr, const CoRead* co = nullptr, int n_co = 0);
     /// The prompt's reads are done: the expert cache takes back what Options::stage_read_mib lent the staging
     /// buffer.  window() and step() do it too, if the caller has not.
-    void end_read() {
-        if (stage_lent_ || stage_cut_ > 0) narrow_stage();
-        if (carry_lent_ || carry_cut_ > 0) carry_give();
-        if (prompt_lends_) lend_prompt();
-    }
+    void end_read(); /* SHALE_Q38_WAVE35_PREFILL_STAYBF16: single-sync coalesced grow_cache */
 
     /// Whether the architecture reads pictures.
     virtual bool sees() const { return false; }
@@ -402,6 +401,18 @@ public:
     /// in one from the picture and not from its token, so their rows must stay where they are while tokens are
     /// read.  A sequence that is come back to must get the pictures it was read with.
     void images(const Image* im, int n);
+
+    /// Route C (C1+C2): Idle prompt-buffer GPU arena borrowed between requests for zero-VRAM in-process vision.
+    struct VisionArena {
+        void* base = nullptr;
+        size_t bytes = 0;
+        void* blas = nullptr;
+        int device = 0;
+        bool took_prompt = false;
+    };
+    int device_id() const { return device_; }
+    VisionArena acquire_vision_arena();
+    void release_vision_arena(const VisionArena& arena, bool keep_mapped = true);
     /// Of m rows from row `at`, how many the next eval() takes.  An architecture whose pictures' rows see each
     /// other takes a picture in a call of its own, which can be more than m.
     virtual int64_t whole(int64_t at, int64_t m) const { (void) at; return m; }
@@ -430,6 +441,8 @@ public:
     virtual bool output_is_sliced_at_runtime() const {
         return has_dflash2() || (draft_ && opt_.window > 1 && !draft_head_.p && draft_rows() < n_vocab_);
     }
+    /* SHALE_Q38_WAVE24_DFLASH2_IMMA: notify architecture after output_.p is repacked in-place to Tile32/Q8 SoA */
+    virtual void on_output_soa_repacked(int mode) { (void) mode; }
     /// The same for the next eval() of one token with its logits, or the next window(): picked(i) is row i's most
     /// likely token, and logits() / logits_of() are not copied to the host (Inkling 2's 201,024 scores are 0.8 MB to
     /// copy and to search a token).  On a layer split the last card picks: it has the logits.
@@ -445,21 +458,26 @@ public:
     const kernels::DraftDistSlot* draft_slots() const {
         return next_ ? next_->draft_slots() : (gpu_sample_.ready ? gpu_sample_.d_draft_slots : nullptr);
     }
-    struct BlockDraftSpec {
-        float   temperature = 0.0f;
-        float   top_p       = 1.0f;
-        float   min_p       = 0.0f;
-        int32_t top_k       = 0;
-        float   u[8]        = {};
+    struct BlockDraftSpec { /* SHALE_Q38_WAVE41_T07_TURBO */
+        float   temperature     = 0.0f;
+        float   top_p           = 1.0f;
+        float   min_p           = 0.0f;
+        int32_t top_k           = 0;
+        float   u[8]            = {};
+        float   penalty_repeat  = 1.0f;
+        float   penalty_freq    = 0.0f;
+        float   penalty_present = 0.0f;
+        const int32_t* pen_ids  = nullptr;
+        const int32_t* pen_cnt  = nullptr;
+        int32_t n_pen           = 0;
+        int32_t prob_mode       = 0;
+        int32_t win_drop[8]     = {-1, -1, -1, -1, -1, -1, -1, -1};
     };
     void set_draft_spec(const kernels::DraftSpecParams& p) {
         if (next_) {
             next_->set_draft_spec(p);
         } else if (gpu_sample_.ready && gpu_sample_.h_draft_spec) {
             *gpu_sample_.h_draft_spec = p;
-        }
-        if (tp2_master() && tp_peer_->gpu_sample_.ready && tp_peer_->gpu_sample_.h_draft_spec) {
-            *tp_peer_->gpu_sample_.h_draft_spec = p;
         }
     }
     void set_block_draft_spec(const BlockDraftSpec& p) {
@@ -477,12 +495,6 @@ public:
                 *gpu_sample_.h_draft_spec = kernels::DraftSpecParams{};
             }
             block_draft_spec_ = BlockDraftSpec{};
-        }
-        if (tp2_master()) {
-            if (tp_peer_->gpu_sample_.ready && tp_peer_->gpu_sample_.h_draft_spec) {
-                *tp_peer_->gpu_sample_.h_draft_spec = kernels::DraftSpecParams{};
-            }
-            tp_peer_->block_draft_spec_ = BlockDraftSpec{};
         }
     }
     void eval_sample(const kernels::GpuSampleParams& params) {
@@ -506,6 +518,13 @@ public:
         return gpu_sample_.h_sampled[i];
     }
     void keep(int n);
+    /* SHALE_Q38_WAVE69C_TREE_VERIFY: lossless 1-ply fanout tree hooks */
+    virtual bool tree_verify_supported() const { return false; }
+    virtual int block_alt_tokens(int32_t* toks, float* probs, float* top1_prob, int max_n) const {
+        (void) toks; (void) probs; (void) top1_prob; (void) max_n; return 0;
+    }
+    void set_tree_fanout(int fs) { tree_fs_ = fs; if (tp2_master()) tp_peer_->tree_fs_ = fs; }
+    void keep_tree_branch(int leaf_row, int32_t leaf_tok);
 
     /// Some files carry a block that guesses ahead: one layer that takes a token and the model's output for the
     /// token before it, and gives what the model would likely say after the token.  drafts(): it is there and runs.
@@ -527,6 +546,9 @@ public:
     virtual int draft_block_cap() const { return opt_.window; }
     bool fused_draft_ready() const { return fused_draft_ready_; }
     void clear_fused_draft() { fused_draft_ready_ = false; }
+    /* SHALE_Q38_WAVE29A_GREENCTX_ASYNC: non-blocking async block draft prefetch for both T==0 and T>0 */
+    virtual bool prefetch_draft_async(int32_t token) { (void) token; return false; }
+    virtual void cancel_async_draft() {}
     int block_drafts() const { return block_n_; }
     int32_t block_token(int i) const { return h_block_[i].token; }
     float block_prob(int i) const { return h_block_[i].prob; }
@@ -544,8 +566,8 @@ public:
     // A sequence's state, to leave the sequence and come back to it.  The recurrent layers have a state that
     // every token changes.  Each token also leaves a row in the attention caches, which stays as it was written.
     // On several cards: the first card's part, then the next one's.
-    size_t state_bytes() const { /* SHALE_V08_TP2_PHASE3_STEP2C */  const size_t _sb_base = card_state_bytes() + (next_ ? next_->state_bytes() : 0); return _sb_base + (tp2_master() ? tp_peer_->card_state_bytes() : 0); }
-    size_t row_bytes() const { /* SHALE_V08_TP2_PHASE3_STEP2C */  const size_t _rb_base = card_row_bytes() + (next_ ? next_->row_bytes() : 0); return _rb_base + (tp2_master() ? tp_peer_->card_row_bytes() : 0); }
+    size_t state_bytes() const { const size_t b = card_state_bytes() + (next_ ? next_->state_bytes() : 0); return b + (tp2_master() ? tp_peer_->card_state_bytes() : 0); }
+    size_t row_bytes() const { const size_t b = card_row_bytes() + (next_ ? next_->row_bytes() : 0); return b + (tp2_master() ? tp_peer_->card_row_bytes() : 0); }
     /// The bytes of the mapped files that the cards' expert caches hold, on every card.
     size_t cached_file_bytes() const;
     size_t covering(int pct) const;
@@ -575,6 +597,7 @@ public:
     double cold_lut_orig_gib() const { return double(cold_lut_orig_bytes_) / double(1ull << 30); }
     double cold_lut_repack_s() const { return cold_lut_repack_s_; }
     bool cold_lut_q2() const { return opt_.cold_q2_lut; }
+    bool cold_lut_q3() const { return opt_.cold_q3_lut || cold_lut_q3_env_; } /* SHALE_Q38_WAVE68A_Q3LUT_HOTCAP */
     int total_experts() const { return n_moe_ * n_expert_ + (next_ ? next_->total_experts() : 0); }
     double cached_gib() const { return double(exp_at_) / double(1ull << 30) + (next_ ? next_->cached_gib() : 0); }
     /// The cache as load() filled it, which is as large as resize_cache() makes it again.
@@ -656,6 +679,10 @@ protected:
     virtual void on_keep_replay(bool active) { (void) active; }
     virtual bool gdn_pingpong_enabled() const { return false; }
     virtual bool on_keep_fast(int n, int win) { (void) n; (void) win; return false; }
+    virtual bool on_keep_tree_branch(int leaf_row, int32_t leaf_tok, int win) {
+        (void) leaf_row; (void) leaf_tok; (void) win; return false;
+    }
+    int tree_fs_ = 0; /* SHALE_Q38_WAVE69C_TREE_VERIFY: >0 => rows [tree_fs_..n-1] are 1-ply children of row 0 */
     virtual bool keep_bank_copy(void** dst_dev, const void** src_host) const {
         (void) dst_dev; (void) src_host; return false;
     }
@@ -745,6 +772,10 @@ protected:
     virtual int current_pass() const { return 0; }
     /// Merge deferred CPU expert output `def` (n * n_embd floats, pinned) from (prev_il, prev_pass) at cur_il.
     virtual void apply_deferred(int prev_il, int prev_pass, int cur_il, const float* def, int n);
+    /* SHALE_Q38_WAVE38B_DECODE_FUSE: pending host-pinned deferred CPU sum to fuse into Qwen4 q4_gr_write_2src */
+    const float* deferred_fo_add_ = nullptr;
+    int deferred_fo_add_n_ = 0;
+    void flush_deferred_fo_add();
 #if !defined(STRATA_GPU_METAL)
     /// Doorbell merge at cur_il: waits for previous deferred share (seq[2]) and current immediate share (seq[1]),
     /// merges both, and advances seq[2] = seq[3], seq[3] = 0, seq[1] = 0.
@@ -753,6 +784,8 @@ protected:
     /// Whether read() may take a prompt's calls through a layer together before the next layer.  Not where a call's
     /// layers keep rows of their own between them, or do not run in order.
     virtual bool reads_by_layer() const { return true; }
+    /* SHALE_Q38_WAVE12_3K: whether architecture supports native BF16-resident r_ inside layer-major read() */
+    virtual bool supports_bf16_res() const { return false; }
     /// Where the staging buffer cannot be lent (ROCm on Linux), whether load() may size it to what the filled cache
     /// leaves out of a layer (trim_stage()) in place of a whole layer.
     virtual bool trims_stage() const { return false; }
@@ -824,6 +857,15 @@ protected:
     const float* moe_left_scale_ = nullptr;
     bool moe_batch_gate_fuse_ = false;
     const float* moe_shared_gate_ = nullptr;
+    /* SHALE_Q38_WAVE15_QSA48_MOEFUSE: allow Qwen4::layer_tail() to fuse moe_sum_v4 directly into 2in BF16 residual write */
+    virtual bool moe_rows_defer_sum(int n) const { (void) n; return false; }
+    /* SHALE_Q38_WAVE18_512K_FLAT: layer-major read() hooks for single-layer full-context rk4v4 VRAM KV staging */
+    virtual void on_read_layer_begin(int il, int64_t pos0, int all_tokens) { (void) il; (void) pos0; (void) all_tokens; }
+    virtual void on_read_layer_end(int il, int64_t pos0, int all_tokens) { (void) il; (void) pos0; (void) all_tokens; }
+    bool moe_rows_sum_deferred_ = false;
+    bool moe_rows_dx_f16_ = false;
+    const float* moe_rows_dw_ = nullptr;
+    const float* moe_rows_sh_gate_ = nullptr;
     /// False: nothing on the host reads this call's router scores and experts' input (h_rl_, h_x_), so moe_router()
     /// leaves them on the card.
     virtual bool router_rows_to_host(int n) const {
@@ -885,6 +927,13 @@ protected:
     }
     /// True: record/replay whole-pass graphs only; skip per-layer micro-graphs when a pass cannot be recorded whole.
     virtual bool whole_graphs_only() const { return false; }
+    /* SHALE_Q38_WAVE68J_FUSED_GRAPHS: per-layer head+route graph hooks with cross-layer deferred residual write */
+    virtual bool head_graph_ok(int il, int n) const { return layers_[(size_t) il].fixed && n > 0; }
+    virtual bool head_graph_fuses_route() const { return false; }
+    virtual bool defer_tail_skip_graph(int il, int n) const { (void) il; (void) n; return false; }
+    virtual bool save_head_graph_state() const { return false; }
+    virtual void on_head_graph_replay(int il, int n) { (void) il; (void) n; }
+    virtual void on_head_graph_record_fail(int il, int n, bool saved) { (void) il; (void) n; (void) saved; }
     /// Opt-in/default sm_75 decode acceleration (STRATA_DECODE_GRAPH_SM75=1/0; defaults to 1 on sm_75).
     bool decode_graph_sm75() const;
     /// True: a call's whole pass is recorded with programmatic dependent launches (pdl.hpp, pdl_scope()): a kernel
@@ -935,10 +984,8 @@ protected:
     /// Whether layer il is this engine's: one of [lo_, hi_), or the draft block on the card that ends the model.
     bool runs(int il) const { return il >= lo_ && (il < hi_ || hi_ == n_layer_); }
     size_t card_state_bytes() const { return state_n_ * sizeof(float) + extra_bytes(); }
-public:
     /// Every expert of this engine's layers is in its cache.
     bool all_cached() const { return cached_ == n_moe_ * n_expert_; }
-protected:
     /// Whether card-side MoE routing/execution buffers (d_slots_, no --expert-gpu) are allocated.
     bool card_slots_ready() const {
 #if !defined(STRATA_GPU_METAL)
@@ -967,6 +1014,50 @@ protected:
                float (*fix)(float) = nullptr);
     Dev upload_as(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
                   float (*fix)(float));
+    // SHALE_V07_WAVE1_GR_Q8_SOA: Two-pass dense_-arena-safe BF16 -> Dual-Plane Q8_0 SoA (type=8, soa=2) uploader
+    Dev upload_bf16_as_q8_soa(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out);
+    // VENUS_P3_IQ4NL_Q8: Bit-exact lossless IQ4_NL (type=20) -> Q8_0 (type=8) load-time expansion
+    Dev upload_iq4nl_as_q8(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out);
+    /* SHALE_Q38_WAVE13_Q2SOA_3K: Zero-extra-VRAM load-time row-concat uploader for fusing separate GDN wqkv + wz -> wqkv_gate */
+    Dev upload_concat(const TensorInfo* t1, const TensorInfo* t2, const std::string& name,
+                      int64_t n_in, int64_t n_out1, int64_t n_out2);
+    Dev upload_rows_sliced(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t full_out,
+                           const std::vector<std::pair<int64_t, int64_t>>& ranges, Want want);
+    Dev upload_rows_sliced_concat(const TensorInfo* t1, int64_t full_out1,
+                                  const std::vector<std::pair<int64_t, int64_t>>& r1,
+                                  const TensorInfo* t2, int64_t full_out2,
+                                  const std::vector<std::pair<int64_t, int64_t>>& r2,
+                                  const std::string& name, int64_t n_in);
+    Dev upload_cols_sliced(const TensorInfo* t, const std::string& name, int64_t full_in, int64_t n_out,
+                           const std::vector<std::pair<int64_t, int64_t>>& ranges, Want want);
+    virtual int tp2_full_n_head() const { return 16; }
+    virtual int tp2_full_n_kv() const { return 2; }
+    virtual int tp2_full_k_heads() const { return 16; }
+    virtual int tp2_full_v_heads() const { return 32; }
+    bool tp2() const { return tp_size_ == 2; }
+    bool tp2_master() const { return tp_size_ == 2 && tp_rank_ == 0 && tp_peer_ != nullptr; }
+    int tp2_hc_split0(int m) const {
+        static const int pct = [] {
+            const char* v = std::getenv("STRATA_TP2_HC_SPLIT0_PCT");
+            int p = (v && v[0] != '\0') ? std::atoi(v) : 50;
+            if (p < 25) p = 25;
+            if (p > 85) p = 85;
+            return p;
+        }();
+        if (pct == 50) return m >> 1;
+        int s0 = ((m * pct) / 100) & ~15;
+        if (s0 < 16) s0 = 16;
+        if (s0 > m - 16) s0 = m - 16;
+        return s0;
+    }
+    void tp2_allreduce(void* buf, int n_rows, int cols, bool is_f16, uint32_t dec_call_id);
+    void tp2_prefill_rs_half(void* buf, int n_rows, int cols, bool is_f16, int split0 = -1);
+    void tp2_prefill_ag_half_f32(float* buf, int n_rows, int cols, void* out_f16 = nullptr, bool skip_f32_out = false, int split0 = -1);
+    void tp2_allreduce_moe_persistent(float* fo, const float* sg, const void* d_buf, int n_embd, int n_rows,
+                                      bool det_int32, uint32_t dec_call_id);
+    void tp2_allreduce_moe_combine(float* fo, const float* sg, const float* d_buf, const float* d_wts,
+                                   const float* d_scale, const int32_t* d_ids, int n_embd, int n_used,
+                                   int n_rows, uint32_t dec_call_id);
     float global_scale(const TensorInfo& t) const;
     const TensorInfo* tensor(int il, const char* name) const;
     const Shards& home(const TensorInfo& t) const;
@@ -1111,10 +1202,16 @@ protected:
     void* record_step(const std::function<void()>& work);
     void trim_step_graphs(size_t keep, bool all);
     void moe_rows(Layer& L, int il, int n);
-    void stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone = false, size_t at = 0);
+    /* SHALE_Q38_WAVE7_FIX_MIN_N: allow_pf_q2 parameter gates Q2_0 staging to long prompts */
+    void stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone = false, size_t at = 0, bool allow_pf_q2 = true);
     void stage_rest(const Layer& L, const int32_t* experts, const std::vector<int>& which, int m, void* stream,
                     bool alone, size_t at = 0);
     bool ring_plan(int* half);
+    /* SHALE_Q38_WAVE11A_PINGPONG_Q5TC: Cross-layer 2-slot ping-pong prefetch into ring half during reads_by_layer() */
+    void prefetch_layer_ring(int target_il, unsigned slot);
+    /* SHALE_Q38_WAVE11B_ROCKET: Paced slice-by-slice cross-layer ping-pong so up_ never starves rs_ fetch()! */
+    void paced_prefetch_init(int target_il, unsigned slot, int n_slices);
+    void paced_prefetch_step(int slices_to_send, void* wait_rs_ev, bool flush_all = false);
     // The pinned mirror (build_mirror()): the routed experts the card does not hold, in pinned host memory in a
     // card slot's layout.
     void build_mirror();
@@ -1198,6 +1295,8 @@ protected:
     /// The buffers only a prompt's calls use (alloc()): mapped apart, and the expert cache's between prompts.
     Mapped prompt_map_;
     size_t prompt_bytes_ = 0;
+    void* prompt_arena_base_ = nullptr;
+    size_t prompt_arena_bytes_ = 0;
     bool prompt_lends_ = false, prompt_lent_ = false;
     /// The prompt products' work memory (Mmq::give()) where the prompt's buffers are lent: lent with them, and
     /// from the start (alloc()).
@@ -1262,71 +1361,6 @@ protected:
     int end_ = -1;                        ///< what open() asked for hi_; -1: the model's end
     bool split_ = false;                  ///< one of several engines: a call sets its card first
     std::unique_ptr<Engine> next_;
-    // Shale v0.8 TP=2 state (inactive when tp_size_ == 1)
-    int tp_size_ = 1;
-    int tp_rank_ = 0;
-    int full_n_ff_exp_ = 0;
-    int full_n_ff_shexp_ = 0;
-    int full_n_vocab_ = 0;
-    int tp_vocab_lo_ = 0;
-    int tp_vocab_n_ = 0;
-    std::unique_ptr<Engine> tp_peer_;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-    std::shared_ptr<shale::tp2::Tp2Runtime> tp_rt_;
-    std::shared_ptr<shale::tp2::DualSpinCoordinator> tp_coord_;
-#endif
-    uint32_t tp_pf_seq_ = 0;
-    // SHALE_V08_TP2_PHASE2F_STEP1
-    bool tp_in_dispatch_ = false;
-    // SHALE_V08_TP2_PHASE2F_STEP2
-    bool want_fo_f16_ = false;
-    bool fo_is_f16_ = false;
-    // SHALE_V08_TP2_PHASE2G_STEP1
-    bool tp_draft_head_split_ = false;
-    float* h_mtp_lse_ = nullptr;
-    float* d_mtp_lse_ = nullptr;
-    // SHALE_V08_TP2_PHASE2G_STEP3
-    std::unordered_map<const void*, void*> tp2_f16w_cache_;
-    size_t tp2_f16w_bytes_ = 0;
-    uint8_t* tp2_f16w_arena_ = nullptr;
-    size_t tp2_f16w_arena_cap_ = 0;
-    size_t tp2_f16w_arena_off_ = 0;
-    bool tp2_f16w_arena_tried_ = false;
-    bool hc_half_active_ = false;
-    uint32_t ao_rs_pushed_seq_ = 0;
-    uint32_t fo_rs_pushed_seq_ = 0;
-    // SHALE_V08_TP2_PHASE2G_STEP4
-    bool sh_own_done_ = false;
-    void* sh_ag_f16_ = nullptr;
-    // SHALE_V08_TP2_PHASE2H
-    bool gdn_wqkv_own_done_ = false;
-    bool qsa_wq_own_done_ = false;
-    void* gdn_ag_f16_ = nullptr;
-    void* tp2_alloc_f16w_slot(const void* key, size_t bytes, bool& existed);
-    void* tp2_get_cached_f16w(const Dev& w);
-    bool try_lin_fp16tc_f16x(const Dev& w, const void* x_f16, void* y_f16, int n);
-    bool try_lin_fp16tc_f16x_f32out(const Dev& w, const void* x_f16, float* y_f32, int n);
-    bool try_lin_fp16tc_split_rs(const Dev& w, const float* x, float* y, int n);
-    static int tp2_async_nvlink_mode();
-    bool tp2() const { return tp_size_ == 2; }
-    bool tp2_master() const { return tp_size_ == 2 && tp_rank_ == 0 && tp_peer_ != nullptr; }
-    Dev upload_rows_sliced(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t full_out,
-                           const std::vector<std::pair<int64_t, int64_t>>& ranges, Want want);
-    Dev upload_cols_sliced(const TensorInfo* t, const std::string& name, int64_t full_in, int64_t n_out,
-                           const std::vector<std::pair<int64_t, int64_t>>& ranges, Want want);
-    // SHALE_V08_TP2_PHASE2A
-    void tp2_allreduce(void* buf, int n_rows, int cols, bool is_f16, uint32_t dec_call_id);
-    void tp2_allreduce_moe_persistent(float* fo, const float* sg, const void* d_buf, int n_embd, int n_rows,
-                                      bool det_int32, uint32_t dec_call_id);
-    void tp2_allreduce_moe_combine(float* fo, const float* sg, const float* d_buf, const float* d_wts,
-                                   const float* d_scale, const int32_t* d_ids, int n_embd, int n_used,
-                                   int n_rows, uint32_t dec_call_id);
-    void tp2_prefill_rs_half(void* buf, int n_rows, int cols, bool is_f16, int split0 = -1);
-    // SHALE_V08_TP2_PHASE2B_P2
-    // SHALE_V08_TP2_PHASE2C
-    void tp2_prefill_ag_half_f32(float* buf, int n_rows, int cols, void* out_f16 = nullptr, bool skip_f32_out = false, int split0 = -1);
-    void tp2_prefill_ag_raw_f32(float* buf, int n_rows, int cols);
-    void tp2_prefill_bcast_last_r(float* buf, int n_rows, int cols);
     int64_t read_draft_calls_ = 0;               ///< read_draft_calls_for_test()
     const float* pass_ = nullptr;
     int64_t pass_at_ = 0;
@@ -1391,6 +1425,7 @@ protected:
     bool freeze_experts_asked_ = false;      ///< the env was set: refreeze_experts() puts it back after the
                                              ///< serve VRAM resize lifted it (unfreeze_experts())
     int expert_cap_ = -1;                    ///< STRATA_GPU_EXPERTS: the expert cache holds this many, for the run
+    bool hot_init_done_ = false;             ///< SHALE_Q38_WAVE68A_Q3LUT_HOTCAP: STRATA_HOT_INIT_CAP applied once at initial load
     void* blas_ = nullptr; ///< cuBLAS on st_
     void* ev_ = nullptr;   ///< marks the router's copy to the host: ev_row_'s first, or a window's row's own
     void* ev_row_[8] = {}; ///< one for each token a window can have
@@ -1498,7 +1533,8 @@ protected:
     void carry_give();
     float* h_res_ = nullptr;  ///< h_res_rows_ tokens' rows, pinned: as many as the longest read so far that needed it
     int h_res_rows_ = 0;
-    void* rs_ = nullptr;      ///< the stream of those copies
+    void* rs_ = nullptr;      ///< the stream of those copies (even half p%2==0)
+    void* rs1_ = nullptr;     ///< VENUS_P3B: independent second residual stream (odd half p%2==1) for full-duplex D2H||H2D
     void* ev_in_[2] = {};     ///< marks a call's rows in each half of r_
     void* ev_out_[2] = {};    ///< marks the card done with a call in each half
     float rms_eps_ = 0;
@@ -1537,8 +1573,7 @@ protected:
     int dense_soa_repacked_ = 0;
     int q8_dense_soa_repacked_ = 0;
     Dev draft_head_;                 ///< --draft-vocab-file: output_'s selected rows, gathered once (empty: use output_)
-    std::vector<int32_t> draft_ids_;       ///< compact draft-head row -> real token id
-    std::vector<int32_t> draft_ids_full_;  ///< TP=2 Rank-0 full 80K draft-head row -> real token id (T>0 spec)
+    std::vector<int32_t> draft_ids_;  ///< compact draft-head row -> real token id
     int32_t* draft_ids_dev_ = nullptr;///< the same ids on the card, only for gather_rows() at load
     void build_draft_vocab_head();    ///< load: read --draft-vocab-file and gather the rows
     bool draft_ = false;
@@ -1643,7 +1678,7 @@ protected:
     bool draft_rows_graphed(int first, int n);
     float* hn_ = nullptr;
     Likeliest* h_guess_ = nullptr;   ///< a guess and its probability, pinned
-    /* SHALE_V08_TP2_PHASE4B_W16 */ int32_t win_tok_[16] = {};           ///< the window's tokens, for keep()
+    int32_t win_tok_[16] = {};          ///< SHALE_Q38_WAVE4_TURBO: window tokens up to 16
     int64_t ahead_pos_ = -1;            ///< draft() has left the block's row of this position as its token leaves it,
     int32_t ahead_tok_ = 0;             ///< which is this one
     float* snap_ = nullptr;      ///< window(): the recurrent state after tokens of it (snap_tokens()), rec_n_ apart
@@ -1686,6 +1721,7 @@ protected:
     size_t h_mark_bytes_ = 0;         ///< the size of each of them
     size_t marks_wanted_ = 0;         ///< the most checkpoints after the first that a read has had
     bool in_read_ = false;            ///< true while Engine::read() / read_groups() holds staged mark pointers
+    bool r_is_bf16_ = false;          ///< SHALE_Q38_WAVE12_3K: true when r_ holds native BF16 residual rows in read()
     int64_t read_end_ = -1;           ///< end position of current Engine::read() call (-1 outside read())
     BlockDraftSpec block_draft_spec_{};
     bool host_pages_dropped_ = false; ///< latch preventing repeated drop_pages() spam when kept_ is empty
@@ -1740,6 +1776,14 @@ protected:
     const int32_t* step_ids_ = nullptr;
     void** d_slots_ = nullptr;                    ///< every layer's L.slot on the card, n_expert_ a layer (moe_card())
     std::vector<void*> h_slots_;                  ///< what d_slots_ holds
+    /* SHALE_Q38_WAVE57_GPU_BIASED_ROUTE: 3 KiB per-layer VRAM residency bitmask (Hot || Warm) + tiered bias helpers */
+    uint32_t* d_res_mask_ = nullptr;
+    size_t res_mask_words_ = 0;
+    std::vector<uint32_t> h_res_mask_, h_res_mask_tmp_;
+    void sync_res_mask();
+    float cache_bias_for_layer(int il) const;
+    int cache_bias_exact_top() const;
+    int defer_rank_for_layer(int il) const; /* SHALE_Q38_WAVE65B_WARMSWAP_TIERDEFER */
     // card_far_: with most experts cached, a few tokens route on the card even so (card_moe()), and a call's experts
     // the card lacks are copied from their mirror slots into the staging buffer by the card first (moe_card())
     bool card_far_ = false;
@@ -1790,6 +1834,16 @@ protected:
                                                   ///< copied them all ahead and nothing else, so the next call of it finds them
     std::vector<int32_t> ring_ahead_;             ///< stage_ring: those experts, in the halves' order
     unsigned ring_held_base_ = 0;                 ///< stage_ring: the half the first of them is in, by parity
+    int xlayer_il_ = -1;                          ///< SHALE_Q38_WAVE11A_PINGPONG_Q5TC: prefetched next layer in xlayer_slot_
+    unsigned xlayer_slot_ = 0;
+    std::vector<int32_t> xlayer_ahead_;
+    struct PacedDmaOp { const uint8_t* src; uint8_t* dst; size_t bytes; };
+    int paced_il_ = -1;                           ///< SHALE_Q38_WAVE11B_ROCKET: layer currently streaming in paced slices
+    unsigned paced_slot_ = 0;
+    std::vector<int32_t> paced_ahead_;
+    std::vector<PacedDmaOp> paced_ops_;
+    size_t paced_next_ = 0;
+    uint8_t* paced_tail_dst_ = nullptr;
     void* ev_hr_ = nullptr;                       ///< marks the card's last read of h_r_ by draft_input()
     int staged_il_ = -1;                          ///< the layer whose experts the buffer holds for its next call, or -1
     std::vector<int32_t> staged_;                 ///< those experts, in the buffer's order: one round of the layer's
@@ -1987,6 +2041,214 @@ protected:
                cold_lut_entries_[(size_t) il * (size_t) n_expert_ + (size_t) e].gate != nullptr;
     }
     bool attach_cold_lut(int il, int e, CpuExpert& ce) const;
+    // SHALE_Q38_WAVE5_CPU_VRAM: 2MB HugePages backing for cold_lut + Tier-1 Dual-Precision Warm VRAM Cache
+    uint8_t* cold_lut_mmap_raw_ = nullptr;
+    size_t cold_lut_mmap_bytes_ = 0;
+    bool cold_lut_q3_env_ = false; /* SHALE_Q38_WAVE68A_Q3LUT_HOTCAP */
+    std::vector<std::pair<void*, size_t>> cold_lut_pin_chunks_;
+    bool cold_lut_all_pinned_ = false;
+    std::unique_ptr<uint8_t[]> pf_q3_hot_buf_; /* SHALE_Q38_WAVE68D_PIN_HOTPF: tiny ~1G pinned TmacQ3_0 fallback for evicted Hot experts during prefill */
+    uint8_t* warm_vram_ = nullptr;
+    size_t warm_vram_bytes_ = 0;
+    size_t warm_gu_bytes_ = 0;
+    size_t warm_u_bytes_ = 0;
+    size_t warm_d_bytes_ = 0;
+    size_t warm_slot_bytes_ = 0;
+    uint32_t warm_gu_type_ = 0;
+    uint32_t warm_d_type_ = 0;
+    int warm_cached_ = 0;
+    bool warm_soa64_ = false;                     ///< SHALE_Q38_WAVE14_3K_EXACT: true when BOTH gu and down in lo layers use Tile64 v2 SoA
+    /* SHALE_Q38_WAVE52_FULLSTACK: Decoupled GU/Down SoA64 + Per-layer mixed-precision Warm VRAM (hi = Q2_0 SoA64 + Q4_0 by default) */
+    bool warm_gu_soa64_ = false;
+    bool warm_d_soa64_ = false;
+    bool warm_hi_gu_soa64_ = false;
+    bool warm_hi_d_soa64_ = false;
+    /* SHALE_Q38_WAVE59_SM75_I4TC_WARM: Coalesced SoA32 for Q2_K(10) GU & Q4_0(2) Down (0 extra VRAM!) */
+    bool warm_gu_soa32_ = false;
+    bool warm_d_soa32_ = false;
+    bool warm_gu_q3tmac_ = false; /* SHALE_Q38_WAVE68B_UNIFIED_Q3TMAC_GPU: true when lo Warm GU is Unified 3-bit T-MAC B3/G32/sym SoA32 */
+    bool warm_d_q3tmac_ = false;  /* SHALE_Q38_WAVE68B_UNIFIED_Q3TMAC_GPU: true when lo Warm Down is Unified 3-bit T-MAC B3/G32/sym SoA32 */
+    std::vector<uint8_t> warm_hi_layer_;
+    int warm_hi_count_ = 0;
+    uint32_t warm_hi_gu_type_ = 0;
+    uint32_t warm_hi_d_type_ = 0;
+    size_t warm_hi_gu_bytes_ = 0;
+    size_t warm_hi_u_bytes_ = 0;
+    size_t warm_hi_d_bytes_ = 0;
+    size_t warm_hi_slot_bytes_ = 0;
+    // Wave 70B TP=2 NVLink runtime state
+    int tp_size_ = 1;
+    int tp_rank_ = 0;
+    int full_n_ff_exp_ = 0;
+    int full_n_ff_shexp_ = 0;
+    int full_n_vocab_ = 0;
+    int tp_vocab_lo_ = 0;
+    int tp_vocab_n_ = 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    std::shared_ptr<shale::tp2::Tp2Runtime> tp_rt_;
+    std::shared_ptr<shale::tp2::DualSpinCoordinator> tp_coord_;
+#endif
+    std::unique_ptr<Engine> tp_peer_;
+    Engine* tp_master_ptr_ = nullptr;  ///< VENUS_P3B: Rank 1 non-owning pointer to Rank 0 for shared d_res_mask_
+    bool tp_in_dispatch_ = false;
+    uint32_t tp_pf_seq_ = 0;
+    bool warm_hi_per_layer_native_ = false;
+    bool warm_hi_dn_q40_ = false;
+    bool warm_is_hi(int il) const { return (size_t) il < warm_hi_layer_.size() && warm_hi_layer_[(size_t) il] != 0u; }
+    uint32_t warm_gu_type_of(int il) const {
+        if (!warm_is_hi(il)) return warm_gu_type_;
+        return warm_hi_per_layer_native_ ? layers_[(size_t) il].gu_type : warm_hi_gu_type_;
+    }
+    uint32_t warm_d_type_of(int il) const {
+        if (!warm_is_hi(il)) return warm_d_type_;
+        return warm_hi_per_layer_native_ ? (warm_hi_dn_q40_ ? 2u : layers_[(size_t) il].d_type) : warm_hi_d_type_;
+    }
+    bool warm_gu_soa64_of(int il) const { return warm_is_hi(il) ? warm_hi_gu_soa64_ : warm_gu_soa64_; }
+    bool warm_d_soa64_of(int il) const { return warm_is_hi(il) ? warm_hi_d_soa64_ : warm_d_soa64_; }
+    bool warm_gu_soa32_of(int il) const { return !warm_is_hi(il) && warm_gu_soa32_; }
+    bool warm_d_soa32_of(int il) const { return !warm_is_hi(il) && warm_d_soa32_; }
+    bool warm_gu_q3tmac_of(int il) const { return !warm_is_hi(il) && warm_gu_q3tmac_; } /* SHALE_Q38_WAVE68B_UNIFIED_Q3TMAC_GPU */
+    bool warm_d_q3tmac_of(int il) const { return !warm_is_hi(il) && warm_d_q3tmac_; } /* SHALE_Q38_WAVE68B_UNIFIED_Q3TMAC_GPU */
+    bool warm_both_soa64_of(int il) const { return warm_gu_soa64_of(il) && warm_d_soa64_of(il); }
+    bool warm_soa64_of(int il) const { return warm_both_soa64_of(il); }
+    size_t warm_gu_bytes_of(int il) const {
+        if (!warm_is_hi(il)) return warm_gu_bytes_;
+        return warm_hi_per_layer_native_ ? layers_[(size_t) il].gu_bytes : warm_hi_gu_bytes_;
+    }
+    size_t warm_gu2_of(int il) const {
+        if (!warm_is_hi(il)) return warm_gu_bytes_ + warm_u_bytes_;
+        return warm_hi_per_layer_native_ ? layers_[(size_t) il].gu2() : (warm_hi_gu_bytes_ + warm_hi_u_bytes_);
+    }
+    size_t warm_d_bytes_of(int il) const {
+        if (!warm_is_hi(il)) return warm_d_bytes_;
+        if (warm_hi_per_layer_native_)
+            return warm_hi_dn_q40_ ? ((size_t) n_embd_ * (size_t) (n_ff_exp_ / 32) * 18u) : layers_[(size_t) il].d_bytes;
+        return warm_hi_d_bytes_;
+    }
+    size_t warm_slot_bytes_of(int il) const {
+        if (!warm_is_hi(il)) return warm_slot_bytes_;
+        if (warm_hi_per_layer_native_)
+            return ((warm_gu2_of(il) + warm_d_bytes_of(il) + size_t(256) + 63u) / 64u) * 64u;
+        return warm_hi_slot_bytes_;
+    }
+    /* SHALE_Q38_WAVE6_DUAL_PF: tiny 8 KiB host/device tables for Warm VRAM prefill (mul_at offsets + relative bounds) */
+    int64_t* d_warm_at_ = nullptr;
+    int64_t* h_warm_at_ = nullptr;
+    int32_t* d_warm_b_ = nullptr;
+    int32_t* h_warm_b_ = nullptr;
+    static bool pf_warm_vram_enabled();
+    void reserve_warm_vram();
+    void fill_warm_vram();
+    /* SHALE_Q38_WAVE7_PFQ2_AVX2: Pinned Q2_0 Compressed Prefill Mirror (halves PCIe 3.0 transfer & doubles stage_ring rounds) */
+    std::vector<MirrorPiece> pf_q2_blocks_;
+    std::vector<uint8_t*> pf_q2_of_;
+    /* SHALE_Q38_WAVE10_PF3K: split contiguous GU/Down slabs in plan_ahead() order -> 145x fewer PCIe DMAs! */
+    std::vector<uint8_t*> pf_q2_gu_of_;
+    std::vector<uint8_t*> pf_q2_d_of_;
+    std::vector<uint8_t>  pf_q2_layer_; /* SHALE_Q38_WAVE63B_Q3K_SOA32_I8TC: per-layer bounded PF_Q2 mask */
+    size_t pf_q2_gu_bytes_ = 0;
+    size_t pf_q2_gu2_ = 0;
+    size_t pf_q2_d_bytes_ = 0;
+    size_t pf_q2_stride_ = 0;
+    bool pf_q2_soa64_ = false;      ///< Wave 70E: Q2_0 Tile64 SoA for gate_up (K=n_embd % 128 == 0)
+    bool pf_q2_soa64_d_ = false;
+    bool pf_q3_from_cold_aos_ = false;  ///< Plan A: 0% 2-bit prefill staging reusing DMA-pinned ColdQ3K (Q3_K+Q4_0 INT8 TC)
+    bool cold_q3k_soa32_ = false;
+    bool pf_first_read_done_ = false;   ///< VENUS_P5: skip cross-GPU relay on first read il<=3 where lazy cudaMalloc runs       ///< VENUS_P5: ColdQ3K in-memory transposed to SoA32 (Q3_K_SoA32 + Q4_0_SoA32, soa=6 INT8 TC, 0% 2-bit)
+    bool pf_cold_aos_direct() const {
+        return pf_q3_from_cold_aos_ && cold_aos_q3k_all_pinned_ && !cold_aos_q3k_of_.empty() &&
+               cold_aos_q3k_stride_ == cold_aos_q3k_gu2_ + cold_aos_q3k_d_bytes_ &&
+               (cold_aos_q3k_gu2_ & 15u) == 0u && (cold_aos_q3k_stride_ & 15u) == 0u;
+    }    ///< Wave 70E: Q2_0 Tile64 SoA for down (K=n_ff_exp % 128 == 0)                    ///< SHALE_Q38_WAVE13_Q2SOA_3K: true when pf_q2_mirror uses Tile64 Coalesced SoA (SOA_MODE=5)
+    bool pf_q3_from_lut_ = false;                 ///< SHALE_Q38_WAVE68B_UNIFIED_Q3TMAC_GPU: true when prefill stages Unified 3-bit T-MAC directly from pinned cold_lut (0 B extra RAM!)
+    static bool pf_cold_q2_mirror_enabled();
+    static int pf_q2_min_n();
+    bool pf_q2_staging_on(const Layer& L) const;
+    void build_pf_q2_mirror();
+    /* SHALE_Q38_WAVE64B_AOS_Q3K_COLD_MIRROR: Compact row-major AoS Q3_K+Q4_0 CPU cold mirror (zero unpack!) */
+    std::vector<std::pair<uint8_t*, size_t>> cold_aos_q3k_blocks_;
+    std::vector<uint8_t> cold_aos_q3k_reg_; /* SHALE_Q38_WAVE65_DUALPIPE_STEAL: per-slab cudaHostRegister flag */
+    bool cold_aos_q3k_all_pinned_ = false;  /* SHALE_Q38_WAVE65_DUALPIPE_STEAL: true when all cold_aos_q3k slabs are DMA-registered */
+    std::vector<uint8_t*> cold_aos_q3k_of_;
+    size_t cold_aos_q3k_gu_bytes_ = 0;
+    size_t cold_aos_q3k_gu2_ = 0;
+    size_t cold_aos_q3k_d_bytes_ = 0;
+    size_t cold_aos_q3k_stride_ = 0;
+    void build_cold_aos_q3k_mirror();
+    /* SHALE_Q38_WAVE70F_ZERO_SYNC_MOE: per-layer Warm VRAM + Cold UVA device pointer tables & scratch plan */
+    const uint8_t** d_w70f_warm_ptrs_ = nullptr;
+    const uint8_t** d_w70f_cold_ptrs_ = nullptr;
+    void* d_w70f_plan_ = nullptr;
+    int w70f_tables_state_ = 0;
+    bool ensure_w70f_tables();
+    /* SHALE_Q38_WAVE65_DUALPIPE_STEAL: Dual-pipe host_imm GPU steal ping-pong state (0 B extra VRAM, reuses stage_) */
+    static constexpr int kImmStealMax = 64; /* Wave 70B: Zero-CPU GPU PCIe takeover */
+    void* ev_imm_up_[2] = {};
+    void* ev_imm_read_[2] = {};
+    int imm_steal_bank_ = 0;
+    bool has_warm_slot(int il, int e) const {
+        const auto& ws = layers_[(size_t) il].warm_slot;
+        return !ws.empty() && ws[(size_t) e] != nullptr;
+    }
+    /* SHALE_Q38_WAVE44_TURBO: Pre-allocated reusable moe_defer scratch vectors (0 heap allocs/layer) */
+    struct DeferCached {
+        const uint8_t* slot;
+        float w;
+        int row;
+        int e;
+    };
+    std::vector<CpuExpert>      def_host_;
+    std::vector<DeferCached>    def_cached_;
+    std::vector<DeferCached>    def_warm_c_;
+    std::vector<int32_t>        def_host_e_;
+    std::vector<int32_t>        def_host_k_;
+    std::vector<float>          def_host_rel_;
+    std::vector<CpuExpert>      def_host_imm_;
+    std::vector<int32_t>        def_host_imm_e_; /* SHALE_Q38_WAVE65_DUALPIPE_STEAL */
+    std::vector<DeferCached>    def_imm_steal_nat_; /* SHALE_Q38_WAVE65_DUALPIPE_STEAL */
+    std::vector<DeferCached>    def_imm_steal_q3k_; /* SHALE_Q38_WAVE65_DUALPIPE_STEAL */
+    std::vector<DeferCached>    def_imm_steal_q3tmac_; /* SHALE_Q38_WAVE68B_UNIFIED_Q3TMAC_GPU */
+    std::vector<CpuExpert>      def_host_def_;
+    std::vector<int32_t>        def_host_def_e_; /* SHALE_Q38_WAVE69B_PCIE_TAKEOVER */
+    std::vector<uint8_t>        def_late_;
+    /* SHALE_Q38_WAVE43_WARM_SWAP: Online topic-adaptive Warm-VRAM promotion (0 B extra VRAM, 0.11 ms async DMA) */
+    std::vector<uint8_t>              warm_swappable_;
+    std::vector<uint32_t>             warm_lru_stamp_;
+    std::vector<uint16_t>             warm_miss_cnt_;
+    std::vector<std::vector<int32_t>> warm_res_e_;
+    std::vector<int32_t>              warm_swap_cand_e_;
+    std::vector<uint16_t>             warm_swap_cand_c_;
+    std::vector<void*>                ev_warm_swap_il_;
+    std::vector<uint8_t>              warm_swap_pend_il_;
+    uint32_t warm_tick_         = 1;
+    void*    ev_warm_swap_      = nullptr;
+    void*    ev_warm_st_        = nullptr;
+    bool     warm_swap_pending_ = false;
+    int64_t  warm_swaps_done_   = 0;
+    /* SHALE_Q38_WAVE50_Q2KQ40_SWAP: Zero-stall async background Q2_K+Q4_0 Warm-VRAM promotion (11.4 MiB pinned) */
+    static constexpr int kWarmQSlots = 6;
+    struct WarmQSlot {
+        std::atomic<int> state{0}; // 0=IDLE, 1=BUSY, 2=READY, 3=DMA
+        int              il     = -1;
+        int32_t          e      = -1;
+        uint8_t*         stage  = nullptr;
+        void*            ev_dma = nullptr;
+    };
+    WarmQSlot               warm_q_slots_[kWarmQSlots];
+    std::thread             warm_q_thrs_[kWarmQSlots];
+    std::mutex              warm_q_mtx_;
+    std::condition_variable warm_q_cv_;
+    bool                    warm_q_async_ = false;
+    bool                    warm_q_stop_  = false;
+    void                    warm_q_worker_fn(int sid);
+    static int warm_swap_budget();
+    static int warm_swap_min_hits();
+    static int warm_swap_pin_pct();
+    void flush_warm_swaps(bool st_already_synced);
+    void wait_warm_swaps();
+    void wait_warm_swap_layer(int il);
+public:
+    int64_t warm_swaps_done() const { return warm_swaps_done_; }
 };
 
 }  // namespace strata::poly

@@ -29,11 +29,15 @@ void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y,
 void iq_mmvq(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 
 struct MmvqSlots;   // native_mmvq.hpp
+struct MmvqScale;   // SHALE_Q38_WAVE38B_DECODE_FUSE
 struct MmvqIds;
 /// iq_mmvq for `count` matrices of one type and shape in one launch, each with one column of its own: what
 /// iq_mmvq(..., ncols = 1) gives for each; iq_mmvq_ids the same for MmvqIds.  native_mmvq_slots() and
 /// native_mmvq_ids() are the entry points.
 void iq_mmvq_slots(int ggml_type, const MmvqSlots& slots, int count, int n_in, int n_out, void* stream);
+/// SHALE_Q38_WAVE14_3K_EXACT + SHALE_Q38_WAVE38B_DECODE_FUSE: Zero-spill MMVQ slots kernel for Q20SoaTile64 v2 (+ optional fused atomicAdd).
+bool iq_q20_soa64_mmvq_slots(const MmvqSlots& slots, int count, int n_in, int n_out, void* stream,
+                             const MmvqScale* acc_scale = nullptr);
 void iq_mmvq_ids_group(const int32_t* ids, int count, void* group_buf, void* stream);
 void iq_mmvq_ids(int ggml_type, const MmvqIds& ids, int count, int n_in, int n_out, void* stream);
 
@@ -223,9 +227,10 @@ void gemm_iq_i8_turing(bool on);
 /// products stay on the FP16 kernel as before.  Any other type: nothing changes.
 void gemm_iq_i8_allow(int ty, bool on);
 void gemm_iq_i8_quantize(const float* x, const int32_t* ids, int64_t ld, int64_t rows, int K, void* xq, void* stream);
+/* SHALE_Q38_WAVE37_HOTMOE_PREFILL: optional exact_rows_hint (>0) bounds active MoE tiles on gate_up (from!=null) */
 bool gemm_iq_i8_grouped(int ty, const void* W, size_t mat_bytes, int n_out, int K, const void* xq, int64_t total_rows,
                         const int32_t* bounds, int n_mats, int max_rows, const int32_t* ids, float* Y, int64_t ldy, void* stream,
-                        const int32_t* from = nullptr, const int64_t* at = nullptr, int soa_mode = 0);
+                        const int32_t* from = nullptr, const int64_t* at = nullptr, int soa_mode = 0, int64_t active_rows_hint = 0);
 void iq_set_old_kernels(bool old);
 bool iq_old_kernels();
 

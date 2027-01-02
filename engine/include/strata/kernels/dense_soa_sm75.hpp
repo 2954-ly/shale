@@ -72,6 +72,9 @@ bool dense_soa32_repack_inplace(int ty, void* d_weights, int n_in, int n_out,
 /// Decode MMVQ (M = 1..8) reading Tile32 SoA weights with LDG.E.EF.128 + IDP.4A / IMMA.8816.
 bool dense_soa32_mmvq(int ty, const void* w_soa, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream);
+/// SHALE_Q38_WAVE28_SHARED_TILE_HEAD: Zero-VRAM tile-indexed Q6_K Tile32 SoA IMMA.8816 MMVQ (M = 1..8) on shared output.weight.
+bool dense_soa32_q6k_mmvq_indexed(const void* w_soa, const int32_t* tile_ids, const void* x_q8_1, float* y,
+                                  int n_in, int n_tiles, int ncols, void* stream);
 
 /// Fallback FP16 dequant from Tile32 SoA weights (for BLAS fallback path).
 bool dense_soa32_dequant_f16(int ty, const void* w_soa, int n_in, int n_out,
@@ -112,5 +115,32 @@ bool dense_q8_soa_mmvq_pair(const void* w1_soa, const void* w2_soa, const void* 
 /// Fallback FP16 dequant from Dual-Plane SoA Q8_0 weights.
 bool dense_q8_soa_dequant_f16(const void* w_soa, int n_in, int n_out,
                               uint16_t* dst_f16, void* stream);
+
+/// Wave 70C: Zero-VRAM AoS Q8_0 (n_in % 32 == 0, e.g. 320x10240 hc_up & 320x2560 sh_down) -> FP16 dequant.
+bool dense_q8_aos_dequant_f16(const void* w_aos, int n_in, int n_out,
+                              uint16_t* dst_f16, void* stream);
+
+/// VENUS_IQ4NL_F16TC: Zero-VRAM AoS IQ4_NL (type=20, n_in % 32 == 0, e.g. 320x10240 hc_up) -> FP16 dequant.
+bool dense_iq4nl_aos_dequant_f16(const void* w_aos, int n_in, int n_out,
+                                 uint16_t* dst_f16, void* stream);
+
+/// SHALE_Q38_WAVE11A_PINGPONG_Q5TC + SHALE_Q38_WAVE27_Q5SOA_HEADQ4: Zero-VRAM AoS/SoA Q5_0(6)/Q5_1(7) -> FP16 dequant.
+bool dense_q5_dequant_f16(int ty, const void* w_aos, int n_in, int n_out,
+                          uint16_t* dst_f16, void* stream, int soa = 0);
+
+/// SHALE_Q38_WAVE20_DECODE_SOA_GR: Paired Tile32 SoA K-quant MMVQ (e.g. wk+wv, sh_gate+sh_up at K=2560) & coalesced Q5_0/Q5_1 decode MMVQ.
+bool dense_soa32_mmvq_pair(int ty, const void* w1_soa, const void* w2_soa, const void* x_q8_1,
+                           float* y1, float* y2, int n_in, int n_out1, int n_out2,
+                           int ncols, void* stream);
+/// SHALE_Q38_WAVE27_Q5SOA_HEADQ4: Zero-padding Q5_0(6)/Q5_1(7) Plane-SoA (`soa=3` Row-Plane, `soa=4` Tile32-Col-Plane).
+bool q5_dense_soa_enabled();
+int  q5_dense_soa_mode_for(int ty, int n_in, int n_out);
+bool q5_dense_soa_repack_inplace(int ty, void* d_weights, int n_in, int n_out, int mode,
+                                 void* d_scratch, size_t scratch_bytes, void* stream);
+bool dense_q5_mmvq(int ty, const void* w_aos, const void* x_q8_1, float* y,
+                   int n_in, int n_out, int ncols, void* stream, int soa = 0);
+bool dense_q5_mmvq_pair(int ty, const void* w1_aos, const void* w2_aos, const void* x_q8_1,
+                        float* y1, float* y2, int n_in, int n_out1, int n_out2,
+                        int ncols, void* stream, int soa = 0);
 
 }  // namespace strata::kernels

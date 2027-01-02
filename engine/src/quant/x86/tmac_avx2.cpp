@@ -33,6 +33,109 @@ inline void store_tile_rows(float* dst, __m256 fe0, __m256 fe1, __m256 fo0, __m2
     _mm256_storeu_ps(dst + 24, _mm256_permute2f128_ps(lo1, hi1, 0x31));
 }
 
+// SHALE_Q38_WAVE33_ZEROSPILL_TURBO: Strictly ZERO-YMM-SPILL Haswell 16-YMM T-MAC block kernel!
+// Processes i0 across t=0..NT-1 then i1 across t=0..NT-1 inside a non-unrolled q loop so live YMMs
+// stay <= 2*NT + 6 (max 14 YMMs at NT=4, ZERO vmovdqa (%rsp) stack spills in the vpshufb hot loop!).
+template <int BITS, int G, bool HAS_BIAS, int NT>
+__attribute__((noinline))
+void tmac_block_avx2_nospill(const uint8_t* TMAC_RESTRICT bp, int b, const uint8_t* const* TMAC_RESTRICT luts,
+                             const float* const* TMAC_RESTRICT scales, const float* const* TMAC_RESTRICT xsums,
+                             float (*TMAC_RESTRICT acc_f)[32]) {
+    constexpr int kNg = G / 4;
+    constexpr int kNp = kNg / 2;
+    constexpr size_t kPlaneBytes = (size_t) kNp * kTmacTileM;
+    constexpr int16_t kBiasSub = (int16_t) (((1 << BITS) - 1) * kNg * 128);
+
+    const __m256i m0f = _mm256_set1_epi8(0x0F);
+    const __m256i m00ff = _mm256_set1_epi16(0x00FF);
+
+    __m256i acc_e[NT], acc_o[NT];
+    for (int t = 0; t < NT; ++t) {
+        acc_e[t] = _mm256_setzero_si256();
+        acc_o[t] = _mm256_setzero_si256();
+    }
+
+    const uint8_t* wp = bp;
+    const size_t base_loff = (size_t) b * (size_t) kNg * 16u;
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+    for (int pi = 0; pi < BITS; ++pi) {
+        if (pi > 0) {
+            for (int t = 0; t < NT; ++t) {
+                acc_e[t] = _mm256_slli_epi16(acc_e[t], 1);
+                acc_o[t] = _mm256_slli_epi16(acc_o[t], 1);
+            }
+        }
+        size_t loff = base_loff;
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+        for (int q = 0; q < kNp; ++q, wp += 32, loff += 32u) {
+            const __m256i w = _mm256_loadu_si256((const __m256i*) wp);
+            {
+                const __m256i i0 = _mm256_and_si256(w, m0f);
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i lut0 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) (luts[t] + loff)));
+                    const __m256i v0 = _mm256_shuffle_epi8(lut0, i0);
+                    acc_e[t] = _mm256_add_epi16(acc_e[t], _mm256_and_si256(v0, m00ff));
+                    acc_o[t] = _mm256_add_epi16(acc_o[t], _mm256_srli_epi16(v0, 8));
+                }
+            }
+            {
+                const __m256i i1 = _mm256_and_si256(_mm256_srli_epi16(w, 4), m0f);
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i lut1 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) (luts[t] + loff + 16u)));
+                    const __m256i v1 = _mm256_shuffle_epi8(lut1, i1);
+                    acc_e[t] = _mm256_add_epi16(acc_e[t], _mm256_and_si256(v1, m00ff));
+                    acc_o[t] = _mm256_add_epi16(acc_o[t], _mm256_srli_epi16(v1, 8));
+                }
+            }
+        }
+    }
+
+    const __m256i vbias = _mm256_set1_epi16(kBiasSub);
+    const uint16_t* sc = (const uint16_t*) (bp + (size_t) BITS * kPlaneBytes);
+    const __m256 se0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*) (sc + 0)));
+    const __m256 se1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*) (sc + 8)));
+    const __m256 so0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*) (sc + 16)));
+    const __m256 so1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*) (sc + 24)));
+
+    __m256 be0, be1, bo0, bo1;
+    if constexpr (HAS_BIAS) {
+        const uint16_t* bi = sc + 32;
+        be0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*) (bi + 0)));
+        be1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*) (bi + 8)));
+        bo0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*) (bi + 16)));
+        bo1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*) (bi + 24)));
+    }
+
+    for (int t = 0; t < NT; ++t) {
+        const __m256i ae = _mm256_sub_epi16(acc_e[t], vbias);
+        const __m256i ao = _mm256_sub_epi16(acc_o[t], vbias);
+        const __m256 ls = _mm256_set1_ps(scales[t][b]);
+        const __m256 qe0 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(ae)));
+        const __m256 qe1 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(ae, 1)));
+        const __m256 qo0 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(ao)));
+        const __m256 qo1 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(ao, 1)));
+        __m256 f0 = _mm256_fmadd_ps(_mm256_mul_ps(se0, ls), qe0, _mm256_load_ps(acc_f[t] + 0));
+        __m256 f1 = _mm256_fmadd_ps(_mm256_mul_ps(se1, ls), qe1, _mm256_load_ps(acc_f[t] + 8));
+        __m256 f2 = _mm256_fmadd_ps(_mm256_mul_ps(so0, ls), qo0, _mm256_load_ps(acc_f[t] + 16));
+        __m256 f3 = _mm256_fmadd_ps(_mm256_mul_ps(so1, ls), qo1, _mm256_load_ps(acc_f[t] + 24));
+        if constexpr (HAS_BIAS) {
+            const __m256 xs = _mm256_set1_ps(xsums[t][b]);
+            f0 = _mm256_fmadd_ps(be0, xs, f0);
+            f1 = _mm256_fmadd_ps(be1, xs, f1);
+            f2 = _mm256_fmadd_ps(bo0, xs, f2);
+            f3 = _mm256_fmadd_ps(bo1, xs, f3);
+        }
+        _mm256_store_ps(acc_f[t] + 0, f0);
+        _mm256_store_ps(acc_f[t] + 8, f1);
+        _mm256_store_ps(acc_f[t] + 16, f2);
+        _mm256_store_ps(acc_f[t] + 24, f3);
+    }
+}
+
 template <int BITS, int G, bool HAS_BIAS, int NT>
 void gemv_tile_avx2_impl(const uint8_t* TMAC_RESTRICT tile, int k, const uint8_t* const* luts,
                          const float* const* scales, const float* const* xsums, float* const* out_tiles) {
@@ -40,22 +143,21 @@ void gemv_tile_avx2_impl(const uint8_t* TMAC_RESTRICT tile, int k, const uint8_t
     constexpr int kNp = kNg / 2;
     constexpr size_t kPlaneBytes = (size_t) kNp * kTmacTileM;
     constexpr size_t kBlkBytes = (size_t) BITS * kPlaneBytes + (size_t) kTmacTileM * 2u * (HAS_BIAS ? 2u : 1u);
-    constexpr int16_t kBiasSub = (int16_t) (((1 << BITS) - 1) * kNg * 128);
 
     const int nb = k / G;
-    const __m256i m0f = _mm256_set1_epi8(0x0F);
-    const __m256i m00ff = _mm256_set1_epi16(0x00FF);
-    const __m256i vbias = _mm256_set1_epi16(kBiasSub);
-
-    __m256 fe0[NT], fe1[NT], fo0[NT], fo1[NT];
-    for (int t = 0; t < NT; ++t) {
-        fe0[t] = _mm256_setzero_ps();
-        fe1[t] = _mm256_setzero_ps();
-        fo0[t] = _mm256_setzero_ps();
-        fo1[t] = _mm256_setzero_ps();
-    }
+    alignas(32) float acc_f[NT][32];
+    std::memset(acc_f, 0, sizeof(acc_f));
 
     for (int b = 0; b < nb; ++b) {
+        bool active = false;
+        for (int t = 0; t < NT; ++t) {
+            if (scales[t][b] != 0.0f) { active = true; break; }
+            if constexpr (HAS_BIAS) {
+                if (xsums[t][b] != 0.0f) { active = true; break; }
+            }
+        }
+        if (!active) continue;
+
         const uint8_t* bp = tile + (size_t) b * kBlkBytes;
         if (b + 1 < nb) {
             const char* pf = (const char*) (bp + kBlkBytes);
@@ -75,93 +177,135 @@ void gemv_tile_avx2_impl(const uint8_t* TMAC_RESTRICT tile, int k, const uint8_t
                 _mm_prefetch(pf + 512, _MM_HINT_T0);
                 _mm_prefetch(pf + 576, _MM_HINT_T0);
             }
-        }
-
-        __m256i acc_e[NT], acc_o[NT];
-        for (int t = 0; t < NT; ++t) {
-            acc_e[t] = _mm256_setzero_si256();
-            acc_o[t] = _mm256_setzero_si256();
-        }
-
-        const uint8_t* wp = bp;
-        for (int pi = 0; pi < BITS; ++pi) {
-            if (pi > 0) {
-                for (int t = 0; t < NT; ++t) {
-                    acc_e[t] = _mm256_slli_epi16(acc_e[t], 1);
-                    acc_o[t] = _mm256_slli_epi16(acc_o[t], 1);
-                }
+            /* SHALE_Q38_WAVE68A_Q3LUT_HOTCAP: full cache-line prefetch for B3/G64 (832 B) & B4/G64 blocks */
+            if constexpr (kBlkBytes > 640) {
+                _mm_prefetch(pf + 640, _MM_HINT_T0);
+                _mm_prefetch(pf + 704, _MM_HINT_T0);
             }
-            for (int q = 0; q < kNp; ++q) {
-                const __m256i w = _mm256_loadu_si256((const __m256i*) wp);
-                wp += 32;
-                const __m256i i0 = _mm256_and_si256(w, m0f);
-                const __m256i i1 = _mm256_and_si256(_mm256_srli_epi16(w, 4), m0f);
-                const size_t loff = ((size_t) b * (size_t) kNg + (size_t) (2 * q)) * 16u;
-                for (int t = 0; t < NT; ++t) {
-                    const uint8_t* lp = luts[t] + loff;
-                    const __m256i lut0 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) lp));
-                    const __m256i lut1 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) (lp + 16)));
-                    const __m256i v0 = _mm256_shuffle_epi8(lut0, i0);
-                    const __m256i v1 = _mm256_shuffle_epi8(lut1, i1);
-                    acc_e[t] = _mm256_add_epi16(acc_e[t], _mm256_and_si256(v0, m00ff));
-                    acc_o[t] = _mm256_add_epi16(acc_o[t], _mm256_srli_epi16(v0, 8));
-                    acc_e[t] = _mm256_add_epi16(acc_e[t], _mm256_and_si256(v1, m00ff));
-                    acc_o[t] = _mm256_add_epi16(acc_o[t], _mm256_srli_epi16(v1, 8));
+            if constexpr (kBlkBytes > 768) {
+                _mm_prefetch(pf + 768, _MM_HINT_T0);
+            }
+        }
+        if constexpr (NT <= 2) {
+            if (b + 2 < nb) {
+                const char* pf2 = (const char*) (bp + 2 * kBlkBytes);
+                _mm_prefetch(pf2 + 0, _MM_HINT_T1);
+                _mm_prefetch(pf2 + 64, _MM_HINT_T1);
+                _mm_prefetch(pf2 + 128, _MM_HINT_T1);
+                _mm_prefetch(pf2 + 192, _MM_HINT_T1);
+                if constexpr (kBlkBytes > 256) {
+                    _mm_prefetch(pf2 + 256, _MM_HINT_T1);
+                    _mm_prefetch(pf2 + 320, _MM_HINT_T1);
                 }
             }
         }
+        tmac_block_avx2_nospill<BITS, G, HAS_BIAS, NT>(bp, b, luts, scales, xsums, acc_f);
+    }
 
-        const uint16_t* sc = (const uint16_t*) wp;
-        const __m256 se0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*) (sc + 0)));
-        const __m256 se1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*) (sc + 8)));
-        const __m256 so0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*) (sc + 16)));
-        const __m256 so1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*) (sc + 24)));
+    for (int t = 0; t < NT; ++t) {
+        store_tile_rows(out_tiles[t],
+                        _mm256_load_ps(acc_f[t] + 0), _mm256_load_ps(acc_f[t] + 8),
+                        _mm256_load_ps(acc_f[t] + 16), _mm256_load_ps(acc_f[t] + 24));
+    }
+}
 
-        __m256 be0, be1, bo0, bo1;
-        if constexpr (HAS_BIAS) {
-            const uint16_t* bi = sc + 32;
-            be0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*) (bi + 0)));
-            be1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*) (bi + 8)));
-            bo0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*) (bi + 16)));
-            bo1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*) (bi + 24)));
-        }
+template <int BITS, int G, bool HAS_BIAS, int NT>
+void gemv_tile_avx2_pair_impl(const uint8_t* TMAC_RESTRICT tile, int k, const uint8_t* const* luts,
+                              const float* const* scales, const float* const* xsums, float* const* out_tiles) {
+    static_assert(NT >= 5 && NT <= 8, "pair impl expects NT in 5..8");
+    constexpr int NT0 = 4;
+    constexpr int NT1 = NT - 4;
+    constexpr int kNg = G / 4;
+    constexpr int kNp = kNg / 2;
+    constexpr size_t kPlaneBytes = (size_t) kNp * kTmacTileM;
+    constexpr size_t kBlkBytes = (size_t) BITS * kPlaneBytes + (size_t) kTmacTileM * 2u * (HAS_BIAS ? 2u : 1u);
 
-        for (int t = 0; t < NT; ++t) {
-            const __m256i ae = _mm256_sub_epi16(acc_e[t], vbias);
-            const __m256i ao = _mm256_sub_epi16(acc_o[t], vbias);
-            const __m256 ls = _mm256_set1_ps(scales[t][b]);
+    const int nb = k / G;
+    alignas(32) float acc_f[NT][32];
+    std::memset(acc_f, 0, sizeof(acc_f));
 
-            const __m256 qe0 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(ae)));
-            const __m256 qe1 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(ae, 1)));
-            const __m256 qo0 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(ao)));
-            const __m256 qo1 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(ao, 1)));
-
-            fe0[t] = _mm256_fmadd_ps(_mm256_mul_ps(se0, ls), qe0, fe0[t]);
-            fe1[t] = _mm256_fmadd_ps(_mm256_mul_ps(se1, ls), qe1, fe1[t]);
-            fo0[t] = _mm256_fmadd_ps(_mm256_mul_ps(so0, ls), qo0, fo0[t]);
-            fo1[t] = _mm256_fmadd_ps(_mm256_mul_ps(so1, ls), qo1, fo1[t]);
-
+    for (int b = 0; b < nb; ++b) {
+        bool active0 = false;
+        for (int t = 0; t < NT0; ++t) {
+            if (scales[t][b] != 0.0f) { active0 = true; break; }
             if constexpr (HAS_BIAS) {
-                const __m256 xs = _mm256_set1_ps(xsums[t][b]);
-                fe0[t] = _mm256_fmadd_ps(be0, xs, fe0[t]);
-                fe1[t] = _mm256_fmadd_ps(be1, xs, fe1[t]);
-                fo0[t] = _mm256_fmadd_ps(bo0, xs, fo0[t]);
-                fo1[t] = _mm256_fmadd_ps(bo1, xs, fo1[t]);
+                if (xsums[t][b] != 0.0f) { active0 = true; break; }
             }
+        }
+        bool active1 = false;
+        for (int t = NT0; t < NT; ++t) {
+            if (scales[t][b] != 0.0f) { active1 = true; break; }
+            if constexpr (HAS_BIAS) {
+                if (xsums[t][b] != 0.0f) { active1 = true; break; }
+            }
+        }
+        if (!active0 && !active1) continue;
+
+        const uint8_t* bp = tile + (size_t) b * kBlkBytes;
+        if (b + 1 < nb) {
+            const char* pf = (const char*) (bp + kBlkBytes);
+            _mm_prefetch(pf + 0, _MM_HINT_T0);
+            _mm_prefetch(pf + 64, _MM_HINT_T0);
+            _mm_prefetch(pf + 128, _MM_HINT_T0);
+            _mm_prefetch(pf + 192, _MM_HINT_T0);
+            if constexpr (kBlkBytes > 256) {
+                _mm_prefetch(pf + 256, _MM_HINT_T0);
+                _mm_prefetch(pf + 320, _MM_HINT_T0);
+            }
+            if constexpr (kBlkBytes > 384) {
+                _mm_prefetch(pf + 384, _MM_HINT_T0);
+                _mm_prefetch(pf + 448, _MM_HINT_T0);
+            }
+            if constexpr (kBlkBytes > 512) {
+                _mm_prefetch(pf + 512, _MM_HINT_T0);
+                _mm_prefetch(pf + 576, _MM_HINT_T0);
+            }
+            /* SHALE_Q38_WAVE68A_Q3LUT_HOTCAP: full cache-line prefetch for B3/G64 (832 B) & B4/G64 blocks */
+            if constexpr (kBlkBytes > 640) {
+                _mm_prefetch(pf + 640, _MM_HINT_T0);
+                _mm_prefetch(pf + 704, _MM_HINT_T0);
+            }
+            if constexpr (kBlkBytes > 768) {
+                _mm_prefetch(pf + 768, _MM_HINT_T0);
+            }
+        }
+
+        if (active0) {
+            tmac_block_avx2_nospill<BITS, G, HAS_BIAS, NT0>(bp, b, luts, scales, xsums, acc_f);
+        }
+        if (active1) {
+            tmac_block_avx2_nospill<BITS, G, HAS_BIAS, NT1>(bp, b, luts + NT0, scales + NT0, xsums + NT0, acc_f + NT0);
         }
     }
 
-    for (int t = 0; t < NT; ++t) store_tile_rows(out_tiles[t], fe0[t], fe1[t], fo0[t], fo1[t]);
+    for (int t = 0; t < NT; ++t) {
+        store_tile_rows(out_tiles[t],
+                        _mm256_load_ps(acc_f[t] + 0), _mm256_load_ps(acc_f[t] + 8),
+                        _mm256_load_ps(acc_f[t] + 16), _mm256_load_ps(acc_f[t] + 24));
+    }
 }
 
 template <int BITS, int G, bool HAS_BIAS>
 void dispatch_nt_avx2(const uint8_t* tile, int k, const uint8_t* const* luts, const float* const* scales,
                       const float* const* xsums, int n_toks, float* const* out_tiles) {
     int t = 0;
-    for (; t + 2 <= n_toks; t += 2) {
-        gemv_tile_avx2_impl<BITS, G, HAS_BIAS, 2>(tile, k, luts + t, scales + t, xsums + t, out_tiles + t);
+    for (; t + 8 <= n_toks; t += 8) {
+        gemv_tile_avx2_pair_impl<BITS, G, HAS_BIAS, 8>(tile, k, luts + t, scales + t, xsums + t, out_tiles + t);
     }
-    if (t < n_toks) {
+    const int rem = n_toks - t;
+    if (rem == 7) {
+        gemv_tile_avx2_pair_impl<BITS, G, HAS_BIAS, 7>(tile, k, luts + t, scales + t, xsums + t, out_tiles + t);
+    } else if (rem == 6) {
+        gemv_tile_avx2_pair_impl<BITS, G, HAS_BIAS, 6>(tile, k, luts + t, scales + t, xsums + t, out_tiles + t);
+    } else if (rem == 5) {
+        gemv_tile_avx2_pair_impl<BITS, G, HAS_BIAS, 5>(tile, k, luts + t, scales + t, xsums + t, out_tiles + t);
+    } else if (rem == 4) {
+        gemv_tile_avx2_impl<BITS, G, HAS_BIAS, 4>(tile, k, luts + t, scales + t, xsums + t, out_tiles + t);
+    } else if (rem == 3) {
+        gemv_tile_avx2_impl<BITS, G, HAS_BIAS, 3>(tile, k, luts + t, scales + t, xsums + t, out_tiles + t);
+    } else if (rem == 2) {
+        gemv_tile_avx2_impl<BITS, G, HAS_BIAS, 2>(tile, k, luts + t, scales + t, xsums + t, out_tiles + t);
+    } else if (rem == 1) {
         gemv_tile_avx2_impl<BITS, G, HAS_BIAS, 1>(tile, k, luts + t, scales + t, xsums + t, out_tiles + t);
     }
 }

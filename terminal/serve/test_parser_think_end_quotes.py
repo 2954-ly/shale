@@ -51,6 +51,35 @@ class ThinkEndQuotes(unittest.TestCase):
         self.check("plan" + END + "answer", "plan", "answer")
         self.check("Simple.\n" + END + "\n\n2", "Simple.\n", "2")
 
+    def test_unclosed_fence_before_standalone_think_end_tool_call_3d4690dd606b(self):
+        tools = [{"name": "bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}]
+        text = (
+            "Let me check the draft:\n```python\nx = 1\n"
+            + END
+            + "\n\n<tool_call>\n<function=bash>\n<parameter=command>\nnpm outdated 2>/dev/null\n</parameter>\n</function>\n</tool_call>"
+        )
+        for step in (1, 2, 7, 100000):
+            p = OutputParser(thinking=True, tools=tools)
+            ev = []
+            for k in range(0, max(len(text), 1), step):
+                ev += p.feed(text[k:k + step])
+            ev += p.finish()
+            reasoning = "".join(e.text for e in ev if e.kind == "reasoning")
+            tool_calls = [e for e in ev if e.kind == "tool_call"]
+            self.assertEqual(len(tool_calls), 1, (step, ev))
+            self.assertEqual(tool_calls[0].call.name, "bash", (step, tool_calls))
+            self.assertNotIn(END, reasoning, (step, reasoning))
+
+    def test_unclosed_fence_before_standalone_think_end_content(self):
+        self.check("Draft:\n```\ncode\n" + END + "\n\nHere is the fix.", "Draft:\n```\ncode\n", "Here is the fix.")
+
+    def test_inline_code_span_still_stays_in_reasoning(self):
+        self.check(
+            "format is `...<think>R" + END + "C...`\n" + END + "\n\nDone.",
+            "format is `...<think>R" + END + "C...`\n",
+            "Done.",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

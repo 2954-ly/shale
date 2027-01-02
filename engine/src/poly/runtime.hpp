@@ -21,8 +21,8 @@ namespace strata::poly {
 
 constexpr uint32_t kTypeF32 = 0, kTypeBF16 = 30;
 constexpr int kMaxUsed = 32;
-constexpr int kSumRows = 32;        // routed experts one launch adds into their tokens' rows (ScaledRows)
-constexpr int kSlots = 32;          // the most cached experts one launch multiplies (kernels::MmvqSlots), = kSumRows:
+constexpr int kSumRows = 64;        // SHALE_Q38_WAVE32_SLOTS64_PF_FINAL: 64 slots covers 100% of win=8
+constexpr int kSlots = 64;          // the most cached experts one launch multiplies (kernels::MmvqSlots), = kSumRows:
                                     // 32 where kernels::native_mmvq_slots_wide(), 8 otherwise (engine.cpp)
 constexpr int kCpuRows = 8;         // tokens whose CPU experts one call computes; a window has no more
 // From this many tokens, a call runs its routed experts on the GPU alone and copies the ones that are not cached

@@ -783,107 +783,6 @@ template <> struct SoaTraits<12> {
     static constexpr bool kHasGrid = false;
     __device__ __forceinline__ static const uint4* grid_src4() { return nullptr; }
 };
-// ---- SHALE_V082_Q6K_Q80_SOA_MOE_V3: Q6_K (T=14) & Q8_0 (T=8) pure-ALU 0-SMEM-codebook dp4a helpers ----
-__device__ __forceinline__ int q6k_sub32(uint32_t v) {
-    return (int) (((v | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
-}
-
-__device__ __forceinline__ void subblock_dp4a_q6k_m1(
-    uint4 ql, uint2 qh, const int (&xv)[8], int& s_lo, int& s_hi) {
-    int lo = 0, hi = 0;
-    lo = soa_dp4a(q6k_sub32((ql.x & 0x0F0F0F0Fu)        | ((qh.x << 4) & 0x30303030u)), xv[0], lo);
-    lo = soa_dp4a(q6k_sub32(((ql.x >> 4) & 0x0F0F0F0Fu) | ((qh.x << 2) & 0x30303030u)), xv[1], lo);
-    lo = soa_dp4a(q6k_sub32((ql.y & 0x0F0F0F0Fu)        | ( qh.x       & 0x30303030u)), xv[2], lo);
-    lo = soa_dp4a(q6k_sub32(((ql.y >> 4) & 0x0F0F0F0Fu) | ((qh.x >> 2) & 0x30303030u)), xv[3], lo);
-    hi = soa_dp4a(q6k_sub32((ql.z & 0x0F0F0F0Fu)        | ((qh.y << 4) & 0x30303030u)), xv[4], hi);
-    hi = soa_dp4a(q6k_sub32(((ql.z >> 4) & 0x0F0F0F0Fu) | ((qh.y << 2) & 0x30303030u)), xv[5], hi);
-    hi = soa_dp4a(q6k_sub32((ql.w & 0x0F0F0F0Fu)        | ( qh.y       & 0x30303030u)), xv[6], hi);
-    hi = soa_dp4a(q6k_sub32(((ql.w >> 4) & 0x0F0F0F0Fu) | ((qh.y >> 2) & 0x30303030u)), xv[7], hi);
-    s_lo = lo; s_hi = hi;
-}
-
-template <int M>
-__device__ __forceinline__ void subblock_dp4a_q6k_gu_smem(
-    uint4 ql, uint2 qh, const int* __restrict__ s_xq, int lane, int (&s_lo)[M], int (&s_hi)[M]) {
-    auto step2 = [&](uint32_t u0, uint32_t u1, uint32_t h, int base_j, int (&dst)[M]) {
-        const int w0 = q6k_sub32((u0 & 0x0F0F0F0Fu)        | ((h << 4) & 0x30303030u));
-        const int w1 = q6k_sub32(((u0 >> 4) & 0x0F0F0F0Fu) | ((h << 2) & 0x30303030u));
-        const int w2 = q6k_sub32((u1 & 0x0F0F0F0Fu)        | ( h       & 0x30303030u));
-        const int w3 = q6k_sub32(((u1 >> 4) & 0x0F0F0F0Fu) | ((h >> 2) & 0x30303030u));
-#pragma unroll
-        for (int t = 0; t < M; ++t) {
-            const int* base = s_xq + t * 512 + lane;
-            dst[t] = soa_dp4a(w0, base[(base_j + 0) * 32], dst[t]);
-            dst[t] = soa_dp4a(w1, base[(base_j + 1) * 32], dst[t]);
-            dst[t] = soa_dp4a(w2, base[(base_j + 2) * 32], dst[t]);
-            dst[t] = soa_dp4a(w3, base[(base_j + 3) * 32], dst[t]);
-        }
-    };
-    step2(ql.x, ql.y, qh.x, 0, s_lo);
-    step2(ql.z, ql.w, qh.y, 4, s_hi);
-}
-
-template <int M>
-__device__ __forceinline__ void subblock_dp4a_q6k_u4(
-    uint4 ql, uint2 qh, const int4* __restrict__ s_xq4, int sb_idx, int sb_stride_u4,
-    int (&s_lo)[M], int (&s_hi)[M]) {
-    auto step2 = [&](uint32_t u0, uint32_t u1, uint32_t h, int u4_off, int (&dst)[M]) {
-        const int w0 = q6k_sub32((u0 & 0x0F0F0F0Fu)        | ((h << 4) & 0x30303030u));
-        const int w1 = q6k_sub32(((u0 >> 4) & 0x0F0F0F0Fu) | ((h << 2) & 0x30303030u));
-        const int w2 = q6k_sub32((u1 & 0x0F0F0F0Fu)        | ( h       & 0x30303030u));
-        const int w3 = q6k_sub32(((u1 >> 4) & 0x0F0F0F0Fu) | ((h >> 2) & 0x30303030u));
-#pragma unroll
-        for (int t = 0; t < M; ++t) {
-            const int4 xv = s_xq4[t * sb_stride_u4 + sb_idx * 2 + u4_off];
-            dst[t] = soa_dp4a(w0, xv.x, dst[t]);
-            dst[t] = soa_dp4a(w1, xv.y, dst[t]);
-            dst[t] = soa_dp4a(w2, xv.z, dst[t]);
-            dst[t] = soa_dp4a(w3, xv.w, dst[t]);
-        }
-    };
-    step2(ql.x, ql.y, qh.x, 0, s_lo);
-    step2(ql.z, ql.w, qh.y, 1, s_hi);
-}
-
-__device__ __forceinline__ int subblock_dp4a_q8_m1(uint4 q0, uint4 q1, const int (&xv)[8]) {
-    int s = 0;
-    s = soa_dp4a((int) q0.x, xv[0], s);
-    s = soa_dp4a((int) q0.y, xv[1], s);
-    s = soa_dp4a((int) q0.z, xv[2], s);
-    s = soa_dp4a((int) q0.w, xv[3], s);
-    s = soa_dp4a((int) q1.x, xv[4], s);
-    s = soa_dp4a((int) q1.y, xv[5], s);
-    s = soa_dp4a((int) q1.z, xv[6], s);
-    s = soa_dp4a((int) q1.w, xv[7], s);
-    return s;
-}
-
-template <int M>
-__device__ __forceinline__ void subblock_dp4a_q8_half_gu_smem(
-    uint4 q4, const int* __restrict__ s_xq, int lane, int j_off, int (&sumi)[M]) {
-#pragma unroll
-    for (int t = 0; t < M; ++t) {
-        const int* base = s_xq + t * 512 + lane;
-        sumi[t] = soa_dp4a((int) q4.x, base[(j_off + 0) * 32], sumi[t]);
-        sumi[t] = soa_dp4a((int) q4.y, base[(j_off + 1) * 32], sumi[t]);
-        sumi[t] = soa_dp4a((int) q4.z, base[(j_off + 2) * 32], sumi[t]);
-        sumi[t] = soa_dp4a((int) q4.w, base[(j_off + 3) * 32], sumi[t]);
-    }
-}
-
-template <int M>
-__device__ __forceinline__ void subblock_dp4a_q8_half_u4(
-    uint4 q4, const int4* __restrict__ s_xq4, int sb_idx, int u4_off, int sb_stride_u4, int (&sumi)[M]) {
-#pragma unroll
-    for (int t = 0; t < M; ++t) {
-        const int4 xv = s_xq4[t * sb_stride_u4 + sb_idx * 2 + u4_off];
-        sumi[t] = soa_dp4a((int) q4.x, xv.x, sumi[t]);
-        sumi[t] = soa_dp4a((int) q4.y, xv.y, sumi[t]);
-        sumi[t] = soa_dp4a((int) q4.z, xv.z, sumi[t]);
-        sumi[t] = soa_dp4a((int) q4.w, xv.w, sumi[t]);
-    }
-}
-
 template <> struct SoaTraits<13> {
     using GuTile = GateUpSoaTile16_Q5K;
     using DnTile = DownSlice8Tile64_Q5K;
@@ -893,26 +792,8 @@ template <> struct SoaTraits<13> {
     static constexpr bool kHasGrid = false;
     __device__ __forceinline__ static const uint4* grid_src4() { return nullptr; }
 };
-template <> struct SoaTraits<14> {
-    using GuTile = GateUpSoaTile16_Q6K;
-    using DnTile = DownSlice8Tile64_Q6K;
-    using ScaleT = uint16_t;
-    static constexpr size_t kBlkBytes = 210u;
-    static constexpr int kGridWords = 4;
-    static constexpr bool kHasGrid = false;
-    __device__ __forceinline__ static const uint4* grid_src4() { return nullptr; }
-};
-template <> struct SoaTraits<8> {
-    using GuTile = GateUpSoaTile16_Q8_0;
-    using DnTile = DownSlice8Tile64_Q8_0;
-    using ScaleT = uint32_t;
-    static constexpr size_t kBlkBytes = 272u;
-    static constexpr int kGridWords = 4;
-    static constexpr bool kHasGrid = false;
-    __device__ __forceinline__ static const uint4* grid_src4() { return nullptr; }
-};
 
-// ---- SHALE_V082_IQ4XS_SOA_MOE_V1: IQ4_XS (T=23) pure-ALU 0-SMEM-codebook __byte_perm + dp4a helpers ----
+// ---- SHALE_V07_GSQ_IQ4XS_FAST: IQ4_XS (T=23) pure-ALU 0-SMEM-codebook __byte_perm + dp4a helpers ----
 // Codebook: {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113}
 __device__ __forceinline__ void soa_iq4nl_table16(uint32_t q4, int& lo, int& hi) {
     constexpr uint32_t t0 = 0xBFAD9881u;
@@ -1031,34 +912,6 @@ __device__ __forceinline__ float gu_pair_m1(
         const float sum_d = rdx0 * (float) (s0 * sc0) + rdx1 * (float) (s1 * sc1);
         const float sum_m = rsx0 * (float) m0 + rsx1 * (float) m1;
         return d_sb * sum_d - dmin_sb * sum_m;
-    } else if constexpr (T == 14) {
-        const uint16_t dv = (lane < 8) ? __ldcs(Tile->d + lr * 8 + lane) : 0;
-        const float d_sb = __half2float(__ushort_as_half((uint16_t) __shfl_sync(0xffffffffu, (int) dv, sb)));
-        const uint32_t sc32 = __ldcs(Tile->scales + ti);
-        const uint4 ql0 = __ldcs(reinterpret_cast<const uint4*>(Tile->ql_ev) + ti);
-        const uint2 qh0 = __ldcs(reinterpret_cast<const uint2*>(Tile->qh_ev) + ti);
-        int s0_lo, s0_hi, s1_lo, s1_hi;
-        subblock_dp4a_q6k_m1(ql0, qh0, rx0, s0_lo, s0_hi);
-        const uint4 ql1 = __ldcs(reinterpret_cast<const uint4*>(Tile->ql_od) + ti);
-        const uint2 qh1 = __ldcs(reinterpret_cast<const uint2*>(Tile->qh_od) + ti);
-        subblock_dp4a_q6k_m1(ql1, qh1, rx1, s1_lo, s1_hi);
-        const int sc00 = (int) (int8_t) (sc32 & 0xFFu);
-        const int sc01 = (int) (int8_t) ((sc32 >> 8) & 0xFFu);
-        const int sc10 = (int) (int8_t) ((sc32 >> 16) & 0xFFu);
-        const int sc11 = (int) (int8_t) ((sc32 >> 24) & 0xFFu);
-        return d_sb * (rdx0 * (float) (s0_lo * sc00 + s0_hi * sc01) +
-                       rdx1 * (float) (s1_lo * sc10 + s1_hi * sc11));
-    } else if constexpr (T == 8) {
-        const uint32_t d2 = __ldcs(Tile->d2 + ti);
-        const float d0 = __half2float(__ushort_as_half((uint16_t) (d2 & 0xFFFFu)));
-        const float d1 = __half2float(__ushort_as_half((uint16_t) (d2 >> 16)));
-        const uint4 q00 = __ldcs(reinterpret_cast<const uint4*>(Tile->qs_ev0) + ti);
-        const uint4 q01 = __ldcs(reinterpret_cast<const uint4*>(Tile->qs_ev1) + ti);
-        const int s0 = subblock_dp4a_q8_m1(q00, q01, rx0);
-        const uint4 q10 = __ldcs(reinterpret_cast<const uint4*>(Tile->qs_od0) + ti);
-        const uint4 q11 = __ldcs(reinterpret_cast<const uint4*>(Tile->qs_od1) + ti);
-        const int s1 = subblock_dp4a_q8_m1(q10, q11, rx1);
-        return d0 * rdx0 * (float) s0 + d1 * rdx1 * (float) s1;
     } else if constexpr (T == 23) {
         const uint32_t dshv = (lane < 8) ? __ldcs(Tile->d_sh + lr * 8 + lane) : 0u;
         const uint32_t d_sh = (uint32_t) __shfl_sync(0xffffffffu, (int) dshv, sb);
@@ -1142,7 +995,7 @@ __device__ __forceinline__ float gu_pair_m1(
     }
 }
 
-// SHALE_V08_TP2_PHASE3_STEP3B: Fused Single-SMEM-Read Q4_K (T=12) Gate+Up helper (2x fewer SMEM loads, 0 intermediate s_h_buf roundtrip, 0 spill)
+// SHALE_V07_GSQ_TURBO_WAVE2: Single-SMEM-Read Fused Gate+Up for Q4_K (T=12) & IQ4_XS (T=23) (2x fewer SMEM loads, 0 spill)
 template <int M>
 __device__ __forceinline__ void subblock_dp4a_q4k_gu_smem_pair(
     uint4 qg, uint4 qu, const int* __restrict__ s_xq, int lane,
@@ -1221,181 +1074,6 @@ __device__ __forceinline__ void gu_pair_smem_fused_q4k(
     }
 }
 
-// SHALE_V082_Q6K_Q80_SOA_MOE_V3: Single-SMEM-Read Fused Gate+Up for Q5_K (T=13, 32/40 layers of v4_q6k!)
-template <int M>
-__device__ __forceinline__ void subblock_dp4a_q5k_gu_smem_pair(
-    uint4 qg, uint32_t qhg, uint4 qu, uint32_t qhu, const int* __restrict__ s_xq, int lane,
-    int (&sumg)[M], int (&sumu)[M]) {
-    auto step2 = [&](uint32_t g0, uint32_t g1, uint32_t u0, uint32_t u1, int base_j,
-                     uint32_t hg0, uint32_t hg1, uint32_t hg2, uint32_t hg3,
-                     uint32_t hu0, uint32_t hu1, uint32_t hu2, uint32_t hu3) {
-        const int wg0 = (int) ((g0 & 0x0F0F0F0Fu)        | hg0);
-        const int wg1 = (int) (((g0 >> 4) & 0x0F0F0F0Fu) | hg1);
-        const int wg2 = (int) ((g1 & 0x0F0F0F0Fu)        | hg2);
-        const int wg3 = (int) (((g1 >> 4) & 0x0F0F0F0Fu) | hg3);
-        const int wu0 = (int) ((u0 & 0x0F0F0F0Fu)        | hu0);
-        const int wu1 = (int) (((u0 >> 4) & 0x0F0F0F0Fu) | hu1);
-        const int wu2 = (int) ((u1 & 0x0F0F0F0Fu)        | hu2);
-        const int wu3 = (int) (((u1 >> 4) & 0x0F0F0F0Fu) | hu3);
-#pragma unroll
-        for (int t = 0; t < M; ++t) {
-            const int* base = s_xq + t * 512 + lane;
-            const int x0 = base[(base_j + 0) * 32];
-            const int x1 = base[(base_j + 1) * 32];
-            const int x2 = base[(base_j + 2) * 32];
-            const int x3 = base[(base_j + 3) * 32];
-            sumg[t] = soa_dp4a(wg0, x0, sumg[t]);
-            sumu[t] = soa_dp4a(wu0, x0, sumu[t]);
-            sumg[t] = soa_dp4a(wg1, x1, sumg[t]);
-            sumu[t] = soa_dp4a(wu1, x1, sumu[t]);
-            sumg[t] = soa_dp4a(wg2, x2, sumg[t]);
-            sumu[t] = soa_dp4a(wu2, x2, sumu[t]);
-            sumg[t] = soa_dp4a(wg3, x3, sumg[t]);
-            sumu[t] = soa_dp4a(wu3, x3, sumu[t]);
-        }
-    };
-    step2(qg.x, qg.y, qu.x, qu.y, 0,
-          (qhg << 4) & 0x10101010u, (qhg << 3) & 0x10101010u, (qhg << 2) & 0x10101010u, (qhg << 1) & 0x10101010u,
-          (qhu << 4) & 0x10101010u, (qhu << 3) & 0x10101010u, (qhu << 2) & 0x10101010u, (qhu << 1) & 0x10101010u);
-    step2(qg.z, qg.w, qu.z, qu.w, 4,
-           qhg       & 0x10101010u, (qhg >> 1) & 0x10101010u, (qhg >> 2) & 0x10101010u, (qhg >> 3) & 0x10101010u,
-           qhu       & 0x10101010u, (qhu >> 1) & 0x10101010u, (qhu >> 2) & 0x10101010u, (qhu >> 3) & 0x10101010u);
-}
-
-template <int M>
-__device__ __forceinline__ void gu_pair_smem_fused_q5k(
-    const GateUpSoaTile16_Q5K* Tg, const GateUpSoaTile16_Q5K* Tu, int lr, int lane, int sb, int b0, int b1,
-    const int* __restrict__ s_xq, const float* __restrict__ s_dx, int dx_stride,
-    const float* __restrict__ s_sx, float (&out_g)[M], float (&out_u)[M]) {
-    const int ti = lr * 32 + lane;
-    const uint32_t dmv_g = (lane < 8) ? __ldcs(Tg->dm + lr * 8 + lane) : 0u;
-    const uint32_t dmv_u = (lane < 8) ? __ldcs(Tu->dm + lr * 8 + lane) : 0u;
-    const uint4 qg0 = __ldcs(reinterpret_cast<const uint4*>(Tg->qs_ev) + ti);
-    const uint4 qu0 = __ldcs(reinterpret_cast<const uint4*>(Tu->qs_ev) + ti);
-    const uint2 qhg = __ldcs(reinterpret_cast<const uint2*>(Tg->qh) + ti);
-    const uint2 qhu = __ldcs(reinterpret_cast<const uint2*>(Tu->qh) + ti);
-    const uint32_t scg = (uint32_t) __ldcs(Tg->sc_lo + ti) | ((uint32_t) __ldcs(Tg->sc_hi + ti) << 16);
-    const uint32_t scu = (uint32_t) __ldcs(Tu->sc_lo + ti) | ((uint32_t) __ldcs(Tu->sc_hi + ti) << 16);
-
-    const uint32_t dm_g = (uint32_t) __shfl_sync(0xffffffffu, (int) dmv_g, sb);
-    const uint32_t dm_u = (uint32_t) __shfl_sync(0xffffffffu, (int) dmv_u, sb);
-    const float d_g    = __half2float(__ushort_as_half((uint16_t) (dm_g & 0xFFFFu)));
-    const float dmin_g = __half2float(__ushort_as_half((uint16_t) (dm_g >> 16)));
-    const float d_u    = __half2float(__ushort_as_half((uint16_t) (dm_u & 0xFFFFu)));
-    const float dmin_u = __half2float(__ushort_as_half((uint16_t) (dm_u >> 16)));
-
-    int sg[M] = {}, su[M] = {};
-    subblock_dp4a_q5k_gu_smem_pair<M>(qg0, qhg.x, qu0, qhu.x, s_xq, lane, sg, su);
-    const float dwg0 = d_g * (float) (scg & 63u), mwg0 = dmin_g * (float) ((scg >> 6) & 63u);
-    const float dwu0 = d_u * (float) (scu & 63u), mwu0 = dmin_u * (float) ((scu >> 6) & 63u);
-#pragma unroll
-    for (int t = 0; t < M; ++t) {
-        const float dx0 = s_dx[t * dx_stride + b0];
-        const float sx0 = s_sx[t * dx_stride + b0];
-        out_g[t] = fmaf(dwg0 * dx0, (float) sg[t], -mwg0 * sx0);
-        out_u[t] = fmaf(dwu0 * dx0, (float) su[t], -mwu0 * sx0);
-        sg[t] = 0; su[t] = 0;
-    }
-
-    const uint4 qg1 = __ldcs(reinterpret_cast<const uint4*>(Tg->qs_od) + ti);
-    const uint4 qu1 = __ldcs(reinterpret_cast<const uint4*>(Tu->qs_od) + ti);
-    subblock_dp4a_q5k_gu_smem_pair<M>(qg1, qhg.y, qu1, qhu.y, s_xq + 256, lane, sg, su);
-    const float dwg1 = d_g * (float) ((scg >> 12) & 63u), mwg1 = dmin_g * (float) ((scg >> 18) & 63u);
-    const float dwu1 = d_u * (float) ((scu >> 12) & 63u), mwu1 = dmin_u * (float) ((scu >> 18) & 63u);
-#pragma unroll
-    for (int t = 0; t < M; ++t) {
-        const float dx1 = s_dx[t * dx_stride + b1];
-        const float sx1 = s_sx[t * dx_stride + b1];
-        out_g[t] += fmaf(dwg1 * dx1, (float) sg[t], -mwg1 * sx1);
-        out_u[t] += fmaf(dwu1 * dx1, (float) su[t], -mwu1 * sx1);
-    }
-}
-
-// SHALE_V082_Q6K_Q80_SOA_MOE_V3: Single-SMEM-Read Quarter-Block Fused Gate+Up for Q6_K (T=14, 100% bit-exact, ultra-low reg, 0-spill!)
-template <int M>
-__device__ __forceinline__ void subblock_dp4a_q6k_q16_gu_smem_pair(
-    uint32_t g0, uint32_t g1, uint32_t hg, uint32_t u0, uint32_t u1, uint32_t hu,
-    const int* __restrict__ s_xq, int lane, int base_j, int (&sumg)[M], int (&sumu)[M]) {
-    const int wg0 = q6k_sub32((g0 & 0x0F0F0F0Fu)        | ((hg << 4) & 0x30303030u));
-    const int wg1 = q6k_sub32(((g0 >> 4) & 0x0F0F0F0Fu) | ((hg << 2) & 0x30303030u));
-    const int wg2 = q6k_sub32((g1 & 0x0F0F0F0Fu)        | ( hg       & 0x30303030u));
-    const int wg3 = q6k_sub32(((g1 >> 4) & 0x0F0F0F0Fu) | ((hg >> 2) & 0x30303030u));
-    const int wu0 = q6k_sub32((u0 & 0x0F0F0F0Fu)        | ((hu << 4) & 0x30303030u));
-    const int wu1 = q6k_sub32(((u0 >> 4) & 0x0F0F0F0Fu) | ((hu << 2) & 0x30303030u));
-    const int wu2 = q6k_sub32((u1 & 0x0F0F0F0Fu)        | ( hu       & 0x30303030u));
-    const int wu3 = q6k_sub32(((u1 >> 4) & 0x0F0F0F0Fu) | ((hu >> 2) & 0x30303030u));
-#pragma unroll
-    for (int t = 0; t < M; ++t) {
-        const int* base = s_xq + t * 512 + lane;
-        const int x0 = base[(base_j + 0) * 32];
-        const int x1 = base[(base_j + 1) * 32];
-        const int x2 = base[(base_j + 2) * 32];
-        const int x3 = base[(base_j + 3) * 32];
-        sumg[t] = soa_dp4a(wg0, x0, sumg[t]);
-        sumu[t] = soa_dp4a(wu0, x0, sumu[t]);
-        sumg[t] = soa_dp4a(wg1, x1, sumg[t]);
-        sumu[t] = soa_dp4a(wu1, x1, sumu[t]);
-        sumg[t] = soa_dp4a(wg2, x2, sumg[t]);
-        sumu[t] = soa_dp4a(wu2, x2, sumu[t]);
-        sumg[t] = soa_dp4a(wg3, x3, sumg[t]);
-        sumu[t] = soa_dp4a(wu3, x3, sumu[t]);
-    }
-}
-
-template <int M>
-__device__ __forceinline__ void gu_pair_smem_fused_q6k(
-    const GateUpSoaTile16_Q6K* Tg, const GateUpSoaTile16_Q6K* Tu, int lr, int lane, int sb, int b0, int b1,
-    const int* __restrict__ s_xq, const float* __restrict__ s_dx, int dx_stride,
-    float (&out_g)[M], float (&out_u)[M]) {
-    const int ti = lr * 32 + lane;
-    const uint16_t dv_g = (lane < 8) ? __ldcs(Tg->d + lr * 8 + lane) : 0;
-    const uint16_t dv_u = (lane < 8) ? __ldcs(Tu->d + lr * 8 + lane) : 0;
-    const uint32_t scg = __ldcs(Tg->scales + ti);
-    const uint32_t scu = __ldcs(Tu->scales + ti);
-    const float d_g = __half2float(__ushort_as_half((uint16_t) __shfl_sync(0xffffffffu, (int) dv_g, sb)));
-    const float d_u = __half2float(__ushort_as_half((uint16_t) __shfl_sync(0xffffffffu, (int) dv_u, sb)));
-
-    {
-        const uint4 qlg0 = __ldcs(reinterpret_cast<const uint4*>(Tg->ql_ev) + ti);
-        const uint2 qhg0 = __ldcs(reinterpret_cast<const uint2*>(Tg->qh_ev) + ti);
-        const uint4 qlu0 = __ldcs(reinterpret_cast<const uint4*>(Tu->ql_ev) + ti);
-        const uint2 qhu0 = __ldcs(reinterpret_cast<const uint2*>(Tu->qh_ev) + ti);
-        int sg[M] = {}, su[M] = {}, ag[M], au[M];
-        subblock_dp4a_q6k_q16_gu_smem_pair<M>(qlg0.x, qlg0.y, qhg0.x, qlu0.x, qlu0.y, qhu0.x, s_xq, lane, 0, sg, su);
-        const int scg00 = (int) (int8_t) (scg & 0xFFu), scu00 = (int) (int8_t) (scu & 0xFFu);
-#pragma unroll
-        for (int t = 0; t < M; ++t) { ag[t] = sg[t] * scg00; au[t] = su[t] * scu00; sg[t] = 0; su[t] = 0; }
-        subblock_dp4a_q6k_q16_gu_smem_pair<M>(qlg0.z, qlg0.w, qhg0.y, qlu0.z, qlu0.w, qhu0.y, s_xq, lane, 4, sg, su);
-        const int scg01 = (int) (int8_t) ((scg >> 8) & 0xFFu), scu01 = (int) (int8_t) ((scu >> 8) & 0xFFu);
-#pragma unroll
-        for (int t = 0; t < M; ++t) {
-            const float dx0 = s_dx[t * dx_stride + b0];
-            out_g[t] = dx0 * (float) (ag[t] + sg[t] * scg01);
-            out_u[t] = dx0 * (float) (au[t] + su[t] * scu01);
-        }
-    }
-    {
-        const uint4 qlg1 = __ldcs(reinterpret_cast<const uint4*>(Tg->ql_od) + ti);
-        const uint2 qhg1 = __ldcs(reinterpret_cast<const uint2*>(Tg->qh_od) + ti);
-        const uint4 qlu1 = __ldcs(reinterpret_cast<const uint4*>(Tu->ql_od) + ti);
-        const uint2 qhu1 = __ldcs(reinterpret_cast<const uint2*>(Tu->qh_od) + ti);
-        int sg[M] = {}, su[M] = {}, ag[M], au[M];
-        subblock_dp4a_q6k_q16_gu_smem_pair<M>(qlg1.x, qlg1.y, qhg1.x, qlu1.x, qlu1.y, qhu1.x, s_xq + 256, lane, 0, sg, su);
-        const int scg10 = (int) (int8_t) ((scg >> 16) & 0xFFu), scu10 = (int) (int8_t) ((scu >> 16) & 0xFFu);
-#pragma unroll
-        for (int t = 0; t < M; ++t) { ag[t] = sg[t] * scg10; au[t] = su[t] * scu10; sg[t] = 0; su[t] = 0; }
-        subblock_dp4a_q6k_q16_gu_smem_pair<M>(qlg1.z, qlg1.w, qhg1.y, qlu1.z, qlu1.w, qhu1.y, s_xq + 256, lane, 4, sg, su);
-        const int scg11 = (int) (int8_t) ((scg >> 24) & 0xFFu), scu11 = (int) (int8_t) ((scu >> 24) & 0xFFu);
-#pragma unroll
-        for (int t = 0; t < M; ++t) {
-            const float dx1 = s_dx[t * dx_stride + b1];
-            out_g[t] = d_g * (out_g[t] + dx1 * (float) (ag[t] + sg[t] * scg11));
-            out_u[t] = d_u * (out_u[t] + dx1 * (float) (au[t] + su[t] * scu11));
-        }
-    }
-}
-
-// SHALE_V082_IQ4XS_SOA_MOE_V1: Single-SMEM-Read Fused Gate+Up for IQ4_XS (T=23, 32/40 layers of GSQ-RCO-Q4_K_S!)
 template <int M>
 __device__ __forceinline__ void subblock_dp4a_iq4xs_gu_smem_pair(
     uint4 qg, uint4 qu, const int* __restrict__ s_xq, int lane, int (&sumg)[M], int (&sumu)[M]) {
@@ -1506,64 +1184,14 @@ __device__ __forceinline__ void gu_pair_smem(
             }
         }
         return;
-    } else if constexpr (T == 14) {
-        const uint16_t dv = (lane < 8) ? __ldcs(Tile->d + lr * 8 + lane) : 0;
-        const float d_sb = __half2float(__ushort_as_half((uint16_t) __shfl_sync(0xffffffffu, (int) dv, sb)));
-        const uint32_t sc32 = __ldcs(Tile->scales + ti);
-        const int sc00 = (int) (int8_t) (sc32 & 0xFFu);
-        const int sc01 = (int) (int8_t) ((sc32 >> 8) & 0xFFu);
-        int s_lo[M] = {}, s_hi[M] = {};
-        {
-            const uint4 ql0 = __ldcs(reinterpret_cast<const uint4*>(Tile->ql_ev) + ti);
-            const uint2 qh0 = __ldcs(reinterpret_cast<const uint2*>(Tile->qh_ev) + ti);
-            subblock_dp4a_q6k_gu_smem<M>(ql0, qh0, s_xq, lane, s_lo, s_hi);
-        }
-#pragma unroll
-        for (int t = 0; t < M; ++t) {
-            out[t] = s_dx[t * dx_stride + b0] * (float) (s_lo[t] * sc00 + s_hi[t] * sc01);
-            s_lo[t] = 0; s_hi[t] = 0;
-        }
-        const int sc10 = (int) (int8_t) ((sc32 >> 16) & 0xFFu);
-        const int sc11 = (int) (int8_t) ((sc32 >> 24) & 0xFFu);
-        {
-            const uint4 ql1 = __ldcs(reinterpret_cast<const uint4*>(Tile->ql_od) + ti);
-            const uint2 qh1 = __ldcs(reinterpret_cast<const uint2*>(Tile->qh_od) + ti);
-            subblock_dp4a_q6k_gu_smem<M>(ql1, qh1, s_xq + 256, lane, s_lo, s_hi);
-        }
-#pragma unroll
-        for (int t = 0; t < M; ++t) {
-            out[t] = d_sb * (out[t] + s_dx[t * dx_stride + b1] * (float) (s_lo[t] * sc10 + s_hi[t] * sc11));
-        }
-        return;
-    } else if constexpr (T == 8) {
-        const uint32_t d2 = __ldcs(Tile->d2 + ti);
-        int s[M] = {};
-        subblock_dp4a_q8_half_gu_smem<M>(__ldcs(reinterpret_cast<const uint4*>(Tile->qs_ev0) + ti), s_xq, lane, 0, s);
-        subblock_dp4a_q8_half_gu_smem<M>(__ldcs(reinterpret_cast<const uint4*>(Tile->qs_ev1) + ti), s_xq, lane, 4, s);
-        const float d0 = __half2float(__ushort_as_half((uint16_t) (d2 & 0xFFFFu)));
-#pragma unroll
-        for (int t = 0; t < M; ++t) {
-            out[t] = d0 * s_dx[t * dx_stride + b0] * (float) s[t];
-            s[t] = 0;
-        }
-        subblock_dp4a_q8_half_gu_smem<M>(__ldcs(reinterpret_cast<const uint4*>(Tile->qs_od0) + ti), s_xq + 256, lane, 0, s);
-        subblock_dp4a_q8_half_gu_smem<M>(__ldcs(reinterpret_cast<const uint4*>(Tile->qs_od1) + ti), s_xq + 256, lane, 4, s);
-        const float d1 = __half2float(__ushort_as_half((uint16_t) (d2 >> 16)));
-#pragma unroll
-        for (int t = 0; t < M; ++t) {
-            out[t] += d1 * s_dx[t * dx_stride + b1] * (float) s[t];
-        }
-        return;
     } else if constexpr (T == 23) {
         const uint32_t dshv = (lane < 8) ? __ldcs(Tile->d_sh + lr * 8 + lane) : 0u;
         const uint32_t d_sh = (uint32_t) __shfl_sync(0xffffffffu, (int) dshv, sb);
         const float d_sb = __half2float(__ushort_as_half((uint16_t) (d_sh & 0xFFFFu)));
         const uint32_t sc_l = (uint32_t) __ldcs(Tile->scales_l + ti);
         const uint32_t sh4  = (d_sh >> (16 + 4 * (lane & 3))) & 0xFu;
-        const int ls0 = (int) ((sc_l & 0xFu) | ((sh4 & 3u) << 4)) - 32;
-        const int ls1 = (int) ((sc_l >> 4)   | ((sh4 & 0xCu) << 2)) - 32;
-        const float d0 = d_sb * (float) ls0;
-        const float d1 = d_sb * (float) ls1;
+        const float d0 = d_sb * (float) ((int) ((sc_l & 0xFu) | ((sh4 & 3u) << 4)) - 32);
+        const float d1 = d_sb * (float) ((int) ((sc_l >> 4)   | ((sh4 & 0xCu) << 2)) - 32);
         int s[M] = {};
         {
             const uint4 q0 = __ldcs(reinterpret_cast<const uint4*>(Tile->qs_ev) + ti);
@@ -1695,21 +1323,7 @@ template <> struct DnRaw<13> {
     uint32_t sc24;
     uint32_t dmv;
 };
-// SHALE_V082_Q6K_Q80_SOA_MOE_V3: True 2-stage pipeline for Q6_K Down (ev+sc32+dv prefetched in load_dn_raw, od overlapped in eval_dn_raw!)
-template <> struct DnRaw<14> {
-    const DownSlice8Tile64_Q6K* tile;
-    int      lr64;
-    uint4    ql0;
-    uint2    qh0;
-    uint32_t sc32;
-    uint16_t dv;
-};
-template <> struct DnRaw<8> {
-    const DownSlice8Tile64_Q8_0* tile;
-    int      lr64;
-    uint32_t d2;
-};
-// SHALE_V082_IQ4XS_SOA_MOE_V1: Ultra-compact 9-reg DnRaw<23> (smaller than Q4_K's 10 regs!) for full 2-stage Down prefetch at 0-spill!
+// SHALE_V07_GSQ_IQ4XS_FAST: Ultra-compact 9-reg DnRaw<23> (smaller than Q4_K's 10 regs) for 0-spill 2-stage Down prefetch
 template <> struct DnRaw<23> {
     uint4    qv0;
     uint4    qv1;
@@ -1728,20 +1342,8 @@ __device__ __forceinline__ DnRaw<T> load_dn_raw_with_d(
         r.sc_d = (dv & 0xFFFFu) | (ls0 << 16) | (ls1 << 24);
         r.qv0  = __ldcs(reinterpret_cast<const uint4*>(Tile->qs_ev) + lr64);
         r.qv1  = __ldcs(reinterpret_cast<const uint4*>(Tile->qs_od) + lr64);
-    } else if constexpr (T == 14) {
-        (void) q_pair;
-        r.tile = Tile;
-        r.lr64 = lr64;
-        r.ql0  = __ldcs(reinterpret_cast<const uint4*>(Tile->ql_ev) + lr64);
-        r.qh0  = __ldcs(reinterpret_cast<const uint2*>(Tile->qh_ev) + lr64);
-        r.sc32 = __ldcs(Tile->scales + lr64);
-        r.dv   = dv;
-    } else if constexpr (T == 8) {
-        (void) dv;
-        r.tile = Tile;
-        r.lr64 = lr64;
-        r.d2   = __ldcs(Tile->d2 + lr64);
     } else if constexpr (T == 12) {
+        (void) q_pair;
         r.dmv  = dv;
         r.qv0  = __ldcs(reinterpret_cast<const uint4*>(Tile->qs_ev) + lr64);
         r.qv1  = __ldcs(reinterpret_cast<const uint4*>(Tile->qs_od) + lr64);
@@ -1789,12 +1391,7 @@ __device__ __forceinline__ DnRaw<T> load_dn_raw_with_d(
 template <int T>
 __device__ __forceinline__ DnRaw<T> load_dn_raw(
     const typename SoaTraits<T>::DnTile* Tile, int lr64, const typename SoaTraits<T>::ScaleT* d_ptr, int d_off, int q_pair = 0) {
-    if constexpr (T == 8) {
-        (void) d_ptr; (void) d_off; (void) q_pair;
-        return load_dn_raw_with_d<8>(Tile, lr64, 0u, 0);
-    } else {
-        return load_dn_raw_with_d<T>(Tile, lr64, __ldcs(d_ptr + d_off), q_pair);
-    }
+    return load_dn_raw_with_d<T>(Tile, lr64, __ldcs(d_ptr + d_off), q_pair);
 }
 
 template <int T, int M>
@@ -1818,62 +1415,6 @@ __device__ __forceinline__ void eval_dn_raw(
 #pragma unroll
         for (int t = 0; t < M; ++t) {
             out[t] = fmaf(d1 * s_dx[t * dx_stride + b1], (float) s[t], out[t]);
-        }
-        return;
-    } else if constexpr (T == 14) {
-        const float d_sb = __half2float(__ushort_as_half(r.dv));
-        const int sc00 = (int) (int8_t) (r.sc32 & 0xFFu);
-        const int sc01 = (int) (int8_t) ((r.sc32 >> 8) & 0xFFu);
-        int s_lo[M] = {}, s_hi[M] = {};
-        if constexpr (M <= 2) {
-            // Overlap od GDDR6 loads with ev DP4A compute for M=1..2!
-            const uint4 ql1 = __ldcs(reinterpret_cast<const uint4*>(r.tile->ql_od) + r.lr64);
-            const uint2 qh1 = __ldcs(reinterpret_cast<const uint2*>(r.tile->qh_od) + r.lr64);
-            subblock_dp4a_q6k_u4<M>(r.ql0, r.qh0, s_xq4, b0, sb_stride_u4, s_lo, s_hi);
-#pragma unroll
-            for (int t = 0; t < M; ++t) {
-                out[t] = s_dx[t * dx_stride + b0] * (float) (s_lo[t] * sc00 + s_hi[t] * sc01);
-                s_lo[t] = 0; s_hi[t] = 0;
-            }
-            const int sc10 = (int) (int8_t) ((r.sc32 >> 16) & 0xFFu);
-            const int sc11 = (int) (int8_t) ((r.sc32 >> 24) & 0xFFu);
-            subblock_dp4a_q6k_u4<M>(ql1, qh1, s_xq4, b1, sb_stride_u4, s_lo, s_hi);
-#pragma unroll
-            for (int t = 0; t < M; ++t) {
-                out[t] = d_sb * (out[t] + s_dx[t * dx_stride + b1] * (float) (s_lo[t] * sc10 + s_hi[t] * sc11));
-            }
-        } else {
-            subblock_dp4a_q6k_u4<M>(r.ql0, r.qh0, s_xq4, b0, sb_stride_u4, s_lo, s_hi);
-#pragma unroll
-            for (int t = 0; t < M; ++t) {
-                out[t] = s_dx[t * dx_stride + b0] * (float) (s_lo[t] * sc00 + s_hi[t] * sc01);
-                s_lo[t] = 0; s_hi[t] = 0;
-            }
-            const uint4 ql1 = __ldcs(reinterpret_cast<const uint4*>(r.tile->ql_od) + r.lr64);
-            const uint2 qh1 = __ldcs(reinterpret_cast<const uint2*>(r.tile->qh_od) + r.lr64);
-            const int sc10 = (int) (int8_t) ((r.sc32 >> 16) & 0xFFu);
-            const int sc11 = (int) (int8_t) ((r.sc32 >> 24) & 0xFFu);
-            subblock_dp4a_q6k_u4<M>(ql1, qh1, s_xq4, b1, sb_stride_u4, s_lo, s_hi);
-#pragma unroll
-            for (int t = 0; t < M; ++t) {
-                out[t] = d_sb * (out[t] + s_dx[t * dx_stride + b1] * (float) (s_lo[t] * sc10 + s_hi[t] * sc11));
-            }
-        }
-        return;
-    } else if constexpr (T == 8) {
-#pragma unroll
-        for (int t = 0; t < M; ++t) out[t] = 0.0f;
-#pragma unroll 1
-        for (int half = 0; half < 2; ++half) {
-            const int sb_h = half ? b1 : b0;
-            const float dh = __half2float(__ushort_as_half((uint16_t) (half ? (r.d2 >> 16) : (r.d2 & 0xFFFFu))));
-            int s[M] = {};
-            subblock_dp4a_q8_half_u4<M>(__ldcs(reinterpret_cast<const uint4*>(half ? r.tile->qs_od0 : r.tile->qs_ev0) + r.lr64), s_xq4, sb_h, 0, sb_stride_u4, s);
-            subblock_dp4a_q8_half_u4<M>(__ldcs(reinterpret_cast<const uint4*>(half ? r.tile->qs_od1 : r.tile->qs_ev1) + r.lr64), s_xq4, sb_h, 1, sb_stride_u4, s);
-#pragma unroll
-            for (int t = 0; t < M; ++t) {
-                out[t] = fmaf(dh * s_dx[t * dx_stride + sb_h], (float) s[t], out[t]);
-            }
         }
         return;
     } else if constexpr (T == 12) {
@@ -2123,99 +1664,33 @@ __device__ __forceinline__ void repack_q5k_pair(
     out_qh = make_uint2(h0, h1);
 }
 
-__device__ __forceinline__ uint8_t read_q6k_u6_raw(const uint8_t* blk, int idx) {
-    const int h = idx >> 7;
-    const int rem = idx & 127;
-    const int qgrp = rem >> 5;
-    const int l = rem & 31;
-    const uint8_t* ql = blk + 64 * h;
-    const uint8_t* qh = blk + 128 + 32 * h;
-    const uint8_t lb = ql[((qgrp & 1) ? 32 : 0) + l];
-    const uint8_t lo = (qgrp >= 2) ? (lb >> 4) : (lb & 0x0Fu);
-    const uint8_t hi = (qh[l] >> (2 * qgrp)) & 3u;
-    return uint8_t(lo | (hi << 4));
-}
-
-__device__ __forceinline__ void repack_q6k_pair(
-    const uint8_t* blk, int pair, uint4& out_ql0, uint4& out_ql1,
-    uint2& out_qh0, uint2& out_qh1, uint32_t& out_sc32) {
-    auto pack_sb = [&](int ib, uint4& ql_out, uint2& qh_out) {
-        const int base = ib * 32;
-        uint32_t u0 = 0, u1 = 0, u2 = 0, u3 = 0;
-        uint32_t h0 = 0, h1 = 0;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const uint8_t q00 = read_q6k_u6_raw(blk, base +  0 + i);
-            const uint8_t q04 = read_q6k_u6_raw(blk, base +  4 + i);
-            const uint8_t q08 = read_q6k_u6_raw(blk, base +  8 + i);
-            const uint8_t q12 = read_q6k_u6_raw(blk, base + 12 + i);
-            const uint8_t q16 = read_q6k_u6_raw(blk, base + 16 + i);
-            const uint8_t q20 = read_q6k_u6_raw(blk, base + 20 + i);
-            const uint8_t q24 = read_q6k_u6_raw(blk, base + 24 + i);
-            const uint8_t q28 = read_q6k_u6_raw(blk, base + 28 + i);
-            u0 |= uint32_t((q00 & 0x0Fu) | ((q04 & 0x0Fu) << 4)) << (8 * i);
-            u1 |= uint32_t((q08 & 0x0Fu) | ((q12 & 0x0Fu) << 4)) << (8 * i);
-            u2 |= uint32_t((q16 & 0x0Fu) | ((q20 & 0x0Fu) << 4)) << (8 * i);
-            u3 |= uint32_t((q24 & 0x0Fu) | ((q28 & 0x0Fu) << 4)) << (8 * i);
-            const uint8_t b0 = ((q00 >> 4) & 3u) | (((q04 >> 4) & 3u) << 2)
-                             | (((q08 >> 4) & 3u) << 4) | (((q12 >> 4) & 3u) << 6);
-            const uint8_t b1 = ((q16 >> 4) & 3u) | (((q20 >> 4) & 3u) << 2)
-                             | (((q24 >> 4) & 3u) << 4) | (((q28 >> 4) & 3u) << 6);
-            h0 |= uint32_t(b0) << (8 * i);
-            h1 |= uint32_t(b1) << (8 * i);
-        }
-        ql_out = make_uint4(u0, u1, u2, u3);
-        qh_out = make_uint2(h0, h1);
-    };
-    pack_sb(2 * pair,     out_ql0, out_qh0);
-    pack_sb(2 * pair + 1, out_ql1, out_qh1);
-    const uint8_t* scp = blk + 192 + pair * 4;
-    out_sc32 = (uint32_t) scp[0] | ((uint32_t) scp[1] << 8)
-             | ((uint32_t) scp[2] << 16) | ((uint32_t) scp[3] << 24);
-}
-
-__device__ __forceinline__ void repack_q8_pair(
-    const uint8_t* blk, int pair, uint4& q00, uint4& q01, uint4& q10, uint4& q11, uint32_t& out_d2) {
+// SHALE_V07_GSQ_IQ4XS_FAST: alignment-safe IQ4_XS (136 B / 256 weights) AoS -> SoA pair packer
+__device__ __forceinline__ void repack_iq4xs_pair(
+    const uint8_t* blk, int pair, uint4& q0, uint4& q1, uint8_t& out_scl) {
     auto ld32 = [](const uint8_t* p) -> uint32_t {
         return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
     };
-    const uint8_t* b0 = blk + (2 * pair) * 34;
-    const uint8_t* b1 = blk + (2 * pair + 1) * 34;
-    const uint16_t d0 = (uint16_t) b0[0] | ((uint16_t) b0[1] << 8);
-    const uint16_t d1 = (uint16_t) b1[0] | ((uint16_t) b1[1] << 8);
-    out_d2 = (uint32_t) d0 | ((uint32_t) d1 << 16);
-    q00 = make_uint4(ld32(b0 +  2), ld32(b0 +  6), ld32(b0 + 10), ld32(b0 + 14));
-    q01 = make_uint4(ld32(b0 + 18), ld32(b0 + 22), ld32(b0 + 26), ld32(b0 + 30));
-    q10 = make_uint4(ld32(b1 +  2), ld32(b1 +  6), ld32(b1 + 10), ld32(b1 + 14));
-    q11 = make_uint4(ld32(b1 + 18), ld32(b1 + 22), ld32(b1 + 26), ld32(b1 + 30));
-}
-
-__device__ __forceinline__ void repack_iq4xs_pair(
-    const uint8_t* blk, int pair, uint4& q0, uint4& q1, uint8_t& out_scl) {
-    // IQ4_XS block (136 B, 4-byte aligned): d(2) + scales_h(2) + scales_l[4](4) + qs[128](128)
-    const uint32_t* p0 = reinterpret_cast<const uint32_t*>(blk + 8 + (2 * pair) * 16);
-    const uint32_t* p1 = reinterpret_cast<const uint32_t*>(blk + 8 + (2 * pair + 1) * 16);
-    q0 = make_uint4(p0[0], p0[1], p0[2], p0[3]);
-    q1 = make_uint4(p1[0], p1[1], p1[2], p1[3]);
+    const uint8_t* p0 = blk + 8 + (2 * pair) * 16;
+    const uint8_t* p1 = blk + 8 + (2 * pair + 1) * 16;
+    q0 = make_uint4(ld32(p0 + 0), ld32(p0 + 4), ld32(p0 + 8), ld32(p0 + 12));
+    q1 = make_uint4(ld32(p1 + 0), ld32(p1 + 4), ld32(p1 + 8), ld32(p1 + 12));
     out_scl = blk[4 + pair];
 }
 
 // ============================================================================
 // 1. GPU Streaming Tile-Local SoA Repack Kernels (0 B padding, 0 B stack)
 // ============================================================================
-// SHALE_V08_TP2_PHASE2A
 template <int T>
 __global__ void __launch_bounds__(256) repack_gate_up_soa_kernel(
     const uint8_t* __restrict__ src_gate,
     const uint8_t* __restrict__ src_up,
     uint8_t* __restrict__ dst_base,
     size_t dst_stride,
-    int n_experts,
-    int n_ff) {
+    int n_experts) {
     static_assert(moe_soa_type_any(T));
     constexpr size_t kBlkBytes = SoaTraits<T>::kBlkBytes;
     constexpr size_t kExpRowBytes = kNbGU * kBlkBytes;
-    const size_t kExpMatBytes = (size_t) n_ff * kExpRowBytes;
+    constexpr size_t kExpMatBytes = kDFf * kExpRowBytes;
     using TileT = typename SoaTraits<T>::GuTile;
 
     // Grid: (64 tiles/expert, n_experts), Block: 256 threads (16 rows x 16 pairs -> 32 lanes per row, 2 elems/thread)
@@ -2271,23 +1746,6 @@ __global__ void __launch_bounds__(256) repack_gate_up_soa_kernel(
             dst->sc_lo[idx] = slo;
             dst->sc_hi[idx] = shi;
             if (pair == 0) dst->dm[lr * 8 + sb] = ld_u32_unaligned(blk);
-        } else if constexpr (T == 14) {
-            uint4 ql0, ql1; uint2 qh0, qh1; uint32_t sc32;
-            repack_q6k_pair(blk, pair, ql0, ql1, qh0, qh1, sc32);
-            reinterpret_cast<uint4*>(dst->ql_ev)[idx] = ql0;
-            reinterpret_cast<uint4*>(dst->ql_od)[idx] = ql1;
-            reinterpret_cast<uint2*>(dst->qh_ev)[idx] = qh0;
-            reinterpret_cast<uint2*>(dst->qh_od)[idx] = qh1;
-            dst->scales[idx] = sc32;
-            if (pair == 0) dst->d[lr * 8 + sb] = (uint16_t) blk[208] | ((uint16_t) blk[209] << 8);
-        } else if constexpr (T == 8) {
-            uint4 q00, q01, q10, q11; uint32_t d2;
-            repack_q8_pair(blk, pair, q00, q01, q10, q11, d2);
-            reinterpret_cast<uint4*>(dst->qs_ev0)[idx] = q00;
-            reinterpret_cast<uint4*>(dst->qs_ev1)[idx] = q01;
-            reinterpret_cast<uint4*>(dst->qs_od0)[idx] = q10;
-            reinterpret_cast<uint4*>(dst->qs_od1)[idx] = q11;
-            dst->d2[idx] = d2;
         } else if constexpr (T == 23) {
             uint4 q0, q1; uint8_t scl;
             repack_iq4xs_pair(blk, pair, q0, q1, scl);
@@ -2337,14 +1795,11 @@ __global__ void __launch_bounds__(256) repack_down_soa_kernel(
     const uint8_t* __restrict__ src_down,
     uint8_t* __restrict__ dst_base,
     size_t dst_stride,
-    int n_experts,
-    int n_ff) {
+    int n_experts) {
     static_assert(moe_soa_type_any(T));
     constexpr size_t kBlkBytes = SoaTraits<T>::kBlkBytes;
-    const int n_sb = n_ff >> 8;
-    const int n_slices = n_sb << 2;
-    const size_t kExpRowBytes = (size_t) n_sb * kBlkBytes;
-    const size_t kExpMatBytes = (size_t) kDownOut * kExpRowBytes;
+    constexpr size_t kExpRowBytes = kNbDown * kBlkBytes;
+    constexpr size_t kExpMatBytes = kDownOut * kExpRowBytes;
     using TileT = typename SoaTraits<T>::DnTile;
 
     // Grid: (32 row-tiles of 64 rows, n_experts), Block: 256 threads (64 rows x 4 quarters)
@@ -2361,13 +1816,14 @@ __global__ void __launch_bounds__(256) repack_down_soa_kernel(
     uint8_t* dst_exp = dst_base + (size_t) e * dst_stride;
     using ScaleT = typename SoaTraits<T>::ScaleT;
     TileT* dst_slices = reinterpret_cast<TileT*>(dst_exp);
-    ScaleT* dst_d = reinterpret_cast<ScaleT*>(dst_slices + n_slices * 32);
+    ScaleT* dst_d = reinterpret_cast<ScaleT*>(dst_slices + 8 * 32);
 
     auto ld_u32_unaligned = [](const uint8_t* p) -> uint32_t {
         return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
     };
 
-    for (int sb = 0; sb < n_sb; ++sb) {
+#pragma unroll
+    for (int sb = 0; sb < 2; ++sb) {
         const uint8_t* blk = src_mat + (size_t) row * kExpRowBytes + (size_t) sb * kBlkBytes;
         const int s8 = sb * 4 + q;
         TileT& dst = dst_slices[s8 * 32 + t64];
@@ -2397,23 +1853,6 @@ __global__ void __launch_bounds__(256) repack_down_soa_kernel(
             dst.sc_lo[lr] = slo;
             dst.sc_hi[lr] = shi;
             if (q == 0) dst_d[sb * kDownOut + row] = ld_u32_unaligned(blk);
-        } else if constexpr (T == 14) {
-            uint4 ql0, ql1; uint2 qh0, qh1; uint32_t sc32;
-            repack_q6k_pair(blk, q, ql0, ql1, qh0, qh1, sc32);
-            reinterpret_cast<uint4*>(dst.ql_ev)[lr] = ql0;
-            reinterpret_cast<uint4*>(dst.ql_od)[lr] = ql1;
-            reinterpret_cast<uint2*>(dst.qh_ev)[lr] = qh0;
-            reinterpret_cast<uint2*>(dst.qh_od)[lr] = qh1;
-            dst.scales[lr] = sc32;
-            if (q == 0) dst_d[sb * kDownOut + row] = (uint16_t) blk[208] | ((uint16_t) blk[209] << 8);
-        } else if constexpr (T == 8) {
-            uint4 q00, q01, q10, q11; uint32_t d2;
-            repack_q8_pair(blk, q, q00, q01, q10, q11, d2);
-            reinterpret_cast<uint4*>(dst.qs_ev0)[lr] = q00;
-            reinterpret_cast<uint4*>(dst.qs_ev1)[lr] = q01;
-            reinterpret_cast<uint4*>(dst.qs_od0)[lr] = q10;
-            reinterpret_cast<uint4*>(dst.qs_od1)[lr] = q11;
-            dst.d2[lr] = d2;
         } else if constexpr (T == 23) {
             uint4 q0, q1; uint8_t scl;
             repack_iq4xs_pair(blk, q, q0, q1, scl);
@@ -2474,10 +1913,8 @@ __global__ void __launch_bounds__(128, 6) persistent_slice_fused_moe_s8_kernel(
     const Q81Blk* __restrict__ x_tok,
     float clamp_limit,
     int n_used,
-    int n_slices,
     float* __restrict__ out_f32,
-    int32_t* __restrict__ out_i32,
-    int is_grp128 = 0) { // SHALE_V08_TP2_PHASE4B_W16
+    int32_t* __restrict__ out_i32) {
     static_assert(moe_soa_type_any(GU_T) && moe_soa_type_any(DN_T));
     constexpr bool kSameFmt = (GU_T == DN_T);
     constexpr int  kGridGu  = SoaTraits<GU_T>::kGridWords;
@@ -2514,13 +1951,8 @@ __global__ void __launch_bounds__(128, 6) persistent_slice_fused_moe_s8_kernel(
     const uint32_t* s_gu_grid = s_grid_gu;
     const uint32_t* s_dn_grid = kSameFmt ? s_grid_gu : s_grid_dn;
 
-    const auto* grp128 = reinterpret_cast<const MoeLptGroups128*>(grp);
-    auto get_slot = [&](int g, int t) -> int {
-        return is_grp128 ? (int) grp128->slot[g][t] : (int) grp->slot[g][t];
-    };
-    const int U = is_grp128 ? grp128->count : grp->count;
-    const int sl_shift = (n_slices == 4) ? 2 : 3;
-    const int total_tasks = U * n_slices;
+    const int U = grp->count;
+    const int total_tasks = U * 8;
     const int sb = lane >> 2;
     const int b0 = lane * 2;
     const int b1 = b0 + 1;
@@ -2546,7 +1978,7 @@ __global__ void __launch_bounds__(128, 6) persistent_slice_fused_moe_s8_kernel(
         if (lane == 0) s_hd[t * kSliceSb + sb_loc] = d_f16;
     };
 
-    int* work_ctr_ptr = is_grp128 ? const_cast<int*>(&grp128->work_ctr) : const_cast<int*>(&grp->work_ctr);
+    int* work_ctr_ptr = const_cast<int*>(&grp->work_ctr);
 
     while (true) {
         if (tid == 0) s_task = atomicAdd(work_ctr_ptr, 1);
@@ -2554,15 +1986,15 @@ __global__ void __launch_bounds__(128, 6) persistent_slice_fused_moe_s8_kernel(
         const int task = s_task;
         if (task >= total_tasks) break;
 
-        const int g_idx = task >> sl_shift;
-        const int sl    = task & (n_slices - 1);
-        const int cur_e = is_grp128 ? grp128->expert[g_idx] : grp->expert[g_idx];
-        const int cur_m = is_grp128 ? (int) grp128->n[g_idx] : (int) grp->n[g_idx];
+        const int g_idx = task >> 3;
+        const int sl    = task & 7;
+        const int cur_e = grp->expert[g_idx];
+        const int cur_m = (int) grp->n[g_idx];
 
         const uint8_t* exp_base = reinterpret_cast<const uint8_t*>(table[cur_e]);
         const GuTileT* gu_tiles = reinterpret_cast<const GuTileT*>(exp_base);
         const DnTileT* dn_base  = reinterpret_cast<const DnTileT*>(exp_base + down_offset) + sl * 32;
-        const DnScaleT* dn_d_all = reinterpret_cast<const DnScaleT*>(reinterpret_cast<const DnTileT*>(exp_base + down_offset) + n_slices * 32);
+        const DnScaleT* dn_d_all = reinterpret_cast<const DnScaleT*>(reinterpret_cast<const DnTileT*>(exp_base + down_offset) + 8 * 32);
         const DnScaleT* d_ptr   = dn_d_all + (sl >> 2) * kDownOut;
         const int it_shift = sl * 2;
 
@@ -2570,7 +2002,7 @@ __global__ void __launch_bounds__(128, 6) persistent_slice_fused_moe_s8_kernel(
             constexpr int M_TOK = decltype(m_tag)::value;
             const int active_m = (M_TOK == 4) ? cur_m : M_TOK;
             if constexpr (M_TOK == 1) {
-                const int slot0 = get_slot(g_idx, 0);
+                const int slot0 = (int) grp->slot[g_idx][0];
                 const int tok0  = slot0 / n_used;
                 const Q81Blk* xe = x_tok + (size_t) tok0 * 64u;
                 const float rdx0 = __low2float(__ldg(&xe[b0].ds));
@@ -2602,7 +2034,7 @@ __global__ void __launch_bounds__(128, 6) persistent_slice_fused_moe_s8_kernel(
                     const int b = idx & 63;
                     const int l = b >> 1;
                     const int h = b & 1;
-                    const int tok_t = get_slot(g_idx, t) / n_used;
+                    const int tok_t = (int) grp->slot[g_idx][t] / n_used;
                     const Q81Blk& blk = x_tok[(size_t) tok_t * 64u + b];
                     const float d_val = __low2float(__ldg(&blk.ds));
                     s_dx[idx] = d_val;
@@ -2635,16 +2067,13 @@ __global__ void __launch_bounds__(128, 6) persistent_slice_fused_moe_s8_kernel(
                         }
                     }
                 };
-                if constexpr (GU_T == 12 || GU_T == 13 || GU_T == 14 || GU_T == 23) {
+                // SHALE_V07_GSQ_TURBO_WAVE2: single-SMEM-read fused Gate+Up for IQ4_XS (32/40 layers) & Q4_K (3/40 + blk.40)
+                if constexpr (GU_T == 12 || GU_T == 23) {
 #pragma unroll 1
                     for (int lr = 0; lr < 16; ++lr) {
                         float ag[M_TOK], au[M_TOK];
                         if constexpr (GU_T == 12)
                             gu_pair_smem_fused_q4k<M_TOK>(Tg, Tu, lr, lane, sb, b0, b1, s_xq, s_dx, 64, s_sx, ag, au);
-                        else if constexpr (GU_T == 13)
-                            gu_pair_smem_fused_q5k<M_TOK>(Tg, Tu, lr, lane, sb, b0, b1, s_xq, s_dx, 64, s_sx, ag, au);
-                        else if constexpr (GU_T == 14)
-                            gu_pair_smem_fused_q6k<M_TOK>(Tg, Tu, lr, lane, sb, b0, b1, s_xq, s_dx, 64, ag, au);
                         else
                             gu_pair_smem_fused_iq4xs<M_TOK>(Tg, Tu, lr, lane, sb, b0, b1, s_xq, s_dx, 64, ag, au);
 #pragma unroll
@@ -2683,7 +2112,7 @@ __global__ void __launch_bounds__(128, 6) persistent_slice_fused_moe_s8_kernel(
 #pragma unroll
             for (int t = 0; t < M_TOK; ++t) {
                 if (M_TOK < 4 || t < active_m) {
-                    const int slot_t = get_slot(g_idx, t);
+                    const int slot_t = (int) grp->slot[g_idx][t];
                     tok_r[t] = slot_t / n_used;
                     rw_r[t]  = wts[slot_t];
                 } else {
@@ -2723,6 +2152,7 @@ __global__ void __launch_bounds__(128, 6) persistent_slice_fused_moe_s8_kernel(
                 }
                 emit_dn(row_0, cur);
             } else if constexpr (M_TOK == 2) {
+                // SHALE_V07_GSQ_TURBO_WAVE2: 2-stage software-pipelined Down prefetch for M_TOK == 2 (0 spill)
                 int it0   = it_shift & 15;
                 int t64_0 = it0 * 2 + w_hi;
                 int row_0 = t64_0 * 64 + lr64;
@@ -2783,7 +2213,7 @@ __global__ void __launch_bounds__(128, 6) persistent_slice_fused_moe_s8_kernel(
 //    All kernels 0 B STACK, 0 B LOCAL, <= 12 KiB SMEM!
 // ============================================================================
 template <int T>
-__global__ void __launch_bounds__(128, 4) soa_mmvq_ids_gate_up_kernel(MmvqIds ids, int rr, int n_ff) {
+__global__ void __launch_bounds__(128, 4) soa_mmvq_ids_gate_up_kernel(MmvqIds ids, int rr) {
     static_assert(moe_soa_type_any(T));
     using TileT = typename SoaTraits<T>::GuTile;
     constexpr int kGridN = SoaTraits<T>::kGridWords;
@@ -2802,9 +2232,7 @@ __global__ void __launch_bounds__(128, 4) soa_mmvq_ids_gate_up_kernel(MmvqIds id
 
     const MoeLptGroups* grp = reinterpret_cast<const MoeLptGroups*>(ids.group_buf);
     const int U = grp ? grp->count : rr;
-    const int tiles_per_exp = (n_ff >> 6) * 8;
-    const int tile_shift = (n_ff == 256) ? 5 : 6;
-    const int total_tiles = U * tiles_per_exp;
+    const int total_tiles = U * 64;
     const int t_begin = (int) (((int64_t) blockIdx.x * total_tiles) / gridDim.x);
     const int t_end   = (int) (((int64_t) (blockIdx.x + 1) * total_tiles) / gridDim.x);
     const int sb = lane >> 2;
@@ -2817,12 +2245,12 @@ __global__ void __launch_bounds__(128, 4) soa_mmvq_ids_gate_up_kernel(MmvqIds id
     float rsx0 = 0.f, rsx1 = 0.f;
 
     for (int ti = t_begin; ti < t_end; ++ti) {
-        const int g_idx = ti >> tile_shift;
-        const int loc_t = ti & (tiles_per_exp - 1);
+        const int g_idx = ti >> 6;
+        const int loc_t = ti & 63;
         const int s8    = loc_t >> 3;
         const int in_s8 = loc_t & 7;
         const bool is_up = (in_s8 >= 4);
-        const int row_base = (is_up ? n_ff : 0) + s8 * 64 + (in_s8 & 3) * 16;
+        const int row_base = (is_up ? kDFf : 0) + s8 * 64 + (in_s8 & 3) * 16;
 
         if (g_idx != prev_g) {
             prev_g = g_idx;
@@ -2907,7 +2335,7 @@ __global__ void __launch_bounds__(128, 4) soa_mmvq_ids_gate_up_kernel(MmvqIds id
 }
 
 template <int T>
-__global__ void __launch_bounds__(128, 4) soa_mmvq_ids_down_kernel(MmvqIds ids, int rr, int n_ff) {
+__global__ void __launch_bounds__(128, 4) soa_mmvq_ids_down_kernel(MmvqIds ids, int rr) {
     static_assert(moe_soa_type_any(T));
     using TileT  = typename SoaTraits<T>::DnTile;
     using ScaleT = typename SoaTraits<T>::ScaleT;
@@ -2953,9 +2381,6 @@ __global__ void __launch_bounds__(128, 4) soa_mmvq_ids_down_kernel(MmvqIds ids, 
         }
     };
 
-    const int n_slices = n_ff >> 6;
-    const int n_q8 = n_ff >> 5;
-    const int q8_shift = (n_q8 == 8) ? 3 : 4;
     int prev_g = -1, cur_e = 0, cur_m = 0;
     for (int ch = c_begin; ch < c_end; ++ch) {
         const int g_idx = ch >> 4;
@@ -2969,9 +2394,9 @@ __global__ void __launch_bounds__(128, 4) soa_mmvq_ids_down_kernel(MmvqIds ids, 
             cur_m = grp ? (int) grp->n[g_idx] : 1;
             if (cur_m <= 4) {
                 __syncthreads();
-                for (int idx = tid; idx < cur_m * n_q8; idx += 128) {
-                    const int t = idx >> q8_shift;
-                    const int b = idx & (n_q8 - 1);
+                for (int idx = tid; idx < cur_m * 16; idx += 128) {
+                    const int t = idx >> 4;
+                    const int b = idx & 15;
                     const int slot_t = grp ? (int) grp->slot[g_idx][t] : g_idx;
                     const Q81Blk* xe = reinterpret_cast<const Q81Blk*>(
                         reinterpret_cast<const uint8_t*>(ids.x) + (size_t) (slot_t / ids.x_every) * ids.x_stride);
@@ -2983,21 +2408,18 @@ __global__ void __launch_bounds__(128, 4) soa_mmvq_ids_down_kernel(MmvqIds ids, 
 
         const TileT* dn_slices = reinterpret_cast<const TileT*>(
             reinterpret_cast<const uint8_t*>(ids.table[cur_e]) + ids.offset);
-        ScaleT dv0 = 0, dv1 = 0;
-        if constexpr (T != 8) {
-            const ScaleT* dn_d = reinterpret_cast<const ScaleT*>(dn_slices + n_slices * 32);
-            dv0 = __ldcs(dn_d + row);
-            dv1 = (n_slices > 4) ? __ldcs(dn_d + kDownOut + row) : dv0;
-        }
+        const ScaleT* dn_d = reinterpret_cast<const ScaleT*>(dn_slices + 8 * 32);
+        const ScaleT dv0 = __ldcs(dn_d + row);
+        const ScaleT dv1 = __ldcs(dn_d + kDownOut + row);
 
         if (cur_m == 1) {
             float acc = 0.f;
 #pragma unroll 1
-            for (int s8 = 0; s8 < n_slices; ++s8) {
+            for (int s8 = 0; s8 < 8; ++s8) {
                 const DnRaw<T> raw = load_dn_raw_with_d<T>(dn_slices + s8 * 32 + t64, lr64, (s8 < 4) ? dv0 : dv1, s8 & 3);
                 float out1[1];
                 const int b0 = s8 * 2, b1 = b0 + 1;
-                eval_dn_raw<T, 1>(raw, s_grid, s_xq4, s_dx, b0, b1, n_q8 * 2, n_q8, out1, soa_has_min(T) ? s_sx : nullptr);
+                eval_dn_raw<T, 1>(raw, s_grid, s_xq4, s_dx, b0, b1, 32, 16, out1, soa_has_min(T) ? s_sx : nullptr);
                 acc += out1[0];
             }
             const int slot0 = grp ? (int) grp->slot[g_idx][0] : g_idx;
@@ -3007,9 +2429,9 @@ __global__ void __launch_bounds__(128, 4) soa_mmvq_ids_down_kernel(MmvqIds ids, 
                 const int n_loc = min(4, cur_m - t0);
                 if (cur_m > 4) {
                     __syncthreads();
-                    for (int idx = tid; idx < n_loc * n_q8; idx += 128) {
-                        const int t = idx >> q8_shift;
-                        const int b = idx & (n_q8 - 1);
+                    for (int idx = tid; idx < n_loc * 16; idx += 128) {
+                        const int t = idx >> 4;
+                        const int b = idx & 15;
                         const int slot_t = (int) grp->slot[g_idx][t0 + t];
                         const Q81Blk* xe = reinterpret_cast<const Q81Blk*>(
                             reinterpret_cast<const uint8_t*>(ids.x) + (size_t) (slot_t / ids.x_every) * ids.x_stride);
@@ -3019,11 +2441,11 @@ __global__ void __launch_bounds__(128, 4) soa_mmvq_ids_down_kernel(MmvqIds ids, 
                 }
                 float acc[4] = {};
 #pragma unroll 1
-                for (int s8 = 0; s8 < n_slices; ++s8) {
+                for (int s8 = 0; s8 < 8; ++s8) {
                     const DnRaw<T> raw = load_dn_raw_with_d<T>(dn_slices + s8 * 32 + t64, lr64, (s8 < 4) ? dv0 : dv1, s8 & 3);
                     float out4[4];
                     const int b0 = s8 * 2, b1 = b0 + 1;
-                    eval_dn_raw<T, 4>(raw, s_grid, s_xq4, s_dx, b0, b1, n_q8 * 2, n_q8, out4, soa_has_min(T) ? s_sx : nullptr);
+                    eval_dn_raw<T, 4>(raw, s_grid, s_xq4, s_dx, b0, b1, 32, 16, out4, soa_has_min(T) ? s_sx : nullptr);
 #pragma unroll
                     for (int t = 0; t < 4; ++t) {
                         if (t < n_loc) acc[t] += out4[t];
@@ -3045,7 +2467,7 @@ __global__ void __launch_bounds__(128, 4) soa_mmvq_ids_down_kernel(MmvqIds ids, 
 // 4. Host-Routed MmvqSlots SoA Fallback Kernels (prompt tail 9 <= n < kStageRows)
 // ============================================================================
 template <int T>
-__global__ void __launch_bounds__(128, 4) soa_mmvq_slots_gate_up_kernel(MmvqSlots slots, int count, int n_ff) {
+__global__ void __launch_bounds__(128, 4) soa_mmvq_slots_gate_up_kernel(MmvqSlots slots, int count) {
     static_assert(moe_soa_type_any(T));
     using TileT = typename SoaTraits<T>::GuTile;
     constexpr int kGridN = SoaTraits<T>::kGridWords;
@@ -3059,11 +2481,11 @@ __global__ void __launch_bounds__(128, 4) soa_mmvq_slots_gate_up_kernel(MmvqSlot
 
     const int j = (int) blockIdx.y;
     if (j >= count) return;
-    const int loc_t = (int) blockIdx.x;
+    const int loc_t = (int) blockIdx.x;  // 0..63
     const int s8    = loc_t >> 3;
     const int in_s8 = loc_t & 7;
     const bool is_up = (in_s8 >= 4);
-    const int row_base = (is_up ? n_ff : 0) + s8 * 64 + (in_s8 & 3) * 16;
+    const int row_base = (is_up ? kDFf : 0) + s8 * 64 + (in_s8 & 3) * 16;
 
     const int sb = lane >> 2;
     const int b0 = lane * 2, b1 = b0 + 1;
@@ -3092,7 +2514,7 @@ __global__ void __launch_bounds__(128, 4) soa_mmvq_slots_gate_up_kernel(MmvqSlot
 }
 
 template <int T>
-__global__ void __launch_bounds__(128, 4) soa_mmvq_slots_down_kernel(MmvqSlots slots, int count, int n_ff) {
+__global__ void __launch_bounds__(128, 4) soa_mmvq_slots_down_kernel(MmvqSlots slots, int count) {
     static_assert(moe_soa_type_any(T));
     using TileT  = typename SoaTraits<T>::DnTile;
     using ScaleT = typename SoaTraits<T>::ScaleT;
@@ -3109,9 +2531,7 @@ __global__ void __launch_bounds__(128, 4) soa_mmvq_slots_down_kernel(MmvqSlots s
     soa_load_grid128<T>(s_grid, tid);
     const int j = (int) blockIdx.y;
     if (j >= count) return;
-    const int n_slices = n_ff >> 6;
-    const int n_q8 = n_ff >> 5;
-    if (tid < n_q8) {
+    if (tid < 16) {
         const Q81Blk* xe = reinterpret_cast<const Q81Blk*>(slots.x[j]);
         const float d_val = __low2float(__ldg(&xe[tid].ds));
         s_dx[tid] = d_val;
@@ -3140,497 +2560,25 @@ __global__ void __launch_bounds__(128, 4) soa_mmvq_slots_down_kernel(MmvqSlots s
     const int row  = t64 * 64 + lr64;
 
     const TileT* dn_slices = reinterpret_cast<const TileT*>(slots.w[j]);
-    ScaleT dv0 = 0, dv1 = 0;
-    if constexpr (T != 8) {
-        const ScaleT* dn_d = reinterpret_cast<const ScaleT*>(dn_slices + n_slices * 32);
-        dv0 = __ldcs(dn_d + row);
-        dv1 = (n_slices > 4) ? __ldcs(dn_d + kDownOut + row) : dv0;
-    }
+    const ScaleT* dn_d = reinterpret_cast<const ScaleT*>(dn_slices + 8 * 32);
+    const ScaleT dv0 = __ldcs(dn_d + row);
+    const ScaleT dv1 = __ldcs(dn_d + kDownOut + row);
     float acc = 0.f;
 #pragma unroll 1
-    for (int s8 = 0; s8 < n_slices; ++s8) {
+    for (int s8 = 0; s8 < 8; ++s8) {
         const DnRaw<T> raw = load_dn_raw_with_d<T>(dn_slices + s8 * 32 + t64, lr64, (s8 < 4) ? dv0 : dv1, s8 & 3);
         float out1[1];
         const int b0 = s8 * 2, b1 = b0 + 1;
-        eval_dn_raw<T, 1>(raw, s_grid, s_xq4, s_dx, b0, b1, n_q8 * 2, n_q8, out1, soa_has_min(T) ? s_sx : nullptr);
+        eval_dn_raw<T, 1>(raw, s_grid, s_xq4, s_dx, b0, b1, 32, 16, out1, soa_has_min(T) ? s_sx : nullptr);
         acc += out1[0];
     }
     slots.y[j][row] = acc;
 }
 
-// SHALE_V08_TP2_PHASE2C: 64-CTA 2-Way Sub-Slice Persistent MoE for TP=2 (n_ff=256, n_slices=4, M=1..2)
-// Doubles SM utilization on 68-SM sm_75 from 32 CTAs (47%) -> 64 CTAs (94%), 0 spill, DET_INT32 bit-deterministic.
-template <int T> struct DnRawSub {
-    uint2    qv;
-    uint32_t sv;
-    uint32_t aux;
-    uint16_t dv;
-};
-template <> struct DnRawSub<12> {
-    uint4    qv;
-    uint32_t sc12;
-    uint32_t dmv;
-};
-template <> struct DnRawSub<13> {
-    uint4    qv;
-    uint32_t qh;
-    uint32_t sc12;
-    uint32_t dmv;
-};
-// SHALE_V082_Q6K_Q80_SOA_MOE_V3: Full-subblock prefetched DnRawSub<14/8> for TP=2 64-CTA s4_split2 M=1..2 true 2-stage pipeline!
-template <> struct DnRawSub<14> {
-    uint4    ql;
-    uint2    qh;
-    uint16_t sc16;
-    uint16_t dv;
-};
-template <> struct DnRawSub<8> {
-    uint4    q0;
-    uint4    q1;
-    uint16_t dw;
-};
-// SHALE_V082_IQ4XS_SOA_MOE_V1: Ultra-compact 5-reg DnRawSub<23> for TP=2 64-CTA s4_split2 M=1..2 true 2-stage pipeline!
-template <> struct DnRawSub<23> {
-    uint4    qv;
-    uint32_t sc_d;  // [15:0]=fp16 d, [21:16]=ls (0..63)
-};
-
-template <int T>
-__device__ __forceinline__ DnRawSub<T> load_dn_raw_sub(
-    const typename SoaTraits<T>::DnTile* Tile, int lr64,
-    const typename SoaTraits<T>::ScaleT* d_ptr, int d_off, int sub, int q_pair = 0) {
-    DnRawSub<T> r{};
-    if constexpr (T == 23) {
-        const uint32_t d_sh = __ldcs(d_ptr + d_off);
-        const uint32_t sc_l = (uint32_t) __ldcs(Tile->scales_l + lr64);
-        const uint32_t sh4  = (d_sh >> (16 + 4 * q_pair)) & 0xFu;
-        const uint32_t ls   = sub ? ((sc_l >> 4) | ((sh4 & 0xCu) << 2))
-                                  : ((sc_l & 0xFu) | ((sh4 & 3u) << 4));
-        r.sc_d = (d_sh & 0xFFFFu) | (ls << 16);
-        r.qv   = __ldcs(reinterpret_cast<const uint4*>(sub ? Tile->qs_od : Tile->qs_ev) + lr64);
-    } else if constexpr (T == 8) {
-        (void) q_pair;
-        (void) d_ptr; (void) d_off;
-        const uint32_t d2 = __ldcs(Tile->d2 + lr64);
-        r.dw = (uint16_t) (sub ? (d2 >> 16) : (d2 & 0xFFFFu));
-        r.q0 = __ldcs(reinterpret_cast<const uint4*>(sub ? Tile->qs_od0 : Tile->qs_ev0) + lr64);
-        r.q1 = __ldcs(reinterpret_cast<const uint4*>(sub ? Tile->qs_od1 : Tile->qs_ev1) + lr64);
-    } else if constexpr (T == 14) {
-        r.dv   = __ldcs(d_ptr + d_off);
-        const uint32_t sc32 = __ldcs(Tile->scales + lr64);
-        r.sc16 = (uint16_t) (sub ? (sc32 >> 16) : (sc32 & 0xFFFFu));
-        r.ql   = __ldcs(reinterpret_cast<const uint4*>(sub ? Tile->ql_od : Tile->ql_ev) + lr64);
-        r.qh   = __ldcs(reinterpret_cast<const uint2*>(sub ? Tile->qh_od : Tile->qh_ev) + lr64);
-    } else if constexpr (T == 12) {
-        const auto dv = __ldcs(d_ptr + d_off);
-        r.dmv = dv;
-        r.qv  = __ldcs(reinterpret_cast<const uint4*>(sub ? Tile->qs_od : Tile->qs_ev) + lr64);
-        const uint32_t sc24 = (uint32_t) __ldcs(Tile->sc_lo + lr64) | ((uint32_t) __ldcs(Tile->sc_hi + lr64) << 16);
-        r.sc12 = (sc24 >> (12 * sub)) & 0xFFFu;
-    } else if constexpr (T == 13) {
-        const auto dv = __ldcs(d_ptr + d_off);
-        r.dmv = dv;
-        r.qv  = __ldcs(reinterpret_cast<const uint4*>(sub ? Tile->qs_od : Tile->qs_ev) + lr64);
-        r.qh  = __ldcs(Tile->qh + lr64 * 2 + sub);
-        const uint32_t sc24 = (uint32_t) __ldcs(Tile->sc_lo + lr64) | ((uint32_t) __ldcs(Tile->sc_hi + lr64) << 16);
-        r.sc12 = (sc24 >> (12 * sub)) & 0xFFFu;
-    } else if constexpr (T == 11) {
-        r.dv  = __ldcs(d_ptr + d_off);
-        r.qv  = __ldcs(reinterpret_cast<const uint2*>(Tile->qs) + lr64 * 2 + sub);
-        r.sv  = __ldcs(Tile->hm + lr64 * 2 + sub);
-        const uint32_t sc24 = (uint32_t) __ldcs(Tile->sc_lo + lr64) | ((uint32_t) __ldcs(Tile->sc_hi + lr64) << 16);
-        r.aux = (sc24 >> (12 * sub)) & 0xFFFu;
-    } else if constexpr (T == 21) {
-        r.dv  = __ldcs(d_ptr + d_off);
-        r.qv  = __ldcs(reinterpret_cast<const uint2*>(Tile->qs) + lr64 * 2 + sub);
-        r.sv  = __ldcs(Tile->signs + lr64 * 2 + sub);
-        const uint32_t qh = (uint32_t) ((__ldcs(Tile->qh + lr64) >> (8 * sub)) & 0xFFu);
-        const uint32_t sc = (uint32_t) ((__ldcs(Tile->scales + lr64) >> (4 * sub)) & 0xFu);
-        r.aux = qh | (sc << 8);
-    } else if constexpr (T == 18) {
-        r.dv  = __ldcs(d_ptr + d_off);
-        r.qv  = __ldcs(reinterpret_cast<const uint2*>(Tile->qs) + lr64 * 2 + sub);
-        r.sv  = __ldcs(Tile->ss + lr64 * 2 + sub);
-    } else if constexpr (T == 16) {
-        r.dv  = __ldcs(d_ptr + d_off);
-        r.qv  = __ldcs(reinterpret_cast<const uint2*>(Tile->qs) + lr64 * 2 + sub);
-    } else if constexpr (T == 17) {
-        r.dv  = __ldcs(d_ptr + d_off);
-        r.qv  = __ldcs(reinterpret_cast<const uint2*>(Tile->qs) + lr64 * 2 + sub);
-        r.aux = (uint32_t) ((__ldcs(Tile->scales + lr64) >> (8 * sub)) & 0xFFu);
-    } else {
-        r.dv  = __ldcs(d_ptr + d_off);
-        r.qv.x = __ldcs(Tile->qs + lr64 * 2 + sub);
-        r.sv   = __ldcs(Tile->signs + lr64 * 2 + sub);
-        const uint32_t qh = (uint32_t) ((__ldcs(Tile->qh + lr64) >> (8 * sub)) & 0xFFu);
-        const uint32_t sc = (uint32_t) ((__ldcs(Tile->scales + lr64) >> (8 * sub)) & 0xFFu);
-        r.aux = qh | (sc << 8);
-    }
-    return r;
-}
-
-template <int T, int M>
-__device__ __forceinline__ void eval_dn_raw_sub(
-    const DnRawSub<T>& r, const uint32_t* __restrict__ s_grid,
-    const int4* __restrict__ s_xq4, const float* __restrict__ s_dx,
-    int sb_stride_u4, int dx_stride, float (&out)[M],
-    const float* __restrict__ s_sx = nullptr) {
-    if constexpr (T == 23) {
-        const float d_sb = __half2float(__ushort_as_half((uint16_t) (r.sc_d & 0xFFFFu)));
-        const int ls = (int) ((r.sc_d >> 16) & 63u) - 32;
-        int s0[M] = {};
-        subblock_dp4a_iq4xs_u4<M>(r.qv, s_xq4, 0, sb_stride_u4, s0);
-#pragma unroll
-        for (int t = 0; t < M; ++t) {
-            out[t] = d_sb * s_dx[t * dx_stride] * (float) (s0[t] * ls);
-        }
-    } else if constexpr (T == 14) {
-        const float d_sb = __half2float(__ushort_as_half(r.dv));
-        const int sc_lo = (int) (int8_t) (r.sc16 & 0xFFu);
-        const int sc_hi = (int) (int8_t) ((r.sc16 >> 8) & 0xFFu);
-        int s_lo[M] = {}, s_hi[M] = {};
-        subblock_dp4a_q6k_u4<M>(r.ql, r.qh, s_xq4, 0, sb_stride_u4, s_lo, s_hi);
-#pragma unroll
-        for (int t = 0; t < M; ++t) {
-            out[t] = d_sb * s_dx[t * dx_stride] * (float) (s_lo[t] * sc_lo + s_hi[t] * sc_hi);
-        }
-    } else if constexpr (T == 8) {
-        const float dw = __half2float(__ushort_as_half(r.dw));
-        int s0[M] = {};
-        subblock_dp4a_q8_half_u4<M>(r.q0, s_xq4, 0, 0, sb_stride_u4, s0);
-        subblock_dp4a_q8_half_u4<M>(r.q1, s_xq4, 0, 1, sb_stride_u4, s0);
-#pragma unroll
-        for (int t = 0; t < M; ++t) {
-            out[t] = dw * s_dx[t * dx_stride] * (float) s0[t];
-        }
-    } else if constexpr (T == 12) {
-        const float d_sb    = __half2float(__ushort_as_half((uint16_t) (r.dmv & 0xFFFFu)));
-        const float dmin_sb = __half2float(__ushort_as_half((uint16_t) (r.dmv >> 16)));
-        int s0[M] = {};
-        subblock_dp4a_q4k_u4<M>(r.qv, s_xq4, 0, sb_stride_u4, s0);
-        const float dw = d_sb * (float) (r.sc12 & 63u);
-        const float mw = dmin_sb * (float) ((r.sc12 >> 6) & 63u);
-#pragma unroll
-        for (int t = 0; t < M; ++t) {
-            out[t] = dw * s_dx[t * dx_stride] * (float) s0[t] - mw * s_sx[t * dx_stride];
-        }
-    } else if constexpr (T == 13) {
-        const float d_sb    = __half2float(__ushort_as_half((uint16_t) (r.dmv & 0xFFFFu)));
-        const float dmin_sb = __half2float(__ushort_as_half((uint16_t) (r.dmv >> 16)));
-        int s0[M] = {};
-        subblock_dp4a_q5k_u4<M>(r.qv, r.qh, s_xq4, 0, sb_stride_u4, s0);
-        const float dw = d_sb * (float) (r.sc12 & 63u);
-        const float mw = dmin_sb * (float) ((r.sc12 >> 6) & 63u);
-#pragma unroll
-        for (int t = 0; t < M; ++t) {
-            out[t] = dw * s_dx[t * dx_stride] * (float) s0[t] - mw * s_sx[t * dx_stride];
-        }
-    } else if constexpr (T == 11) {
-        const float d_sb = __half2float(__ushort_as_half(r.dv));
-        const int sc_lo = (int) (r.aux & 63u) - 32;
-        const int sc_hi = (int) ((r.aux >> 6) & 63u) - 32;
-        int s_lo[M] = {}, s_hi[M] = {};
-        subblock_dp4a_q3k_u4<M>(r.qv.x, r.qv.y, r.sv, s_xq4, 0, sb_stride_u4, s_lo, s_hi);
-#pragma unroll
-        for (int t = 0; t < M; ++t) {
-            out[t] = d_sb * s_dx[t * dx_stride] * (float) (s_lo[t] * sc_lo + s_hi[t] * sc_hi);
-        }
-    } else {
-        const float d_sb = __half2float(__ushort_as_half(r.dv));
-        if constexpr (T == 21 || T == 18 || T == 16) {
-            int s0[M] = {};
-            if constexpr (T == 21) {
-                const float dw = d_sb * (float) (1 + 2 * (int) ((r.aux >> 8) & 0xFu));
-                subblock_dp4a_iq3s_u4<M>(r.qv.x, r.qv.y, r.sv, r.aux & 0xFFu, s_grid, s_xq4, 0, sb_stride_u4, s0);
-#pragma unroll
-                for (int t = 0; t < M; ++t) out[t] = dw * s_dx[t * dx_stride] * (float) s0[t];
-            } else if constexpr (T == 18) {
-                const float dw = d_sb * 0.25f * (float) (1 + 2 * (int) (r.sv >> 28));
-                subblock_dp4a_iq3xxs_u4<M>(r.qv.x, r.qv.y, r.sv, s_grid, s_xq4, 0, sb_stride_u4, s0);
-#pragma unroll
-                for (int t = 0; t < M; ++t) out[t] = dw * s_dx[t * dx_stride] * (float) s0[t];
-            } else {
-                const uint2* g2 = reinterpret_cast<const uint2*>(s_grid);
-                const int ls = (int) (r.qv.y >> 27) | 1;
-                subblock_dp4a_iq2xxs_u4<M>(r.qv.x, r.qv.y, g2, s_xq4, 0, sb_stride_u4, s0);
-#pragma unroll
-                for (int t = 0; t < M; ++t) out[t] = d_sb * s_dx[t * dx_stride] * (float) ((s0[t] * ls) / 8);
-            }
-        } else {
-            const uint2* g2 = reinterpret_cast<const uint2*>(s_grid);
-            int s_lo[M] = {}, s_hi[M] = {};
-            int sc = 0;
-            if constexpr (T == 17) {
-                subblock_dp4a_iq2xs_u4<M>(r.qv.x, r.qv.y, g2, s_xq4, 0, sb_stride_u4, s_lo, s_hi);
-                sc = (int) (r.aux & 0xFFu);
-            } else {
-                subblock_dp4a_iq2s_u4<M>(r.qv.x, r.sv, r.aux & 0xFFu, g2, s_xq4, 0, sb_stride_u4, s_lo, s_hi);
-                sc = (int) ((r.aux >> 8) & 0xFFu);
-            }
-            const int ls0 = sc & 0xF, ls1 = sc >> 4;
-#pragma unroll
-            for (int t = 0; t < M; ++t) {
-                const int q0 = (s_lo[t] * ls0 + s_hi[t] * ls1 + (s_lo[t] + s_hi[t]) / 2) / 4;
-                out[t] = d_sb * s_dx[t * dx_stride] * (float) q0;
-            }
-        }
-    }
-}
-
-template <int GU_T, int DN_T, bool DET_INT32>
-__global__ void __launch_bounds__(128, 6) persistent_slice_fused_moe_s4_split2_kernel(
-    const void* const* __restrict__ table,
-    size_t down_offset,
-    const MoeLptGroups* __restrict__ grp,
-    const float* __restrict__ wts,
-    const Q81Blk* __restrict__ x_tok,
-    float clamp_limit,
-    int n_used,
-    float* __restrict__ out_f32,
-    int32_t* __restrict__ out_i32) {
-    static_assert(moe_soa_type_any(GU_T) && moe_soa_type_any(DN_T));
-    constexpr bool kSameFmt = (GU_T == DN_T);
-    constexpr int  kGridGu  = SoaTraits<GU_T>::kGridWords;
-    constexpr int  kGridDn  = kSameFmt ? 4 : SoaTraits<DN_T>::kGridWords;
-
-    using GuTileT  = typename SoaTraits<GU_T>::GuTile;
-    using DnTileT  = typename SoaTraits<DN_T>::DnTile;
-    using DnScaleT = typename SoaTraits<DN_T>::ScaleT;
-
-    __shared__ uint32_t s_grid_gu[kGridGu];
-    __shared__ uint32_t s_grid_dn[kGridDn];
-    __shared__ int      s_xq[2 * 512];
-    __shared__ float    s_dx[2 * 64];
-    __shared__ float    s_sx[soa_has_min(GU_T) ? (2 * 64) : 1];
-    __shared__ float    s_h_buf[2][32];
-    __shared__ alignas(16) int4 s_hq4[2 * 2];
-    __shared__ float    s_hd[2];
-    __shared__ float    s_hsx[soa_has_min(DN_T) ? 2 : 1];
-    __shared__ int      s_task;
-
-    const int tid  = threadIdx.y * 32 + threadIdx.x;
-    const int warp = threadIdx.y;
-    const int lane = threadIdx.x;
-
-    soa_load_grid128<GU_T>(s_grid_gu, tid);
-    if constexpr (!kSameFmt) soa_load_grid128<DN_T>(s_grid_dn, tid);
-    __syncthreads();
-
-    const uint32_t* s_gu_grid = s_grid_gu;
-    const uint32_t* s_dn_grid = kSameFmt ? s_grid_gu : s_grid_dn;
-
-    const int U = grp->count;
-    const int total_tasks = U * 8;   // 4 slices x 2 sub-slices = 8 tasks/expert (64 CTAs @ M=1!)
-    const int sb = lane >> 2;
-    const int b0 = lane * 2;
-    const int b1 = b0 + 1;
-
-    auto quant_to_hq4 = [&](int t) {
-        const float h = s_h_buf[t][lane];
-        const float amax = warp_max(fabsf(h));
-        const float d = q8_1_finite(q81_div(amax, 127.0f));
-        const int8_t qi = q8_1_quant(h, d, amax);
-        const uint32_t qb  = (uint32_t) qi & 0xFFu;
-        const uint32_t b_1 = __shfl_down_sync(0xffffffffu, qb, 1);
-        const uint32_t b_2 = __shfl_down_sync(0xffffffffu, qb, 2);
-        const uint32_t b_3 = __shfl_down_sync(0xffffffffu, qb, 3);
-        const int packed = (int) (qb | (b_1 << 8) | (b_2 << 16) | (b_3 << 24));
-        if ((lane & 3) == 0) reinterpret_cast<int*>(s_hq4)[t * 8 + (lane >> 2)] = packed;
-        const float d_f16 = __half2float(__float2half(d));
-        if constexpr (soa_has_min(DN_T)) {
-            const int sum_q = warp_sum_i32((int) qi);
-            if (lane == 0) s_hsx[t] = d_f16 * (float) sum_q;
-        }
-        if (lane == 0) s_hd[t] = d_f16;
-    };
-
-    int* work_ctr_ptr = const_cast<int*>(&grp->work_ctr);
-
-    while (true) {
-        if (tid == 0) s_task = atomicAdd(work_ctr_ptr, 1);
-        __syncthreads();
-        const int task = s_task;
-        if (task >= total_tasks) break;
-
-        const int g_idx = task >> 3;
-        const int sl    = (task >> 1) & 3;
-        const int sub   = task & 1;
-        const int cur_e = grp->expert[g_idx];
-        const int cur_m = (int) grp->n[g_idx];
-
-        const uint8_t* exp_base = reinterpret_cast<const uint8_t*>(table[cur_e]);
-        const GuTileT* gu_tiles = reinterpret_cast<const GuTileT*>(exp_base);
-        const DnTileT* dn_base  = reinterpret_cast<const DnTileT*>(exp_base + down_offset) + sl * 32;
-        const DnScaleT* d_ptr   = reinterpret_cast<const DnScaleT*>(reinterpret_cast<const DnTileT*>(exp_base + down_offset) + 4 * 32);
-        const int it_shift = sl * 2 + sub;
-
-        const int w_tile = sub * 2 + (warp >> 1);
-        const int lr0    = (warp & 1) * 8;
-        const GuTileT* Tg = gu_tiles + sl * 8 + w_tile;
-        const GuTileT* Tu = Tg + 4;
-
-        auto run_sub = [&](auto m_tag) {
-            constexpr int M_TOK = decltype(m_tag)::value;
-            if constexpr (M_TOK == 1) {
-                const int slot0 = (int) grp->slot[g_idx][0];
-                const int tok0  = slot0 / n_used;
-                const Q81Blk* xe = x_tok + (size_t) tok0 * 64u;
-                const float rdx0 = __low2float(__ldg(&xe[b0].ds));
-                const float rdx1 = __low2float(__ldg(&xe[b1].ds));
-                int rx0[8], rx1[8];
-                const int* p0 = reinterpret_cast<const int*>(xe[b0].qs);
-                const int* p1 = reinterpret_cast<const int*>(xe[b1].qs);
-#pragma unroll
-                for (int j = 0; j < 8; ++j) { rx0[j] = __ldg(p0 + j); rx1[j] = __ldg(p1 + j); }
-                float rsx0 = 0.0f, rsx1 = 0.0f;
-                if constexpr (soa_has_min(GU_T)) {
-                    rsx0 = rdx0 * (float) subblock_sum32_q8(rx0);
-                    rsx1 = rdx1 * (float) subblock_sum32_q8(rx1);
-                }
-#pragma unroll 1
-                for (int j = 0; j < 8; ++j) {
-                    const int lr = lr0 + j;
-                    const float gval = warp_sum(gu_pair_m1<GU_T>(Tg, lr, lane, sb, s_gu_grid, rx0, rx1, rdx0, rdx1, rsx0, rsx1));
-                    const float uval = warp_sum(gu_pair_m1<GU_T>(Tu, lr, lane, sb, s_gu_grid, rx0, rx1, rdx0, rdx1, rsx0, rsx1));
-                    if (lane == 0) s_h_buf[0][(warp >> 1) * 16 + lr] = swiglu_clamp_val(gval, uval, clamp_limit);
-                }
-            } else {
-                for (int idx = tid; idx < 2 * 64; idx += 128) {
-                    const int t = idx >> 6;
-                    const int b = idx & 63;
-                    const int l = b >> 1;
-                    const int h = b & 1;
-                    const int tok_t = (int) grp->slot[g_idx][t] / n_used;
-                    const Q81Blk& blk = x_tok[(size_t) tok_t * 64u + b];
-                    const float d_val = __low2float(__ldg(&blk.ds));
-                    s_dx[idx] = d_val;
-                    const int* p = reinterpret_cast<const int*>(blk.qs);
-                    int qsum = 0;
-#pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        const int v = __ldg(p + j);
-                        s_xq[(t * 2 + h) * 256 + j * 32 + l] = v;
-                        if constexpr (soa_has_min(GU_T)) qsum = soa_dp4a(0x01010101, v, qsum);
-                    }
-                    if constexpr (soa_has_min(GU_T)) s_sx[idx] = d_val * (float) qsum;
-                }
-                __syncthreads();
-                auto do_gu = [&](const GuTileT* T, int lr, bool is_up) {
-                    float acc[2];
-                    gu_pair_smem<GU_T, 2>(T, lr, lane, sb, b0, b1, s_gu_grid, s_xq, s_dx, 64, acc,
-                                          soa_has_min(GU_T) ? s_sx : nullptr);
-#pragma unroll
-                    for (int t = 0; t < 2; ++t) {
-                        const float val = warp_sum(acc[t]);
-                        if (lane == 0) {
-                            float& dst_h = s_h_buf[t][(warp >> 1) * 16 + lr];
-                            dst_h = is_up ? swiglu_clamp_val(dst_h, val, clamp_limit) : val;
-                        }
-                    }
-                };
-                if constexpr (GU_T == 12 || GU_T == 13 || GU_T == 14 || GU_T == 23) {
-#pragma unroll 1
-                    for (int j = 0; j < 8; ++j) {
-                        const int lr = lr0 + j;
-                        float ag[2], au[2];
-                        if constexpr (GU_T == 12)
-                            gu_pair_smem_fused_q4k<2>(Tg, Tu, lr, lane, sb, b0, b1, s_xq, s_dx, 64, s_sx, ag, au);
-                        else if constexpr (GU_T == 13)
-                            gu_pair_smem_fused_q5k<2>(Tg, Tu, lr, lane, sb, b0, b1, s_xq, s_dx, 64, s_sx, ag, au);
-                        else if constexpr (GU_T == 14)
-                            gu_pair_smem_fused_q6k<2>(Tg, Tu, lr, lane, sb, b0, b1, s_xq, s_dx, 64, ag, au);
-                        else
-                            gu_pair_smem_fused_iq4xs<2>(Tg, Tu, lr, lane, sb, b0, b1, s_xq, s_dx, 64, ag, au);
-#pragma unroll
-                        for (int t = 0; t < 2; ++t) {
-                            const float gv = warp_sum(ag[t]);
-                            const float uv = warp_sum(au[t]);
-                            if (lane == 0) s_h_buf[t][(warp >> 1) * 16 + lr] = swiglu_clamp_val(gv, uv, clamp_limit);
-                        }
-                    }
-                } else {
-#pragma unroll 1
-                    for (int j = 0; j < 8; ++j) {
-                        const int lr = lr0 + j;
-                        do_gu(Tg, lr, false);
-                        do_gu(Tu, lr, true);
-                    }
-                }
-            }
-
-            __syncthreads();
-            if (warp == 0) {
-#pragma unroll
-                for (int t = 0; t < M_TOK; ++t) quant_to_hq4(t);
-            }
-            __syncthreads();
-
-            int   tok_r[M_TOK];
-            float rw_r[M_TOK];
-#pragma unroll
-            for (int t = 0; t < M_TOK; ++t) {
-                const int slot_t = (int) grp->slot[g_idx][t];
-                tok_r[t] = slot_t / n_used;
-                rw_r[t]  = wts[slot_t];
-            }
-
-            const int lr64 = (warp & 1) * 32 + lane;
-            const int w_hi = warp >> 1;
-
-            if constexpr (M_TOK == 1) {
-                int it0   = it_shift & 15;
-                int t64_0 = it0 * 2 + w_hi;
-                int row_0 = t64_0 * 64 + lr64;
-                DnRawSub<DN_T> cur = load_dn_raw_sub<DN_T>(dn_base + t64_0, lr64, d_ptr, row_0, sub, sl & 3);
-                auto emit_dn = [&](int row_out, const DnRawSub<DN_T>& raw) {
-                    float acc[1];
-                    eval_dn_raw_sub<DN_T, 1>(raw, s_dn_grid, s_hq4, s_hd, 2, 1, acc,
-                                             soa_has_min(DN_T) ? s_hsx : nullptr);
-                    const float val = rw_r[0] * acc[0];
-                    if constexpr (DET_INT32) atomicAdd(out_i32 + (size_t) tok_r[0] * kDownOut + row_out, __float2int_rn(val * kMoeDetFixScale));
-                    else                     atomicAdd(out_f32 + (size_t) tok_r[0] * kDownOut + row_out, val);
-                };
-#pragma unroll 1
-                for (int it_raw = 0; it_raw < 15; ++it_raw) {
-                    const int it1   = (it_raw + 1 + it_shift) & 15;
-                    const int t64_1 = it1 * 2 + w_hi;
-                    const int row_1 = t64_1 * 64 + lr64;
-                    const DnRawSub<DN_T> nxt = load_dn_raw_sub<DN_T>(dn_base + t64_1, lr64, d_ptr, row_1, sub, sl & 3);
-                    emit_dn(row_0, cur);
-                    row_0 = row_1;
-                    cur   = nxt;
-                }
-                emit_dn(row_0, cur);
-            } else {
-#pragma unroll 1
-                for (int it_raw = 0; it_raw < 16; ++it_raw) {
-                    const int it  = (it_raw + it_shift) & 15;
-                    const int t64 = it * 2 + w_hi;
-                    const int row = t64 * 64 + lr64;
-                    const DnRawSub<DN_T> raw = load_dn_raw_sub<DN_T>(dn_base + t64, lr64, d_ptr, row, sub, sl & 3);
-                    float acc[2];
-                    eval_dn_raw_sub<DN_T, 2>(raw, s_dn_grid, s_hq4, s_hd, 2, 1, acc,
-                                             soa_has_min(DN_T) ? s_hsx : nullptr);
-#pragma unroll
-                    for (int t = 0; t < 2; ++t) {
-                        const float val = rw_r[t] * acc[t];
-                        if constexpr (DET_INT32) atomicAdd(out_i32 + (size_t) tok_r[t] * kDownOut + row, __float2int_rn(val * kMoeDetFixScale));
-                        else                     atomicAdd(out_f32 + (size_t) tok_r[t] * kDownOut + row, val);
-                    }
-                }
-            }
-            __syncthreads();
-        };
-
-        if (cur_m == 1) run_sub(std::integral_constant<int, 1>{});
-        else            run_sub(std::integral_constant<int, 2>{});
-    }
-}
-
 template <int GU_T, int DN_T, bool DET_INT32>
 void launch_persistent_s8(const void* const* table, size_t down_offset, const MoeLptGroups* grp,
                           const float* wts, const Q81Blk* xq, float clamp_limit, int n_tokens, int n_used,
-                          int n_ff, void* out_buf, cudaStream_t st) {
+                          void* out_buf, cudaStream_t st) {
     static const int cta_mode = [] {
         const char* v = std::getenv("STRATA_MOE_CTA_V06");
         if (v != nullptr && v[0] != '\0') return std::atoi(v);
@@ -3653,8 +2601,6 @@ void launch_persistent_s8(const void* const* table, size_t down_offset, const Mo
         if (!carveout_set[dev]) {
             (void) cudaFuncSetAttribute(persistent_slice_fused_moe_s8_kernel<GU_T, DN_T, DET_INT32>,
                                         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            (void) cudaFuncSetAttribute(persistent_slice_fused_moe_s4_split2_kernel<GU_T, DN_T, DET_INT32>,
-                                        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             carveout_set[dev] = true;
         }
     }
@@ -3663,96 +2609,62 @@ void launch_persistent_s8(const void* const* table, size_t down_offset, const Mo
     //   M=1       -> min(sm_count, n_used*8)  (1 CTA/SM)
     //   M=2..6    -> 2 * sm_count             (2 CTAs/SM: eliminates 4-CTA/SM L2/DRAM/atomic thrashing cliff at M=5..6)
     //   M=7..8    -> 3 * sm_count             (3 CTAs/SM: avoids 4-CTA/SM cliff while hiding latency at large U)
-    const int n_slices = n_ff >> 6;
-    static const bool moe64_on = [] {
-        const char* v = std::getenv("STRATA_TP2_MOE64");
-        return !(v != nullptr && v[0] != '\0' && std::atoi(v) == 0);
-    }();
-    if (moe64_on && n_slices == 4 && n_tokens <= 2) {
-        const int n_ctas64 = (n_tokens <= 1) ? std::min(sm_count, n_used * 8) : std::min(2 * sm_count, n_tokens * n_used * 8);
-        persistent_slice_fused_moe_s4_split2_kernel<GU_T, DN_T, DET_INT32><<<n_ctas64, dim3(32, 4), 0, st>>>(
-            table, down_offset, grp, wts, xq, clamp_limit, n_used,
-            DET_INT32 ? nullptr : reinterpret_cast<float*>(out_buf),
-            DET_INT32 ? reinterpret_cast<int32_t*>(out_buf) : nullptr);
-        return;
-    }
-    // SHALE_V08_TP2_PHASE2E_COMBO1: zero-recompile TP=2 persistent MoE CTA sweep knob (n_slices==4 only, --tp 1 untouched)
-    // SHALE_V08_TP2_PHASE2E_TURBO: default 1.5*sm_count (102 on 68-SM) for TP=2 n_slices==4 M>=3 (proven 748.1 tok/s!)
-    static const int tp2_moe_ctas_ov = [] {
-        const char* v = std::getenv("STRATA_TP2_MOE_CTAS");
-        return (v != nullptr && v[0] != '\0') ? std::max(0, std::atoi(v)) : -1;
-    }();
-    static const int tp2_moe_ctas_m4_ov = [] {
-        const char* v = std::getenv("STRATA_TP2_MOE_CTAS_M4");
-        return (v != nullptr && v[0] != '\0') ? std::max(0, std::atoi(v)) : -1;
-    }();
     int n_ctas;
-    if (n_slices == 4 && n_tokens >= 3 && n_tokens <= 5 && tp2_moe_ctas_m4_ov > 0) {
-        n_ctas = tp2_moe_ctas_m4_ov;
-    } else if (n_slices == 4 && n_tokens >= 2 && tp2_moe_ctas_ov > 0) {
-        n_ctas = tp2_moe_ctas_ov;
-    } else if (n_slices == 4 && n_tokens >= 3 && tp2_moe_ctas_ov < 0) {
-        n_ctas = std::max(sm_count, (3 * sm_count) / 2);
-    } else if (cta_mode == 0) {
-        n_ctas = (n_tokens <= 1) ? std::min(64, n_used * n_slices) : (n_tokens <= 4) ? 136 : 272;
+    if (cta_mode == 0) {
+        n_ctas = (n_tokens <= 1) ? std::min(64, n_used * 8) : (n_tokens <= 4) ? 136 : 272;
     } else if (cta_mode == 2) {
-        n_ctas = (n_tokens <= 1) ? std::min(sm_count, n_used * n_slices) : (2 * sm_count);
+        n_ctas = (n_tokens <= 1) ? std::min(sm_count, n_used * 8) : (2 * sm_count);
     } else {
-        n_ctas = (n_tokens <= 1) ? std::min(sm_count, n_used * n_slices)
+        n_ctas = (n_tokens <= 1) ? std::min(sm_count, n_used * 8)
                : (n_tokens <= 6) ? (2 * sm_count) : (3 * sm_count);
     }
-    const int is_grp128 = (n_tokens > 8 || n_tokens * n_used > 64) ? 1 : 0;
     persistent_slice_fused_moe_s8_kernel<GU_T, DN_T, DET_INT32><<<n_ctas, dim3(32, 4), 0, st>>>(
-        table, down_offset, grp, wts, xq, clamp_limit, n_used, n_slices,
+        table, down_offset, grp, wts, xq, clamp_limit, n_used,
         DET_INT32 ? nullptr : reinterpret_cast<float*>(out_buf),
-        DET_INT32 ? reinterpret_cast<int32_t*>(out_buf) : nullptr, is_grp128);
+        DET_INT32 ? reinterpret_cast<int32_t*>(out_buf) : nullptr);
 }
 
 }  // namespace
 
 void repack_iq3_gate_up_soa_gpu(int ty, const void* src_gate_aos, const void* src_up_aos, void* dst_soa,
-                                size_t dst_stride, int n_experts, void* stream, int n_ff) {
+                                size_t dst_stride, int n_experts, void* stream) {
     if (n_experts <= 0) return;
     const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
-    const dim3 grid((unsigned)((n_ff >> 6) * 8), (unsigned) n_experts);
+    const dim3 grid(64, (unsigned) n_experts);
     const uint8_t* sg = reinterpret_cast<const uint8_t*>(src_gate_aos);
     const uint8_t* su = reinterpret_cast<const uint8_t*>(src_up_aos);
     uint8_t* dst = reinterpret_cast<uint8_t*>(dst_soa);
     switch (ty) {
-        case 21: repack_gate_up_soa_kernel<21><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts, n_ff); break;
-        case 18: repack_gate_up_soa_kernel<18><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts, n_ff); break;
-        case 16: repack_gate_up_soa_kernel<16><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts, n_ff); break;
-        case 17: repack_gate_up_soa_kernel<17><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts, n_ff); break;
-        case 22: repack_gate_up_soa_kernel<22><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts, n_ff); break;
-        case 11: repack_gate_up_soa_kernel<11><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts, n_ff); break;
-        case 12: repack_gate_up_soa_kernel<12><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts, n_ff); break;
-        case 13: repack_gate_up_soa_kernel<13><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts, n_ff); break;
-        case 14: repack_gate_up_soa_kernel<14><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts, n_ff); break;
-        case 8:  repack_gate_up_soa_kernel<8> <<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts, n_ff); break;
-        case 23: repack_gate_up_soa_kernel<23><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts, n_ff); break;
+        case 21: repack_gate_up_soa_kernel<21><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts); break;
+        case 18: repack_gate_up_soa_kernel<18><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts); break;
+        case 16: repack_gate_up_soa_kernel<16><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts); break;
+        case 17: repack_gate_up_soa_kernel<17><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts); break;
+        case 22: repack_gate_up_soa_kernel<22><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts); break;
+        case 11: repack_gate_up_soa_kernel<11><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts); break;
+        case 12: repack_gate_up_soa_kernel<12><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts); break;
+        case 13: repack_gate_up_soa_kernel<13><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts); break;
+        case 23: repack_gate_up_soa_kernel<23><<<grid, 256, 0, st>>>(sg, su, dst, dst_stride, n_experts); break;
         default: break;
     }
 }
 
 void repack_iq3_down_soa_gpu(int ty, const void* src_down_aos, void* dst_soa, size_t dst_stride,
-                             int n_experts, void* stream, int n_ff) {
+                             int n_experts, void* stream) {
     if (n_experts <= 0) return;
     const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
     const dim3 grid(32, (unsigned) n_experts);
     const uint8_t* sd = reinterpret_cast<const uint8_t*>(src_down_aos);
     uint8_t* dst = reinterpret_cast<uint8_t*>(dst_soa);
     switch (ty) {
-        case 21: repack_down_soa_kernel<21><<<grid, 256, 0, st>>>(sd, dst, dst_stride, n_experts, n_ff); break;
-        case 18: repack_down_soa_kernel<18><<<grid, 256, 0, st>>>(sd, dst, dst_stride, n_experts, n_ff); break;
-        case 16: repack_down_soa_kernel<16><<<grid, 256, 0, st>>>(sd, dst, dst_stride, n_experts, n_ff); break;
-        case 17: repack_down_soa_kernel<17><<<grid, 256, 0, st>>>(sd, dst, dst_stride, n_experts, n_ff); break;
-        case 22: repack_down_soa_kernel<22><<<grid, 256, 0, st>>>(sd, dst, dst_stride, n_experts, n_ff); break;
-        case 11: repack_down_soa_kernel<11><<<grid, 256, 0, st>>>(sd, dst, dst_stride, n_experts, n_ff); break;
-        case 12: repack_down_soa_kernel<12><<<grid, 256, 0, st>>>(sd, dst, dst_stride, n_experts, n_ff); break;
-        case 13: repack_down_soa_kernel<13><<<grid, 256, 0, st>>>(sd, dst, dst_stride, n_experts, n_ff); break;
-        case 14: repack_down_soa_kernel<14><<<grid, 256, 0, st>>>(sd, dst, dst_stride, n_experts, n_ff); break;
-        case 8:  repack_down_soa_kernel<8> <<<grid, 256, 0, st>>>(sd, dst, dst_stride, n_experts, n_ff); break;
-        case 23: repack_down_soa_kernel<23><<<grid, 256, 0, st>>>(sd, dst, dst_stride, n_experts, n_ff); break;
+        case 21: repack_down_soa_kernel<21><<<grid, 256, 0, st>>>(sd, dst, dst_stride, n_experts); break;
+        case 18: repack_down_soa_kernel<18><<<grid, 256, 0, st>>>(sd, dst, dst_stride, n_experts); break;
+        case 16: repack_down_soa_kernel<16><<<grid, 256, 0, st>>>(sd, dst, dst_stride, n_experts); break;
+        case 17: repack_down_soa_kernel<17><<<grid, 256, 0, st>>>(sd, dst, dst_stride, n_experts); break;
+        case 22: repack_down_soa_kernel<22><<<grid, 256, 0, st>>>(sd, dst, dst_stride, n_experts); break;
+        case 11: repack_down_soa_kernel<11><<<grid, 256, 0, st>>>(sd, dst, dst_stride, n_experts); break;
+        case 12: repack_down_soa_kernel<12><<<grid, 256, 0, st>>>(sd, dst, dst_stride, n_experts); break;
+        case 13: repack_down_soa_kernel<13><<<grid, 256, 0, st>>>(sd, dst, dst_stride, n_experts); break;
+        case 23: repack_down_soa_kernel<23><<<grid, 256, 0, st>>>(sd, dst, dst_stride, n_experts); break;
         default: break;
     }
 }
@@ -3762,7 +2674,7 @@ bool moe_persistent_iq3_soa(int gu_ty, int dn_ty, const void* const* table, size
                             int n_tokens, int n_used, int n_embd, int n_ff,
                             void* out_buf, bool det_int32, void* stream) {
     if (!iq3_soa_dims_supported(n_embd, n_ff) || !moe_soa_type_supported(gu_ty) || !moe_soa_type_supported(dn_ty) ||
-        /* SHALE_V08_TP2_PHASE4B_W16 */ !grp_lpt || !out_buf || n_tokens < 1 || n_tokens > 16 || n_tokens * n_used > 128) {
+        !grp_lpt || !out_buf || n_tokens < 1 || n_tokens > 8 || n_tokens * n_used > 64) {
         return false;
     }
     const auto* grp = reinterpret_cast<const MoeLptGroups*>(grp_lpt);
@@ -3773,11 +2685,11 @@ bool moe_persistent_iq3_soa(int gu_ty, int dn_ty, const void* const* table, size
         constexpr int GU = decltype(gu_tag)::value;
         constexpr bool D = decltype(det_tag)::value;
         switch (dn_ty) {
-            case 16: launch_persistent_s8<GU, 16, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, n_ff, out_buf, st); break;
-            case 17: launch_persistent_s8<GU, 17, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, n_ff, out_buf, st); break;
-            case 18: launch_persistent_s8<GU, 18, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, n_ff, out_buf, st); break;
-            case 21: launch_persistent_s8<GU, 21, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, n_ff, out_buf, st); break;
-            case 22: launch_persistent_s8<GU, 22, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, n_ff, out_buf, st); break;
+            case 16: launch_persistent_s8<GU, 16, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st); break;
+            case 17: launch_persistent_s8<GU, 17, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st); break;
+            case 18: launch_persistent_s8<GU, 18, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st); break;
+            case 21: launch_persistent_s8<GU, 21, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st); break;
+            case 22: launch_persistent_s8<GU, 22, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st); break;
             default: return false;
         }
         return cudaGetLastError() == cudaSuccess;
@@ -3786,35 +2698,10 @@ bool moe_persistent_iq3_soa(int gu_ty, int dn_ty, const void* const* table, size
         constexpr int GU = decltype(gu_tag)::value;
         constexpr bool D = decltype(det_tag)::value;
         switch (dn_ty) {
-            case 11: launch_persistent_s8<GU, 11, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, n_ff, out_buf, st); break;
-            case 12: launch_persistent_s8<GU, 12, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, n_ff, out_buf, st); break;
-            case 13: launch_persistent_s8<GU, 13, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, n_ff, out_buf, st); break;
-            case 14: launch_persistent_s8<GU, 14, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, n_ff, out_buf, st); break;
-            case 8:  launch_persistent_s8<GU, 8,  D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, n_ff, out_buf, st); break;
-            case 23: launch_persistent_s8<GU, 23, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, n_ff, out_buf, st); break;
-            default: return false;
-        }
-        return cudaGetLastError() == cudaSuccess;
-    };
-    auto dispatch_dn_iq4xs = [&](auto gu_tag, auto det_tag) -> bool {
-        constexpr int GU = decltype(gu_tag)::value;
-        constexpr bool D = decltype(det_tag)::value;
-        switch (dn_ty) {
-            case 11: launch_persistent_s8<GU, 11, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, n_ff, out_buf, st); break;
-            case 12: launch_persistent_s8<GU, 12, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, n_ff, out_buf, st); break;
-            case 13: launch_persistent_s8<GU, 13, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, n_ff, out_buf, st); break;
-            case 23: launch_persistent_s8<GU, 23, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, n_ff, out_buf, st); break;
-            default: return false;
-        }
-        return cudaGetLastError() == cudaSuccess;
-    };
-    auto dispatch_dn_hi = [&](auto gu_tag, auto det_tag) -> bool {
-        constexpr int GU = decltype(gu_tag)::value;
-        constexpr bool D = decltype(det_tag)::value;
-        switch (dn_ty) {
-            case 13: launch_persistent_s8<GU, 13, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, n_ff, out_buf, st); break;
-            case 14: launch_persistent_s8<GU, 14, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, n_ff, out_buf, st); break;
-            case 8:  launch_persistent_s8<GU, 8,  D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, n_ff, out_buf, st); break;
+            case 11: launch_persistent_s8<GU, 11, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st); break;
+            case 12: launch_persistent_s8<GU, 12, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st); break;
+            case 13: launch_persistent_s8<GU, 13, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st); break;
+            case 23: launch_persistent_s8<GU, 23, D>(table, down_offset, grp, wts, x, clamp_limit, n_tokens, n_used, out_buf, st); break;
             default: return false;
         }
         return cudaGetLastError() == cudaSuccess;
@@ -3829,9 +2716,7 @@ bool moe_persistent_iq3_soa(int gu_ty, int dn_ty, const void* const* table, size
             case 11: return dispatch_dn_kq(std::integral_constant<int, 11>{}, det_tag);
             case 12: return dispatch_dn_kq(std::integral_constant<int, 12>{}, det_tag);
             case 13: return dispatch_dn_kq(std::integral_constant<int, 13>{}, det_tag);
-            case 14: return dispatch_dn_hi(std::integral_constant<int, 14>{}, det_tag);
-            case 8:  return dispatch_dn_hi(std::integral_constant<int, 8>{},  det_tag);
-            case 23: return dispatch_dn_iq4xs(std::integral_constant<int, 23>{}, det_tag);
+            case 23: return dispatch_dn_kq(std::integral_constant<int, 23>{}, det_tag);
             default: return false;
         }
     };
@@ -3839,43 +2724,38 @@ bool moe_persistent_iq3_soa(int gu_ty, int dn_ty, const void* const* table, size
 }
 
 bool moe_soa_mmvq_ids_gate_up(int ty, const MmvqIds& ids, int rr, int n_in, int n_out, void* stream) {
-    const int n_ff = n_out >> 1;
-    if (!moe_soa_type_supported(ty) || !iq3_soa_dims_supported(n_in, n_ff) || (n_out & 1) || rr <= 0) return false;
+    if (!moe_soa_type_supported(ty) || n_in != kDModel || n_out != 2 * kDFf || rr <= 0) return false;
     const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
     const int n_ctas = (rr <= 8) ? 136 : 204;
     switch (ty) {
-        case 21: soa_mmvq_ids_gate_up_kernel<21><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_ff); break;
-        case 18: soa_mmvq_ids_gate_up_kernel<18><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_ff); break;
-        case 16: soa_mmvq_ids_gate_up_kernel<16><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_ff); break;
-        case 17: soa_mmvq_ids_gate_up_kernel<17><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_ff); break;
-        case 22: soa_mmvq_ids_gate_up_kernel<22><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_ff); break;
-        case 11: soa_mmvq_ids_gate_up_kernel<11><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_ff); break;
-        case 12: soa_mmvq_ids_gate_up_kernel<12><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_ff); break;
-        case 13: soa_mmvq_ids_gate_up_kernel<13><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_ff); break;
-        case 14: soa_mmvq_ids_gate_up_kernel<14><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_ff); break;
-        case 8:  soa_mmvq_ids_gate_up_kernel<8> <<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_ff); break;
-        case 23: soa_mmvq_ids_gate_up_kernel<23><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_ff); break;
+        case 21: soa_mmvq_ids_gate_up_kernel<21><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr); break;
+        case 18: soa_mmvq_ids_gate_up_kernel<18><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr); break;
+        case 16: soa_mmvq_ids_gate_up_kernel<16><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr); break;
+        case 17: soa_mmvq_ids_gate_up_kernel<17><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr); break;
+        case 22: soa_mmvq_ids_gate_up_kernel<22><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr); break;
+        case 11: soa_mmvq_ids_gate_up_kernel<11><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr); break;
+        case 12: soa_mmvq_ids_gate_up_kernel<12><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr); break;
+        case 13: soa_mmvq_ids_gate_up_kernel<13><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr); break;
+        case 23: soa_mmvq_ids_gate_up_kernel<23><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr); break;
         default: return false;
     }
     return cudaGetLastError() == cudaSuccess;
 }
 
 bool moe_soa_mmvq_ids_down(int ty, const MmvqIds& ids, int rr, int n_in, int n_out, void* stream) {
-    if (!moe_soa_type_supported(ty) || !iq3_soa_dims_supported(n_out, n_in) || rr <= 0) return false;
+    if (!moe_soa_type_supported(ty) || n_in != kDFf || n_out != kDownOut || rr <= 0) return false;
     const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
     const int n_ctas = (rr <= 8) ? 136 : 272;
     switch (ty) {
-        case 21: soa_mmvq_ids_down_kernel<21><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_in); break;
-        case 18: soa_mmvq_ids_down_kernel<18><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_in); break;
-        case 16: soa_mmvq_ids_down_kernel<16><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_in); break;
-        case 17: soa_mmvq_ids_down_kernel<17><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_in); break;
-        case 22: soa_mmvq_ids_down_kernel<22><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_in); break;
-        case 11: soa_mmvq_ids_down_kernel<11><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_in); break;
-        case 12: soa_mmvq_ids_down_kernel<12><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_in); break;
-        case 13: soa_mmvq_ids_down_kernel<13><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_in); break;
-        case 14: soa_mmvq_ids_down_kernel<14><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_in); break;
-        case 8:  soa_mmvq_ids_down_kernel<8> <<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_in); break;
-        case 23: soa_mmvq_ids_down_kernel<23><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr, n_in); break;
+        case 21: soa_mmvq_ids_down_kernel<21><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr); break;
+        case 18: soa_mmvq_ids_down_kernel<18><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr); break;
+        case 16: soa_mmvq_ids_down_kernel<16><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr); break;
+        case 17: soa_mmvq_ids_down_kernel<17><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr); break;
+        case 22: soa_mmvq_ids_down_kernel<22><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr); break;
+        case 11: soa_mmvq_ids_down_kernel<11><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr); break;
+        case 12: soa_mmvq_ids_down_kernel<12><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr); break;
+        case 13: soa_mmvq_ids_down_kernel<13><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr); break;
+        case 23: soa_mmvq_ids_down_kernel<23><<<n_ctas, dim3(32, 4), 0, st>>>(ids, rr); break;
         default: return false;
     }
     return cudaGetLastError() == cudaSuccess;
@@ -3885,38 +2765,33 @@ bool moe_soa_mmvq_slots(int ty, const MmvqSlots& slots, int count, int n_in, int
     if (!moe_soa_type_supported(ty) || count <= 0) return false;
     const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
     if (!is_down) {
-        const int n_ff = n_out >> 1;
-        if (!iq3_soa_dims_supported(n_in, n_ff) || (n_out & 1)) return false;
-        const dim3 grid((unsigned)((n_ff >> 6) * 8), (unsigned) count);
+        if (n_in != kDModel || n_out != 2 * kDFf) return false;
+        const dim3 grid(64, (unsigned) count);
         switch (ty) {
-            case 21: soa_mmvq_slots_gate_up_kernel<21><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_ff); break;
-            case 18: soa_mmvq_slots_gate_up_kernel<18><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_ff); break;
-            case 16: soa_mmvq_slots_gate_up_kernel<16><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_ff); break;
-            case 17: soa_mmvq_slots_gate_up_kernel<17><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_ff); break;
-            case 22: soa_mmvq_slots_gate_up_kernel<22><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_ff); break;
-            case 11: soa_mmvq_slots_gate_up_kernel<11><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_ff); break;
-            case 12: soa_mmvq_slots_gate_up_kernel<12><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_ff); break;
-            case 13: soa_mmvq_slots_gate_up_kernel<13><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_ff); break;
-            case 14: soa_mmvq_slots_gate_up_kernel<14><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_ff); break;
-            case 8:  soa_mmvq_slots_gate_up_kernel<8> <<<grid, dim3(32, 4), 0, st>>>(slots, count, n_ff); break;
-            case 23: soa_mmvq_slots_gate_up_kernel<23><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_ff); break;
+            case 21: soa_mmvq_slots_gate_up_kernel<21><<<grid, dim3(32, 4), 0, st>>>(slots, count); break;
+            case 18: soa_mmvq_slots_gate_up_kernel<18><<<grid, dim3(32, 4), 0, st>>>(slots, count); break;
+            case 16: soa_mmvq_slots_gate_up_kernel<16><<<grid, dim3(32, 4), 0, st>>>(slots, count); break;
+            case 17: soa_mmvq_slots_gate_up_kernel<17><<<grid, dim3(32, 4), 0, st>>>(slots, count); break;
+            case 22: soa_mmvq_slots_gate_up_kernel<22><<<grid, dim3(32, 4), 0, st>>>(slots, count); break;
+            case 11: soa_mmvq_slots_gate_up_kernel<11><<<grid, dim3(32, 4), 0, st>>>(slots, count); break;
+            case 12: soa_mmvq_slots_gate_up_kernel<12><<<grid, dim3(32, 4), 0, st>>>(slots, count); break;
+            case 13: soa_mmvq_slots_gate_up_kernel<13><<<grid, dim3(32, 4), 0, st>>>(slots, count); break;
+            case 23: soa_mmvq_slots_gate_up_kernel<23><<<grid, dim3(32, 4), 0, st>>>(slots, count); break;
             default: return false;
         }
     } else {
-        if (!iq3_soa_dims_supported(n_out, n_in)) return false;
+        if (n_in != kDFf || n_out != kDownOut) return false;
         const dim3 grid(16, (unsigned) count);
         switch (ty) {
-            case 21: soa_mmvq_slots_down_kernel<21><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_in); break;
-            case 18: soa_mmvq_slots_down_kernel<18><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_in); break;
-            case 16: soa_mmvq_slots_down_kernel<16><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_in); break;
-            case 17: soa_mmvq_slots_down_kernel<17><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_in); break;
-            case 22: soa_mmvq_slots_down_kernel<22><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_in); break;
-            case 11: soa_mmvq_slots_down_kernel<11><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_in); break;
-            case 12: soa_mmvq_slots_down_kernel<12><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_in); break;
-            case 13: soa_mmvq_slots_down_kernel<13><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_in); break;
-            case 14: soa_mmvq_slots_down_kernel<14><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_in); break;
-            case 8:  soa_mmvq_slots_down_kernel<8> <<<grid, dim3(32, 4), 0, st>>>(slots, count, n_in); break;
-            case 23: soa_mmvq_slots_down_kernel<23><<<grid, dim3(32, 4), 0, st>>>(slots, count, n_in); break;
+            case 21: soa_mmvq_slots_down_kernel<21><<<grid, dim3(32, 4), 0, st>>>(slots, count); break;
+            case 18: soa_mmvq_slots_down_kernel<18><<<grid, dim3(32, 4), 0, st>>>(slots, count); break;
+            case 16: soa_mmvq_slots_down_kernel<16><<<grid, dim3(32, 4), 0, st>>>(slots, count); break;
+            case 17: soa_mmvq_slots_down_kernel<17><<<grid, dim3(32, 4), 0, st>>>(slots, count); break;
+            case 22: soa_mmvq_slots_down_kernel<22><<<grid, dim3(32, 4), 0, st>>>(slots, count); break;
+            case 11: soa_mmvq_slots_down_kernel<11><<<grid, dim3(32, 4), 0, st>>>(slots, count); break;
+            case 12: soa_mmvq_slots_down_kernel<12><<<grid, dim3(32, 4), 0, st>>>(slots, count); break;
+            case 13: soa_mmvq_slots_down_kernel<13><<<grid, dim3(32, 4), 0, st>>>(slots, count); break;
+            case 23: soa_mmvq_slots_down_kernel<23><<<grid, dim3(32, 4), 0, st>>>(slots, count); break;
             default: return false;
         }
     }
@@ -3951,27 +2826,6 @@ __device__ __forceinline__ float soa_dequant_elem(
             qval |= (int) (((qh_w >> (8 * j + (in32 >> 2))) & 1u) << 4);
         }
         return d_w * (float) sc * (float) qval - dmin_w * (float) m;
-    } else if constexpr (T == 14) {
-        const uint4 ql = reinterpret_cast<const uint4*>(half ? Tile->ql_od : Tile->ql_ev)[ti];
-        const uint2 qh = reinterpret_cast<const uint2*>(half ? Tile->qh_od : Tile->qh_ev)[ti];
-        const uint32_t sc32 = Tile->scales[ti];
-        const uint32_t sc16 = half ? (sc32 >> 16) : (sc32 & 0xFFFFu);
-        const int sc = (int) (int8_t) ((in32 >= 16) ? ((sc16 >> 8) & 0xFFu) : (sc16 & 0xFFu));
-        const int g = in32 >> 3, rem8 = in32 & 7, j = rem8 & 3;
-        const uint32_t ug = (g == 0) ? ql.x : (g == 1) ? ql.y : (g == 2) ? ql.z : ql.w;
-        const int lo = (int) ((ug >> (8 * j + ((rem8 >= 4) ? 4 : 0))) & 0xFu);
-        const uint32_t hw = (in32 < 16) ? qh.x : qh.y;
-        const int q4_idx = (in32 & 15) >> 2;
-        const int hi = (int) ((hw >> (8 * j + 2 * q4_idx)) & 3u);
-        return d_w * (float) sc * (float) ((lo | (hi << 4)) - 32);
-    } else if constexpr (T == 8) {
-        const uint32_t d2 = Tile->d2[ti];
-        const float dw = __half2float(__ushort_as_half((uint16_t) (half ? (d2 >> 16) : (d2 & 0xFFFFu))));
-        const uint4 qv = reinterpret_cast<const uint4*>(half ? ((in32 < 16) ? Tile->qs_od0 : Tile->qs_od1)
-                                                             : ((in32 < 16) ? Tile->qs_ev0 : Tile->qs_ev1))[ti];
-        const int k4 = (in32 & 15) >> 2, j = in32 & 3;
-        const uint32_t w = (k4 == 0) ? qv.x : (k4 == 1) ? qv.y : (k4 == 2) ? qv.z : qv.w;
-        return dw * (float) (int8_t) ((w >> (8 * j)) & 0xFFu);
     } else if constexpr (T == 23) {
         static constexpr int8_t kIq4Nl[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
         const uint4 qv = reinterpret_cast<const uint4*>(half ? Tile->qs_od : Tile->qs_ev)[ti];
@@ -4066,7 +2920,7 @@ __global__ void __launch_bounds__(256) iq3_soa_dequant_f16_kernel(
             const int ls = half ? ((int) ((sc_l >> 4) | ((sh4 & 0xCu) << 2)) - 32)
                                 : ((int) ((sc_l & 0xFu) | ((sh4 & 3u) << 4)) - 32);
             d_w = __half2float(__ushort_as_half((uint16_t) (d_sh & 0xFFFFu))) * (float) ls;
-        } else if constexpr (T != 8) {
+        } else {
             d_w = __half2float(__ushort_as_half(Tile->d[lr * 8 + S_]));
         }
         v = soa_dequant_elem<T>(Tile, lr * 32 + lane, d_w, dmin_w, half, in32);
@@ -4091,7 +2945,7 @@ __global__ void __launch_bounds__(256) iq3_soa_dequant_f16_kernel(
             const int ls = half ? ((int) ((sc_l >> 4) | ((sh4 & 0xCu) << 2)) - 32)
                                 : ((int) ((sc_l & 0xFu) | ((sh4 & 3u) << 4)) - 32);
             d_w = __half2float(__ushort_as_half((uint16_t) (d_sh & 0xFFFFu))) * (float) ls;
-        } else if constexpr (T != 8) {
+        } else {
             d_w = __half2float(__ushort_as_half(dn_d[S_ * kDownOut + row]));
         }
         v = soa_dequant_elem<T>(Tile, lr64, d_w, dmin_w, half, in32);
@@ -4116,8 +2970,6 @@ bool iq3_soa_dequant_f16(int ty, const void* w_soa, int soa_mode, int64_t n_valu
             case 11: iq3_soa_dequant_f16_kernel<11, M><<<blocks, 256, 0, st>>>(w, dst, n_values); break;
             case 12: iq3_soa_dequant_f16_kernel<12, M><<<blocks, 256, 0, st>>>(w, dst, n_values); break;
             case 13: iq3_soa_dequant_f16_kernel<13, M><<<blocks, 256, 0, st>>>(w, dst, n_values); break;
-            case 14: iq3_soa_dequant_f16_kernel<14, M><<<blocks, 256, 0, st>>>(w, dst, n_values); break;
-            case 8:  iq3_soa_dequant_f16_kernel<8,  M><<<blocks, 256, 0, st>>>(w, dst, n_values); break;
             case 23: iq3_soa_dequant_f16_kernel<23, M><<<blocks, 256, 0, st>>>(w, dst, n_values); break;
             default: return false;
         }

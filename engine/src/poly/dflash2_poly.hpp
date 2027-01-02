@@ -31,7 +31,7 @@ public:
     static constexpr int kMaxRows = 8;      ///< max block size (anchor + up to 7 mask rows)
     static constexpr int kMaxDrafts = 7;    ///< max drafted tokens per round
     static constexpr int kRing = 2064;      ///< KV ring slots per layer (2048 sliding window + 16 slack)
-    static constexpr int kTopK = 16;        ///< candidate selector top-k
+    static constexpr int kTopK = 64;        ///< candidate selector top-k (SHALE_Q38_WAVE46: matches kSpecMaxCand=64)
 
     enum class WeightQuant {
         kAuto = 0,   ///< default: respects STRATA_POLY_DF2_QUANT (bf16/q8_0/q4_0), else kQ8_0
@@ -73,12 +73,22 @@ public:
         std::vector<int> tap_layers;
     };
 
+    static constexpr int kSpecMaxPen = 2048; /* SHALE_Q38_WAVE41_T07_TURBO */
+
     struct SpecParams {
-        float   temperature = 0.0f;
-        float   top_p       = 1.0f;
-        float   min_p       = 0.0f;
-        int32_t top_k       = 0;
-        float   u[kMaxDrafts] = {};
+        float   temperature     = 0.0f;
+        float   top_p           = 1.0f;
+        float   min_p           = 0.0f;
+        int32_t top_k           = 0;
+        float   u[kMaxDrafts]   = {};
+        float   penalty_repeat  = 1.0f;
+        float   penalty_freq    = 0.0f;
+        float   penalty_present = 0.0f;
+        const int32_t* pen_ids  = nullptr;
+        const int32_t* pen_cnt  = nullptr;
+        int32_t n_pen           = 0;
+        int32_t prob_mode       = 0;
+        int32_t win_drop[kMaxDrafts] = {-1, -1, -1, -1, -1, -1, -1};
     };
 
     /// Device embedding gather callback: tok_dev[0..n-1] -> out_dev[n][hidden_size] fp32 on stream.
@@ -137,9 +147,12 @@ public:
     bool draft(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor,
                int32_t* drafts, float* probs, std::string& err);
 
-    /// Split async draft API: launch graph on internal stream, then wait and read picks.
+    /// Split async draft API: launch graph on internal stream (or GreenCtx override), then wait and read picks.
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
+    /* SHALE_Q38_WAVE29A_GREENCTX_ASYNC: optional GreenCtx stream override for hardware-partitioned overlap */
+    void set_launch_stream(void* ext_stream);
+    void* active_stream() const;
 
     /// Limit candidate rows evaluated by the LM head / selector (`1..block_size-1`). Drops captured graphs if changed.
     void set_max_drafts(int n);
@@ -157,6 +170,9 @@ public:
     bool loaded() const;
     bool bound() const;
     bool uses_own_head() const;
+    bool uses_tile32_shared_head() const; /* SHALE_Q38_WAVE28_SHARED_TILE_HEAD */
+    int64_t head_rows() const; /* SHALE_Q38_WAVE24_DFLASH2_IMMA */
+    bool set_head_soa(int mode, std::string& err);
     const Config& config() const;
     WeightQuant weight_quant() const;
     const char* weight_quant_name() const;
@@ -173,6 +189,9 @@ public:
     int hidden_size() const { return config().hidden_size; }
     bool is_causal() const { return config().is_causal; }
 
+    /* SHALE_Q38_WAVE69C_TREE_VERIFY: zero-cost position-0 alternative draft tokens & top1_prob from last draft() */
+    int draft_alt_tokens(int32_t* toks, float* probs, float* top1_prob, int max_n) const;
+
     /// Diagnostics / unit tests: copy the final normalized block hidden states [block_size][N] of the last draft().
     bool debug_final_hidden(std::vector<float>& out, std::string& err);
     /// Diagnostics / unit tests: copy the top-16 candidate IDs and unary logits [max_drafts][16] of the last draft().
@@ -181,6 +200,9 @@ public:
     /// Target-model tap helper: out[r * out_stride + i] = mean_{c < hc} R[(r * hc + c) * n_embd + i].
     static void tap_hc_mean(const float* hc_streams, float* out, int64_t out_stride,
                             int n_embd, int hc, int rows, void* stream);
+    /// SHALE_Q38_WAVE24_DFLASH2_IMMA: BF16-resident residual HC mean tap for Wave 12/14 Engine::read().
+    static void tap_hc_mean_bf16(const uint16_t* hc_streams, float* out, int64_t out_stride,
+                                 int n_embd, int hc, int rows, void* stream);
     /// Target-model tap helper (single stream copy): out[r * out_stride + i] = src[r * src_stride + i].
     static void tap_copy_rows(const float* src, int64_t src_stride, float* out, int64_t out_stride,
                               int n_embd, int rows, void* stream);

@@ -65,6 +65,10 @@ void gemm_iq_i8_allow(int ty, bool on) {
 
 void gemm_iq_i8_quantize(const float* x, const int32_t* ids, int64_t ld, int64_t rows, int K, void* xq, void* stream) {
     if (rows <= 0) return;
+#if !defined(__HIPCC__)
+    /* SHALE_Q38_WAVE39C_PREFILL_QUAD: invalidate cached X_s4 whenever new int8 activations are quantized */
+    i4m_x_cache_bump();
+#endif
     float* d = (float*) ((char*) xq + (size_t) rows * (size_t) K);
     const unsigned gx = (unsigned) (rows < 32768 ? rows : 32768);   // a block a row, over the grid's two sides
     const dim3 grid(gx, (unsigned) ((rows + gx - 1) / gx));
@@ -77,9 +81,10 @@ void gemm_iq_i8_quantize(const float* x, const int32_t* ids, int64_t ld, int64_t
     check("gemm_iq_i8_quantize");
 }
 
+/* SHALE_Q38_WAVE37_HOTMOE_PREFILL */
 bool gemm_iq_i8_grouped(int ty, const void* W, size_t mat_bytes, int n_out, int K, const void* xq, int64_t total_rows,
                         const int32_t* bounds, int n_mats, int max_rows, const int32_t* ids, float* Y, int64_t ldy, void* stream,
-                        const int32_t* from, const int64_t* at, int soa_mode) {
+                        const int32_t* from, const int64_t* at, int soa_mode, int64_t active_rows_hint) {
     if (!gemm_iq_i8_takes(ty, K) || n_out <= 0 || n_mats <= 0 || max_rows <= 0 || total_rows <= 0) return false;
     const I8mCard card = i8m_card();
     int dev = 0;
@@ -100,10 +105,7 @@ bool gemm_iq_i8_grouped(int ty, const void* W, size_t mat_bytes, int n_out, int 
         if (ty == 11) return i8m_launch_type<11, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
         if (ty == 12) return i8m_launch_type<12, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
         if (ty == 13) return i8m_launch_type<13, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
-        /* SHALE_V082_Q6K_Q80_SOA_MOE_V3 */
-        if (ty == 14) return i8m_launch_type<14, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
-        if (ty == 8)  return i8m_launch_type<8,  1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
-        /* SHALE_V082_IQ4XS_SOA_MOE_V1 */
+        /* SHALE_V07_GSQ_IQ4XS_FAST */
         if (ty == 23) return i8m_launch_type<23, 1>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
         return false;
     }
@@ -116,8 +118,6 @@ bool gemm_iq_i8_grouped(int ty, const void* W, size_t mat_bytes, int n_out, int 
         if (ty == 11) return i8m_launch_type<11, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
         if (ty == 12) return i8m_launch_type<12, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
         if (ty == 13) return i8m_launch_type<13, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
-        if (ty == 14) return i8m_launch_type<14, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
-        if (ty == 8)  return i8m_launch_type<8,  2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
         if (ty == 23) return i8m_launch_type<23, 2>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
         return false;
     }
@@ -134,11 +134,25 @@ bool gemm_iq_i8_grouped(int ty, const void* W, size_t mat_bytes, int n_out, int 
         if (ty == 8) return i8m_launch_type<8, 4>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows);
         return false;
     }
+    if (soa_mode == 5) { /* SHALE_Q38_WAVE13_Q2SOA_3K + WAVE37: Q2_0 Tile64 Coalesced SoA + active_rows_hint */
+        if (ty == 42) return i8m_launch_type<42, 5>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, active_rows_hint);
+        return false;
+    }
+    if (soa_mode == 6) { /* SHALE_Q38_WAVE59_SM75_I4TC_WARM + SHALE_Q38_WAVE63B_Q3K_SOA32_I8TC: Q2_K, Q3_K & Q4_0 Tile32 Coalesced SoA */
+        if (ty == 10 && !out_f16) return i8m_launch_type<10, 6>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, false, active_rows_hint);
+        if (ty == 11) return i8m_launch_type<11, 6>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, active_rows_hint);
+        if (ty == 2) return i8m_launch_type<2, 6>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, active_rows_hint);
+        return false;
+    }
+    if (soa_mode == 7) { /* SHALE_Q38_WAVE68B_UNIFIED_Q3TMAC_GPU: Unified 3-bit T-MAC B3/G32/sym SoA32 (T=2, 448 B/32x32, K%128==0) */
+        if (ty == 2) return i8m_launch_type<2, 7>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, active_rows_hint);
+        return false;
+    }
     switch (ty) {
 #define STRATA_I8M_CASE(T) \
         case T: \
             return i8m_launch_type<T>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, \
-                                      ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16);
+                                      ids, from, (const long long*) at, Y, (long long) ldy, total_rows, out_f16, active_rows_hint);
         STRATA_I8M_TYPES(STRATA_I8M_CASE)
 #undef STRATA_I8M_CASE
         default: return false;

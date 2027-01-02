@@ -128,6 +128,10 @@ PLANNING_WRAP_UP = ("\n\nI have repeated the plan without taking action. Stop re
                     "</think>\n\n")
 
 
+LOOP_WRAP_UP = ("\n\nI noticed my thinking started repeating without reaching a conclusion. Stop repeating and give a "
+                "clear, direct final answer now.\n</think>\n\n")
+
+
 # The budget's pass to an engine that says "hold" in READY carries GEN hold=N:ID (N: the reasoning tokens left, ID: the one
 # token of </think>): the engine stops there with its session at exactly the tokens it sent, so the next pass (+ the wrap-up)
 # continues from the live session.  Without it the engine ran a window or two past the cut, and the next pass read the
@@ -268,7 +272,7 @@ def reasoning_repeat_coverage(text):
     tail = text[-LOOP_TAIL_CHARS:].lower()
     if len(tail) == LOOP_TAIL_CHARS and any(tail[p:] == tail[:-p] for p in range(1, LOOP_TAIL_PERIOD + 1)):
         return 1.0
-    words = re.findall(r"\w+|[^\w\s]", text.lower())[-LOOP_HISTORY_WORDS:]
+    words = re.findall(r"[\u3400-\u9fff\uf900-\ufaff]|[^\W\u3400-\u9fff\uf900-\ufaff]+|[^\w\s]", text.lower())[-LOOP_HISTORY_WORDS:]
     width, window = 12, 2000
     if len(words) < window:
         return 0.0

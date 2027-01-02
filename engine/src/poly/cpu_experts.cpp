@@ -15,6 +15,9 @@
 #include <mutex>
 #include <numeric>
 #include <utility>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace strata::poly {
 namespace {
@@ -26,6 +29,31 @@ constexpr int kRowsStep = 4;   // a gate and up task's rows are a multiple of th
 constexpr int kRowsPerDownTask = 16;
 constexpr int kRowsOnCaller = 4;   // up to this many rows' activations are quantized by the caller's thread
 constexpr int kSpinsBeforeSleep = 4000;   // short spin (~120-200 us) before sleeping so host/control threads aren't starved
+// SHALE_Q38_WAVE5_CPU_VRAM: 64B cache-line padded atomic + fast inline SiLU + dynamic Down block skip
+struct alignas(64) PaddedAtomicInt {
+    std::atomic<int> v{0};
+};
+inline float fast_expf_neg(float x) noexcept {
+    // Accurate fast exp(-x) for SiLU (max rel err < 3e-5, zero libm PLT call)
+    const float t = std::clamp(-x, -88.0f, 88.0f) * 1.4426950408889634f;
+    const float fi = std::floor(t);
+    const float f = t - fi;
+    const float p = 1.0f + f * (0.69314718f + f * (0.24022651f + f * (0.05550411f + f * 0.00961813f)));
+    const uint32_t bits = (uint32_t) ((int32_t) fi + 127) << 23;
+    float e2 = 0.0f;
+    std::memcpy(&e2, &bits, 4);
+    return e2 * p;
+}
+inline float fast_silu(float g) noexcept { return g / (1.0f + fast_expf_neg(g)); }
+inline float tmac_down_skip_thr() noexcept {
+    static const float thr = [] {
+        const char* v = std::getenv("STRATA_TMAC_DOWN_SKIP");
+        if (!v || !*v) return 0.0f;
+        const float f = (float) std::atof(v);
+        return (f > 0.0f && f < 0.5f) ? f : 0.0f;
+    }();
+    return thr;
+}
 
 namespace Q = strata::quant;
 
@@ -315,8 +343,10 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     const bool own_act = tu.act_type != tg.act_type;   // up's dot product takes another quantization
 
     bool any_lut_gu = false, any_lut_d = false, any_raw_gu = false, any_raw_d = false;
+    bool any_aos_q3k = false;
     int lut_g_grp = 0, lut_u_grp = 0, lut_d_grp = 0;
     for (int i = 0; i < n; ++i) {
+        if (experts[i].aos_q3k_q40) any_aos_q3k = true;
         if (experts[i].tmac_gate && experts[i].tmac_up) {
             any_lut_gu = true;
             lut_g_grp = experts[i].tmac_gu_fmt.group_size;
@@ -331,6 +361,14 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
             any_raw_d = true;
         }
     }
+    const Rows t_q3k = any_aos_q3k ? rows_of(11) : Rows{};
+    const Rows t_q40 = any_aos_q3k ? rows_of(2)  : Rows{};
+    const size_t q3k_row_b = any_aos_q3k ? Q::row_bytes(11, n_embd) : 0u;
+    const size_t q40_row_b = any_aos_q3k ? Q::row_bytes(2, n_ff) : 0u;
+    const size_t q3k_a_bytes = any_aos_q3k ? t_q3k.row(n_embd) : 0u;
+    const size_t q40_h_bytes = any_aos_q3k ? t_q40.row(n_ff) : 0u;
+    const bool own_act_q3k = any_aos_q3k && (t_q3k.act_type != tg.act_type);
+    const bool own_hq_q40  = any_aos_q3k && (t_q40.act_type != td.act_type);
     const Q::TmacIsa tmac_isa = (any_lut_gu || any_lut_d) ? Q::tmac_best_isa() : Q::TmacIsa::Scalar;
     const bool own_lut_u = any_lut_gu && (lut_u_grp != lut_g_grp);
     const size_t x_lut_b = any_lut_gu ? Q::tmac_lut_bytes(n_embd) : 0;
@@ -340,7 +378,7 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     const size_t h_blk_d = any_lut_d ? Q::tmac_lut_blocks(n_ff, lut_d_grp) : 0;
 
     // The workers get these through the pointers below: a thread_local named in their code would be their own.
-    static thread_local std::vector<uint8_t> act, act_u, hq;
+    static thread_local std::vector<uint8_t> act, act_u, hq, act_q3k, hq_q40;
     static thread_local std::vector<uint8_t> x_lut, x_lut_u, h_lut;
     static thread_local std::vector<float> x_lsc, x_lxs, x_lsc_u, x_lxs_u, h_lsc, h_lxs;
     static thread_local std::vector<float> h;
@@ -348,8 +386,12 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     if (any_raw_gu) {
         act.resize((size_t) rows * a_bytes);
         if (own_act) act_u.resize((size_t) rows * au_bytes);
+        if (own_act_q3k) act_q3k.resize((size_t) rows * q3k_a_bytes);
     }
-    if (any_raw_d) hq.resize((size_t) n * h_bytes);
+    if (any_raw_d) {
+        hq.resize((size_t) n * h_bytes);
+        if (own_hq_q40) hq_q40.resize((size_t) n * q40_h_bytes);
+    }
     if (any_lut_gu) {
         x_lut.resize((size_t) rows * x_lut_b);
         x_lsc.resize((size_t) rows * x_blk_g);
@@ -370,18 +412,21 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     // them out cost a round of the workers, more than the rows.  Many rows on one thread kept the others waiting.
     uint8_t* actp = any_raw_gu ? act.data() : nullptr;
     uint8_t* actup = any_raw_gu ? (own_act ? act_u.data() : actp) : nullptr;
+    uint8_t* act_q3kp = any_aos_q3k ? (own_act_q3k ? act_q3k.data() : actp) : nullptr;
+    const size_t q3k_a_step = own_act_q3k ? q3k_a_bytes : a_bytes;
     uint8_t* xlutp = any_lut_gu ? x_lut.data() : nullptr;
     float* xlscp = any_lut_gu ? x_lsc.data() : nullptr;
     float* xlxsp = any_lut_gu ? x_lxs.data() : nullptr;
     uint8_t* xlutup = any_lut_gu ? (own_lut_u ? x_lut_u.data() : xlutp) : nullptr;
     float* xlscup = any_lut_gu ? (own_lut_u ? x_lsc_u.data() : xlscp) : nullptr;
     float* xlxsup = any_lut_gu ? (own_lut_u ? x_lxs_u.data() : xlxsp) : nullptr;
-    const ActFn act_from = tg.act, au_from = tu.act;
+    const ActFn act_from = tg.act, au_from = tu.act, q3k_act_from = t_q3k.act;
     const auto quantize = [&](int t) {
         const float* xt = x + (size_t) t * n_embd;
         if (any_raw_gu) {
             act_from(xt, actp + (size_t) t * a_bytes, n_embd);
             if (own_act) au_from(xt, actup + (size_t) t * au_bytes, n_embd);
+            if (own_act_q3k) q3k_act_from(xt, act_q3kp + (size_t) t * q3k_a_bytes, n_embd);
         }
         if (any_lut_gu) {
             Q::tmac_build_lut(xt, n_embd, lut_g_grp, xlutp + (size_t) t * x_lut_b, xlscp + (size_t) t * x_blk_g,
@@ -423,7 +468,9 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     const int threads = std::max(workers.threads(), 1);
     int per;
     if (any_lut_gu) {
-        per = Q::kTmacTileM;
+        /* SHALE_Q38_WAVE5_CPU_VRAM: coarsen T-MAC tasks to 64 rows when >= 4 tasks/thread to halve atomic contention */
+        const int tiles_total = n_run * ((n_ff + Q::kTmacTileM - 1) / Q::kTmacTileM);
+        per = (n_ff >= 2 * Q::kTmacTileM && tiles_total >= 4 * threads) ? (2 * Q::kTmacTileM) : Q::kTmacTileM;
     } else {
         per = (n_run * n_ff) / (4 * threads);
         per = std::clamp(per - per % kRowsStep, kRowsStep, kRowsPerTask);
@@ -432,14 +479,17 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     // The task that finishes an expert's run quantizes its uses' rows (or builds down LUTs) for the down products:
     // a round of the workers less than doing it after all of them.
     uint8_t* hqp = any_raw_d ? hq.data() : nullptr;
+    uint8_t* hqp_q40 = any_aos_q3k ? (own_hq_q40 ? hq_q40.data() : hqp) : nullptr;
+    const size_t q40_h_step = own_hq_q40 ? q40_h_bytes : h_bytes;
     uint8_t* hlutp = any_lut_d ? h_lut.data() : nullptr;
     float* hlscp = any_lut_d ? h_lsc.data() : nullptr;
     float* hlxsp = any_lut_d ? h_lxs.data() : nullptr;
-    const ActFn hq_from = td.act;
-    static thread_local std::vector<std::atomic<int>> left_of;
-    if (left_of.size() < (size_t) n_run) left_of = std::vector<std::atomic<int>>((size_t) n_run);
-    for (int u = 0; u < n_run; ++u) left_of[(size_t) u].store(gu_tasks, std::memory_order_relaxed);
-    std::atomic<int>* leftp = left_of.data();
+    const ActFn hq_from = td.act, q40_hq_from = t_q40.act;
+    /* SHALE_Q38_WAVE5_CPU_VRAM: 64B cache-line padded left_of to eliminate 16-core MESI false sharing */
+    static thread_local std::vector<PaddedAtomicInt> left_of;
+    if (left_of.size() < (size_t) n_run) left_of = std::vector<PaddedAtomicInt>((size_t) n_run);
+    for (int u = 0; u < n_run; ++u) left_of[(size_t) u].v.store(gu_tasks, std::memory_order_relaxed);
+    PaddedAtomicInt* leftp = left_of.data();
     const int first = meanwhile ? 1 : 0;   // task 0, so it is taken at once
     workers.run(first + n_run * gu_tasks, [&](int t) {
         if (t < first) return (*meanwhile)();
@@ -492,27 +542,39 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                             }
                             g = std::min(g, limit);
                             uv = std::clamp(uv, -limit, limit);
-                            dst[q] = g / (1.f + std::exp(-g)) * uv;
+                            dst[q] = fast_silu(g) * uv;
                         }
                     }
                 }
             }
         } else {
             // Four weight rows at a time (Rows::x4, a format's four-row kernel), the last few one by one.
+            const bool is_q3k = e.aos_q3k_q40 != 0u;
+            const Rows& eg_t = is_q3k ? t_q3k : tg;
+            const Rows& eu_t = is_q3k ? t_q3k : tu;
+            const size_t eg_row = is_q3k ? q3k_row_b : gu_row;
+            const size_t eu_row = is_q3k ? q3k_row_b : u_row;
             for (int r = r0; r < r1;) {
                 const int nr = r + 4 <= r1 ? 4 : 1;
-                const uint8_t* gate = e.gate + (size_t) r * gu_row;
-                const uint8_t* up = e.up + (size_t) r * u_row;
+                const uint8_t* gate = e.gate + (size_t) r * eg_row;
+                const uint8_t* up = e.up + (size_t) r * eu_row;
                 for (int i = i0; i < i1;) {
                     const int m = std::min(kUses, i1 - i);
                     float gs[4][kUses], us[4][kUses];
                     const void *as[kUses], *aus[kUses];
-                    for (int k = 0; k < m; ++k) {
-                        as[k] = actp + (size_t) experts[byp[i + k]].row * a_bytes;
-                        aus[k] = actup + (size_t) experts[byp[i + k]].row * au_step;
+                    if (is_q3k) {
+                        for (int k = 0; k < m; ++k) {
+                            as[k] = act_q3kp + (size_t) experts[byp[i + k]].row * q3k_a_step;
+                            aus[k] = as[k];
+                        }
+                    } else {
+                        for (int k = 0; k < m; ++k) {
+                            as[k] = actp + (size_t) experts[byp[i + k]].row * a_bytes;
+                            aus[k] = actup + (size_t) experts[byp[i + k]].row * au_step;
+                        }
                     }
-                    products(tg, n_embd, nr, m, gs, gate, gu_row, as);
-                    products(tu, n_embd, nr, m, us, up, u_row, aus);
+                    products(eg_t, n_embd, nr, m, gs, gate, eg_row, as);
+                    products(eu_t, n_embd, nr, m, us, up, eu_row, aus);
                     for (int k = 0; k < m; ++k, ++i) {
                         const int j = byp[i];
                         for (int q = 0; q < nr; ++q) {
@@ -537,17 +599,30 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
             }
         }
         // the last of the run's tasks sees every other one's rows (release by each, acquire by the last)
-        if (leftp[u].fetch_sub(1, std::memory_order_acq_rel) == 1)
+        if (leftp[u].v.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            const float dskip = tmac_down_skip_thr();
             for (int i = i0; i < i1; ++i) {
                 const int j = byp[i];
                 if (e.tmac_down) {
+                    float* sc_j = hlscp + (size_t) j * h_blk_d;
+                    float* xs_j = hlxsp + (size_t) j * h_blk_d;
                     Q::tmac_build_lut(hp + (size_t) j * n_ff, n_ff, e.tmac_d_fmt.group_size,
-                                      hlutp + (size_t) j * h_lut_b, hlscp + (size_t) j * h_blk_d,
-                                      hlxsp + (size_t) j * h_blk_d, tmac_isa);
+                                      hlutp + (size_t) j * h_lut_b, sc_j, xs_j, tmac_isa);
+                    if (dskip > 0.0f && h_blk_d > 0) {
+                        float mx = 0.0f;
+                        for (size_t b = 0; b < h_blk_d; ++b) if (sc_j[b] > mx) mx = sc_j[b];
+                        const float cut = mx * dskip;
+                        for (size_t b = 0; b < h_blk_d; ++b) {
+                            if (sc_j[b] < cut) { sc_j[b] = 0.0f; xs_j[b] = 0.0f; }
+                        }
+                    }
+                } else if (e.aos_q3k_q40 && own_hq_q40) {
+                    q40_hq_from(hp + (size_t) j * n_ff, hqp_q40 + (size_t) j * q40_h_bytes, n_ff);
                 } else {
                     hq_from(hp + (size_t) j * n_ff, hqp + (size_t) j * h_bytes, n_ff);
                 }
             }
+        }
     });
 
     static const bool multirow_down = [] {
@@ -569,6 +644,21 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                 if (e.tmac_down) {
                     const size_t d_tile_b = Q::tmac_tile_bytes(n_ff, e.tmac_d_fmt);
                     const uint8_t* d_tile = e.tmac_down + tile_idx * d_tile_b;
+#if defined(__x86_64__) || defined(_M_X64)
+                    /* SHALE_Q38_WAVE40_CPP_TURBO: 0-ULP cross-expert DDR3 latency hiding prefetch */
+                    if (u + 1 < n_run) {
+                        const CpuExpert& en = experts[byp[runp[u + 1]]];
+                        if (en.tmac_down) {
+                            const char* pfn = reinterpret_cast<const char*>(en.tmac_down + tile_idx * d_tile_b);
+                            _mm_prefetch(pfn + 0, _MM_HINT_T0);
+                            _mm_prefetch(pfn + 64, _MM_HINT_T0);
+                            _mm_prefetch(pfn + 128, _MM_HINT_T0);
+                            _mm_prefetch(pfn + 192, _MM_HINT_T0);
+                            _mm_prefetch(pfn + 256, _MM_HINT_T0);
+                            _mm_prefetch(pfn + 320, _MM_HINT_T0);
+                        }
+                    }
+#endif
                     for (int i = i0; i < i1;) {
                         const int m = std::min(kUses, i1 - i);
                         const uint8_t* dluts[kUses];
@@ -589,19 +679,24 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                         }
                     }
                 } else {
+                    const bool is_q40 = e.aos_q3k_q40 != 0u;
+                    const Rows& ed_t = is_q40 ? t_q40 : td;
+                    const size_t ed_row = is_q40 ? q40_row_b : d_row;
+                    const uint8_t* hbase = is_q40 ? hqp_q40 : hqp;
+                    const size_t hstep = is_q40 ? q40_h_step : h_bytes;
                     for (int r = r0; r < r1;) {
-                        const int nr = td.x4 && r + 4 <= r1 ? 4 : 1;
-                        const uint8_t* down = e.down + (size_t) r * d_row;
+                        const int nr = ed_t.x4 && r + 4 <= r1 ? 4 : 1;
+                        const uint8_t* down = e.down + (size_t) r * ed_row;
                         for (int i = i0; i < i1; ++i) {
                             const int j = byp[i];
-                            const uint8_t* hj = hqp + (size_t) j * h_bytes;
+                            const uint8_t* hj = hbase + (size_t) j * hstep;
                             if (nr == 4) {
                                 float o[4];
-                                td.x4(n_ff, o, down, d_row, hj);
+                                ed_t.x4(n_ff, o, down, ed_row, hj);
                                 for (int q = 0; q < 4; ++q) tile_one[(size_t) (r - r0 + q) * n + j] = o[q];
                             } else {
                                 float o1 = 0.f;
-                                td.dot(n_ff, &o1, down, hj);
+                                ed_t.dot(n_ff, &o1, down, hj);
                                 tile_one[(size_t) (r - r0) * n + j] = o1;
                             }
                         }
@@ -609,13 +704,34 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                     }
                 }
             }
-            for (int q = 0; q < span; ++q) {
-                const float* s = tile_one.data() + (size_t) q * n;
-                int j = 0;
+            /* SHALE_Q38_WAVE29A_GREENCTX_ASYNC: row-major contiguous writeback to pinned h_cpu_/h_cpu_def_ (0-ULP) */
+            static const bool contig_out = [] {
+                const char* v = std::getenv("STRATA_CPU_OUT_CONTIG");
+                return !(v && v[0] != '\0' && std::atoi(v) == 0);
+            }();
+            if (contig_out) {
+                int j0 = 0;
                 for (int row = 0; row < rows; ++row) {
-                    float acc = 0.f;
-                    for (; j < n && experts[j].row == row; ++j) acc += experts[j].weight * s[j];
-                    out[(size_t) row * n_embd + r0 + q] = acc;
+                    int j1 = j0;
+                    while (j1 < n && experts[j1].row == row) ++j1;
+                    float* dst = out + (size_t) row * n_embd + r0;
+                    for (int q = 0; q < span; ++q) {
+                        const float* s = tile_one.data() + (size_t) q * n;
+                        float acc = 0.f;
+                        for (int j = j0; j < j1; ++j) acc += experts[j].weight * s[j];
+                        dst[q] = acc;
+                    }
+                    j0 = j1;
+                }
+            } else {
+                for (int q = 0; q < span; ++q) {
+                    const float* s = tile_one.data() + (size_t) q * n;
+                    int j = 0;
+                    for (int row = 0; row < rows; ++row) {
+                        float acc = 0.f;
+                        for (; j < n && experts[j].row == row; ++j) acc += experts[j].weight * s[j];
+                        out[(size_t) row * n_embd + r0 + q] = acc;
+                    }
                 }
             }
             return;
@@ -623,17 +739,24 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
 
         static thread_local std::vector<float> one;   // an output value of every use, for each of up to four rows
         one.resize((size_t) 4 * n);
+        const bool can_x4_all = td.x4 && (!any_aos_q3k || t_q40.x4);
         for (int r = r0; r < r1;) {
-            const int nr = td.x4 && r + 4 <= r1 ? 4 : 1;   // four rows a call where the format has a four-row kernel
+            const int nr = can_x4_all && r + 4 <= r1 ? 4 : 1;   // four rows a call where the format has a four-row kernel
             for (int u = 0; u < n_run; ++u) {
-                const uint8_t* down = experts[byp[runp[u]]].down + (size_t) r * d_row;
-                if (multirow_down && rows > 1 && nr == 1 && td.dots && runp[u + 1] - runp[u] > 1) {
+                const CpuExpert& eu = experts[byp[runp[u]]];
+                const bool is_q40 = eu.aos_q3k_q40 != 0u;
+                const Rows& ed_t = is_q40 ? t_q40 : td;
+                const size_t ed_row = is_q40 ? q40_row_b : d_row;
+                const uint8_t* hbase = is_q40 ? hqp_q40 : hqp;
+                const size_t hstep = is_q40 ? q40_h_step : h_bytes;
+                const uint8_t* down = eu.down + (size_t) r * ed_row;
+                if (multirow_down && rows > 1 && nr == 1 && ed_t.dots && runp[u + 1] - runp[u] > 1) {
                     for (int i = runp[u]; i < runp[u + 1];) {
                         const int m = std::min(kUses, runp[u + 1] - i);
                         const void* a[kUses];
                         float o[kUses];
-                        for (int k = 0; k < m; ++k) a[k] = hqp + (size_t) byp[i + k] * h_bytes;
-                        td.dots(n_ff, m, o, down, a);
+                        for (int k = 0; k < m; ++k) a[k] = hbase + (size_t) byp[i + k] * hstep;
+                        ed_t.dots(n_ff, m, o, down, a);
                         for (int k = 0; k < m; ++k) one[(size_t) byp[i + k]] = o[k];
                         i += m;
                     }
@@ -641,24 +764,45 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                 }
                 for (int i = runp[u]; i < runp[u + 1]; ++i) {
                     const int j = byp[i];
-                    const uint8_t* hj = hqp + (size_t) j * h_bytes;
+                    const uint8_t* hj = hbase + (size_t) j * hstep;
                     if (nr == 4) {
                         float o[4];
-                        td.x4(n_ff, o, down, d_row, hj);
+                        ed_t.x4(n_ff, o, down, ed_row, hj);
                         for (int q = 0; q < 4; ++q) one[(size_t) q * n + j] = o[q];
                     } else {
-                        td.dot(n_ff, one.data() + j, down, hj);
+                        ed_t.dot(n_ff, one.data() + j, down, hj);
                     }
                 }
             }
             // a token's sum in the order its experts were given: the order it has in a call of its own
-            for (int q = 0; q < nr; ++q) {
-                const float* s = one.data() + (size_t) q * n;
-                int j = 0;
+            /* SHALE_Q38_WAVE29A_GREENCTX_ASYNC: row-major contiguous writeback (0-ULP) */
+            static const bool contig_out_raw = [] {
+                const char* v = std::getenv("STRATA_CPU_OUT_CONTIG");
+                return !(v && v[0] != '\0' && std::atoi(v) == 0);
+            }();
+            if (contig_out_raw) {
+                int j0 = 0;
                 for (int row = 0; row < rows; ++row) {
-                    float acc = 0.f;
-                    for (; j < n && experts[j].row == row; ++j) acc += experts[j].weight * s[j];
-                    out[(size_t) row * n_embd + r + q] = acc;
+                    int j1 = j0;
+                    while (j1 < n && experts[j1].row == row) ++j1;
+                    float* dst = out + (size_t) row * n_embd + r;
+                    for (int q = 0; q < nr; ++q) {
+                        const float* s = one.data() + (size_t) q * n;
+                        float acc = 0.f;
+                        for (int j = j0; j < j1; ++j) acc += experts[j].weight * s[j];
+                        dst[q] = acc;
+                    }
+                    j0 = j1;
+                }
+            } else {
+                for (int q = 0; q < nr; ++q) {
+                    const float* s = one.data() + (size_t) q * n;
+                    int j = 0;
+                    for (int row = 0; row < rows; ++row) {
+                        float acc = 0.f;
+                        for (; j < n && experts[j].row == row; ++j) acc += experts[j].weight * s[j];
+                        out[(size_t) row * n_embd + r + q] = acc;
+                    }
                 }
             }
             r += nr;

@@ -43,7 +43,7 @@ struct PruneWorkspace {
     uint64_t seed_packed[kMaxTok];
     uint64_t pick_packed[kMaxTok];
     float tau[kMaxTok];
-    float h_blk_norm[kMaxTok][8];
+    float h_blk_norm[kMaxTok][16];
     uint32_t surv_cnt[kMaxTok];
     uint32_t overflow[kMaxTok];
 };
@@ -110,9 +110,9 @@ __global__ void __launch_bounds__(256) lmhead_build_planeA_q6k_kernel(
     const uint8_t* __restrict__ q6k, PlaneATileSB* __restrict__ planeA, int n_out, int n_sb) {
     const int row = blockIdx.x;
     if (row >= n_out) return;
-    const int sb = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if (sb >= n_sb) return;
+    const int lane = threadIdx.x & 31; /* SHALE_Q38_WAVE23_HOTMOE_IMMA_LMHEAD: support n_sb > 8 (e.g. n_in=2560, n_sb=10) */
     const int tile = row >> 4, lr = row & 15;
+    for (int sb = threadIdx.x >> 5; sb < n_sb; sb += 8) {
     const uint8_t* blk = q6k + ((size_t) row * n_sb + sb) * 210u;
     const float d = ld_fp16_b2(blk + 208);
     const int8_t* sc_p = reinterpret_cast<const int8_t*>(blk + 192);
@@ -139,6 +139,7 @@ __global__ void __launch_bounds__(256) lmhead_build_planeA_q6k_kernel(
     if (lane == 0) {
         dstA->d_err[lr] = make_half2(__float2half_rn(d), __float2half_ru(sqrtf(err_sq) * 1.002f + 1e-5f));
     }
+    }
 }
 
 // Stage 0: Bit-identical Q8_1 quantization (matches native_quantize_q8_1_kernel via q8_1_finite.hpp)
@@ -154,8 +155,8 @@ __global__ void __launch_bounds__(256) lmhead_stage0_quant_pack_sm75_kernel(
         ws->surv_cnt[tid] = 0u;
         ws->overflow[tid] = 0u;
     }
-    const int sb = tid >> 5, lane = tid & 31;
-    if (sb >= n_sb) return;
+    const int lane = tid & 31; /* SHALE_Q38_WAVE23_HOTMOE_IMMA_LMHEAD: loop sb += 8 for n_sb=10 */
+    for (int sb = tid >> 5; sb < n_sb; sb += 8) {
     if (tk >= T) {
         if (tk < kMaxTok) {
 #pragma unroll
@@ -165,7 +166,7 @@ __global__ void __launch_bounds__(256) lmhead_stage0_quant_pack_sm75_kernel(
             }
             if (lane == 0) ws->h_blk_norm[tk][sb] = 0.0f;
         }
-        return;
+        continue;
     }
     float sb_sq = 0.0f;
 #pragma unroll
@@ -193,6 +194,7 @@ __global__ void __launch_bounds__(256) lmhead_stage0_quant_pack_sm75_kernel(
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) sb_sq += __shfl_xor_sync(0xffffffffu, sb_sq, o);
     if (lane == 0) ws->h_blk_norm[tk][sb] = sqrtf(sb_sq) * 1.0005f + 1e-5f;
+    }
 }
 
 // Stage 1: Software-pipelined 128-th (8 blk/SM) m8n8k16 INT8 TC coarse scan over PlaneA (219.77 MiB).
@@ -533,7 +535,7 @@ bool lmhead_prune_sm75_enabled() {
 }
 
 bool lmhead_prune_sm75_init(LmHeadPruneSm75State* st, const void* output_q6k, int n_out, int n_in, void* stream) {
-    if (!st || !output_q6k || n_in != 2048 || n_out <= 0 || (n_out & 15) != 0) return false;
+    if (!st || !output_q6k || (n_in != 2048 && n_in != 2560) || n_out <= 0 || (n_out & 15) != 0) return false; /* SHALE_Q38_WAVE23_HOTMOE_IMMA_LMHEAD */
     const int n_sb = n_in / 256;
     const int n_tiles = (n_out + 15) / 16;
     const size_t pA_b = (size_t) n_tiles * (size_t) n_sb * sizeof(PlaneATileSB);

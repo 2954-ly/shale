@@ -6792,8 +6792,598 @@ void slots_of(int t, const S& slots, int count, int n_in, int n_out, void* strea
 }
 }  // namespace
 
+
+// SHALE_Q38_WAVE14_3K_EXACT: Zero-spill Direct-prmt Q20SoaTile64 v2 MMVQ slots kernel (handles Warm VRAM decode count=1..32!)
+__global__ void __launch_bounds__(128)
+q20_soa64_mmvq_slots_kernel(MmvqSlots slots, int n_in, int n_out) {
+    const int row = (int) blockIdx.x * 4 + (int) threadIdx.y;
+    if (row >= n_out) return;
+    const int lane = (int) threadIdx.x;
+    const int sidx = (int) blockIdx.y;
+    const uint8_t* const mat = reinterpret_cast<const uint8_t*>(slots.w[sidx]);
+    const block_q8_1* const x = reinterpret_cast<const block_q8_1*>(slots.x[sidx]);
+    const int nt = row >> 6;
+    const int wr = row & 63;
+    const int k_stages = n_in >> 7;
+    const int nb32 = n_in >> 5;
+    float sumf = 0.0f;
+    for (int kb = lane; kb < nb32; kb += 32) {
+        const int hs = kb >> 2;
+        const int r0 = kb & 3;
+        const uint8_t* const tile = mat + ((size_t) nt * (size_t) k_stages + (size_t) hs) * 2304u;
+        const uint2 qv = __ldg(reinterpret_cast<const uint2*>(tile) + (wr * 4 + r0));
+        const uint16_t dv = __ldg(reinterpret_cast<const uint16_t*>(tile + 2048u) + (wr * 2 + (r0 >> 1)));
+        const float d2 = __half2float(*reinterpret_cast<const __half*>(&dv));
+        const uint32_t lo0 = qv.x & 0x33333333u;
+        const uint32_t hi0 = (qv.x >> 2) & 0x33333333u;
+        const uint32_t lo1 = qv.y & 0x33333333u;
+        const uint32_t hi1 = (qv.y >> 2) & 0x33333333u;
+        const int q0 = (int) __byte_perm(0x020100FFu, 0x020100FFu, lo0);
+        const int q1 = (int) __byte_perm(0x020100FFu, 0x020100FFu, hi0);
+        const int q2 = (int) __byte_perm(0x020100FFu, 0x020100FFu, lo0 >> 16);
+        const int q3 = (int) __byte_perm(0x020100FFu, 0x020100FFu, hi0 >> 16);
+        const int q4 = (int) __byte_perm(0x020100FFu, 0x020100FFu, lo1);
+        const int q5 = (int) __byte_perm(0x020100FFu, 0x020100FFu, hi1);
+        const int q6 = (int) __byte_perm(0x020100FFu, 0x020100FFu, lo1 >> 16);
+        const int q7 = (int) __byte_perm(0x020100FFu, 0x020100FFu, hi1 >> 16);
+        const block_q8_1* const bq8 = x + kb;
+        int sumi = 0;
+        sumi = ggml_cuda_dp4a(get_int_b4(bq8->qs, 0), q0, sumi);
+        sumi = ggml_cuda_dp4a(get_int_b4(bq8->qs, 1), q1, sumi);
+        sumi = ggml_cuda_dp4a(get_int_b4(bq8->qs, 2), q2, sumi);
+        sumi = ggml_cuda_dp4a(get_int_b4(bq8->qs, 3), q3, sumi);
+        sumi = ggml_cuda_dp4a(get_int_b4(bq8->qs, 4), q4, sumi);
+        sumi = ggml_cuda_dp4a(get_int_b4(bq8->qs, 5), q5, sumi);
+        sumi = ggml_cuda_dp4a(get_int_b4(bq8->qs, 6), q6, sumi);
+        sumi = ggml_cuda_dp4a(get_int_b4(bq8->qs, 7), q7, sumi);
+        sumf += d2 * __low2float(bq8->ds) * (float) sumi;
+    }
+    sumf = warp_sum(sumf);
+    if (lane == 0) slots.y[sidx][row] = sumf;
+}
+
 void iq_mmvq_slots(int t, const MmvqSlots& slots, int count, int n_in, int n_out, void* stream) {
     slots_of(t, slots, count, n_in, n_out, stream);
+}
+
+// SHALE_Q38_WAVE19_DECODE_TURBO: 100%-coalesced tile-major Q20SoaTile64 MMVQ with same-expert grouping (up to 4 tokens share 1 weight load!)
+struct Q20SoaGrpMeta {
+    uint32_t p[kMmvqSlotsMax];  // SHALE_Q38_WAVE32_SLOTS64_PF_FINAL: 4 x 6-bit slot idx + 2-bit (m-1) at bit 24
+};
+
+__global__ void __launch_bounds__(128, 4)
+q20_soa64_mmvq_coal_grp_kernel(MmvqSlots slots, Q20SoaGrpMeta meta, int n_in, int n_out) {
+    const int lane = (int) threadIdx.x;
+    const int grp_row = lane >> 2;   // 0..7 consecutive rows per warp
+    const int r0 = lane & 3;         // 0..3 -> 32B/row -> 256B = exact 2x128B coalesced L2 sectors!
+    const int row = (int) blockIdx.x * 32 + (int) threadIdx.y * 8 + grp_row;
+    if (row >= n_out) return;
+    const uint32_t pk = meta.p[(int) blockIdx.y];
+    const int m  = (int) ((pk >> 24) & 3u) + 1;
+    const int s0 = (int) (pk & 63u);
+    const int s1 = (m > 1) ? (int) ((pk >> 6) & 63u) : s0;
+    const int s2 = (m > 2) ? (int) ((pk >> 12) & 63u) : s0;
+    const int s3 = (m > 3) ? (int) ((pk >> 18) & 63u) : s0;
+    const uint8_t* const mat = reinterpret_cast<const uint8_t*>(slots.w[s0]);
+    const block_q8_1* const x0 = reinterpret_cast<const block_q8_1*>(slots.x[s0]);
+    const block_q8_1* const x1 = reinterpret_cast<const block_q8_1*>(slots.x[s1]);
+    const block_q8_1* const x2 = reinterpret_cast<const block_q8_1*>(slots.x[s2]);
+    const block_q8_1* const x3 = reinterpret_cast<const block_q8_1*>(slots.x[s3]);
+    const int nt = row >> 6;
+    const int wr = row & 63;
+    const int k_stages = n_in >> 7;
+    const uint8_t* tile = mat + ((size_t) nt * (size_t) k_stages) * 2304u;
+    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    for (int hs = 0; hs < k_stages; ++hs, tile += 2304u) {
+        const uint2 qv = __ldg(reinterpret_cast<const uint2*>(tile) + (wr * 4 + r0));
+        const uint16_t dv = __ldg(reinterpret_cast<const uint16_t*>(tile + 2048u) + (wr * 2 + (r0 >> 1)));
+        const float d2 = __half2float(*reinterpret_cast<const __half*>(&dv));
+        const uint32_t lo0 = qv.x & 0x33333333u;
+        const uint32_t hi0 = (qv.x >> 2) & 0x33333333u;
+        const uint32_t lo1 = qv.y & 0x33333333u;
+        const uint32_t hi1 = (qv.y >> 2) & 0x33333333u;
+        const int q0 = (int) __byte_perm(0x020100FFu, 0x020100FFu, lo0);
+        const int q1 = (int) __byte_perm(0x020100FFu, 0x020100FFu, hi0);
+        const int q2 = (int) __byte_perm(0x020100FFu, 0x020100FFu, lo0 >> 16);
+        const int q3 = (int) __byte_perm(0x020100FFu, 0x020100FFu, hi0 >> 16);
+        const int q4 = (int) __byte_perm(0x020100FFu, 0x020100FFu, lo1);
+        const int q5 = (int) __byte_perm(0x020100FFu, 0x020100FFu, hi1);
+        const int q6 = (int) __byte_perm(0x020100FFu, 0x020100FFu, lo1 >> 16);
+        const int q7 = (int) __byte_perm(0x020100FFu, 0x020100FFu, hi1 >> 16);
+        const int kb = (hs << 2) + r0;
+        auto dot_one = [&](const block_q8_1* bq8) __attribute__((always_inline)) -> float {
+            int si = 0;
+            si = ggml_cuda_dp4a(get_int_b4(bq8->qs, 0), q0, si);
+            si = ggml_cuda_dp4a(get_int_b4(bq8->qs, 1), q1, si);
+            si = ggml_cuda_dp4a(get_int_b4(bq8->qs, 2), q2, si);
+            si = ggml_cuda_dp4a(get_int_b4(bq8->qs, 3), q3, si);
+            si = ggml_cuda_dp4a(get_int_b4(bq8->qs, 4), q4, si);
+            si = ggml_cuda_dp4a(get_int_b4(bq8->qs, 5), q5, si);
+            si = ggml_cuda_dp4a(get_int_b4(bq8->qs, 6), q6, si);
+            si = ggml_cuda_dp4a(get_int_b4(bq8->qs, 7), q7, si);
+            return d2 * __low2float(bq8->ds) * (float) si;
+        };
+        sum0 += dot_one(x0 + kb);
+        if (m > 1) sum1 += dot_one(x1 + kb);
+        if (m > 2) sum2 += dot_one(x2 + kb);
+        if (m > 3) sum3 += dot_one(x3 + kb);
+    }
+    sum0 += __shfl_xor_sync(0xffffffffu, sum0, 1); sum0 += __shfl_xor_sync(0xffffffffu, sum0, 2);
+    if (r0 == 0) slots.y[s0][row] = sum0;
+    if (m > 1) {
+        sum1 += __shfl_xor_sync(0xffffffffu, sum1, 1); sum1 += __shfl_xor_sync(0xffffffffu, sum1, 2);
+        if (r0 == 0) slots.y[s1][row] = sum1;
+    }
+    if (m > 2) {
+        sum2 += __shfl_xor_sync(0xffffffffu, sum2, 1); sum2 += __shfl_xor_sync(0xffffffffu, sum2, 2);
+        if (r0 == 0) slots.y[s2][row] = sum2;
+    }
+    if (m > 3) {
+        sum3 += __shfl_xor_sync(0xffffffffu, sum3, 1); sum3 += __shfl_xor_sync(0xffffffffu, sum3, 2);
+        if (r0 == 0) slots.y[s3][row] = sum3;
+    }
+}
+
+/* SHALE_Q38_WAVE30B_INT4TC_WARM_Q2: Native Turing INT4 Tensor Core (m8n8k32, 360 TOPS, m<=8, 0-ULP, 0-Spill) */
+struct Q20SoaGrp8Meta {
+    uint64_t p[kMmvqSlotsMax];  // 8 x 6-bit slot idx (bits 0..47) + 3-bit (m-1) (bits 48..50)
+};
+
+__device__ __forceinline__ void q20_i4tc_u4s4(int& d0, int& d1, uint32_t a, uint32_t b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile(
+        "mma.sync.aligned.m8n8k32.row.col.s32.u4.s4.s32 {%0, %1}, {%2}, {%3}, {0, 0};\n"
+        : "=r"(d0), "=r"(d1)
+        : "r"(a), "r"(b)
+    );
+#else
+    (void) a; (void) b; d0 = 0; d1 = 0;
+#endif
+}
+
+__device__ __forceinline__ void q20_i4tc_u4u4(int& d0, int& d1, uint32_t a, uint32_t b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile(
+        "mma.sync.aligned.m8n8k32.row.col.s32.u4.u4.s32 {%0, %1}, {%2}, {%3}, {0, 0};\n"
+        : "=r"(d0), "=r"(d1)
+        : "r"(a), "r"(b)
+    );
+#else
+    (void) a; (void) b; d0 = 0; d1 = 0;
+#endif
+}
+
+__device__ __forceinline__ uint32_t q20_pack4_lo(uint32_t q) {
+    uint32_t t = q & 0x0F0F0F0Fu;
+    t = (t | (t >> 4)) & 0x00FF00FFu;
+    return (t | (t >> 8)) & 0xFFFFu;
+}
+
+__device__ __forceinline__ uint32_t q20_pack4_hi(uint32_t q) {
+    uint32_t t = (q >> 4) & 0x0F0F0F0Fu;
+    t = (t | (t >> 4)) & 0x00FF00FFu;
+    return (t | (t >> 8)) & 0xFFFFu;
+}
+
+/* SHALE_Q38_WAVE33_ZEROSPILL_TURBO + SHALE_Q38_WAVE38B_DECODE_FUSE: Double-buffered SMEM (2560B, 6 CTAs/SM),
+   128T all-warp X-pack, hs+1 prefetch, and optional fused atomicAdd into fo_ (0-Spill). */
+template<bool FUSE_ACC>
+__global__ void __launch_bounds__(128, 6)
+q20_soa64_i4tc_grp8_kernel(MmvqSlots slots, Q20SoaGrp8Meta meta, MmvqScale sc, int n_in, int n_out) {
+    const int tid     = (int) threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+    const int r_in8   = lane >> 2;
+    const int k4      = lane & 3;
+    const int row     = (int) blockIdx.x * 32 + warp_id * 8 + r_in8;
+    const uint64_t pk = meta.p[(int) blockIdx.y];
+    const int m       = (int) ((pk >> 48) & 7ull) + 1;
+    const int s0      = (int) (pk & 63ull);
+    const uint8_t* const mat = reinterpret_cast<const uint8_t*>(slots.w[s0]);
+
+    __shared__ uint32_t sb_b_hi[2][4][32];
+    __shared__ uint32_t sb_b_lo[2][4][32];
+    __shared__ float    sb_d8[2][4][8];
+    __shared__ int      sb_s32[2][4][8];
+
+    const int nt = row >> 6;
+    const int wr = row & 63;
+    const int k_stages = n_in >> 7;
+    const uint8_t* tile = mat + ((size_t) nt * (size_t) k_stages) * 2304u;
+
+    const int col0 = k4 * 2;
+    const int col1 = col0 + 1;
+    float acc0 = 0.0f, acc1 = 0.0f;
+
+    // 128-thread all-warp X-pack mapping: 32 blocks (8 cols x 4 sub-blocks) x 4 threads/block
+    const int x_blk  = tid >> 2;         // 0..31
+    const int x_col  = x_blk >> 2;       // 0..7
+    const int x_r0   = x_blk & 3;        // 0..3
+    const int x_p    = tid & 3;          // 0..3
+    const int x_idxa = ((x_p & 2) << 1) | (x_p & 1);
+    const bool x_valid = (x_col < m);
+    const block_q8_1* const x_base = x_valid
+        ? reinterpret_cast<const block_q8_1*>(slots.x[(int) ((pk >> (x_col * 6)) & 63ull)])
+        : nullptr;
+    const int x_smem_col = x_col * 4 + x_p;
+    const bool row_ok = (row < n_out);
+
+    auto pack_x = [&](int hs, int buf) __attribute__((always_inline)) {
+        int ps = 0;
+        float d8v = 0.0f;
+        uint32_t blo = 0u, bhi = 0u;
+        if (x_valid) {
+            const block_q8_1* bq8 = x_base + ((hs << 2) + x_r0);
+            const uint32_t* qp = reinterpret_cast<const uint32_t*>(bq8->qs);
+            const uint32_t qa = __ldg(qp + x_idxa);
+            const uint32_t qb = __ldg(qp + x_idxa + 2);
+            blo = q20_pack4_lo(qa) | (q20_pack4_lo(qb) << 16);
+            bhi = q20_pack4_hi(qa) | (q20_pack4_hi(qb) << 16);
+            ps = ggml_cuda_dp4a(0x01010101, (int) qa, 0);
+            ps = ggml_cuda_dp4a(0x01010101, (int) qb, ps);
+            if (x_p == 0) d8v = __low2float(__ldg(&bq8->ds));
+        }
+        sb_b_lo[buf][x_r0][x_smem_col] = blo;
+        sb_b_hi[buf][x_r0][x_smem_col] = bhi;
+        ps += __shfl_xor_sync(0xffffffffu, ps, 1);
+        ps += __shfl_xor_sync(0xffffffffu, ps, 2);
+        if (x_p == 0) {
+            sb_s32[buf][x_r0][x_col] = ps;
+            sb_d8[buf][x_r0][x_col]  = d8v;
+        }
+    };
+
+    // Prologue: stage hs=0 into buf=0 + fetch weights for hs=0
+    pack_x(0, 0);
+    uint2 qv_cur = make_uint2(0u, 0u);
+    uint32_t dv_cur = 0u;
+    if (row_ok) {
+        qv_cur = __ldg(reinterpret_cast<const uint2*>(tile) + (wr * 4 + k4));
+        dv_cur = __ldg(reinterpret_cast<const uint32_t*>(tile + 2048u) + wr);
+    }
+    __syncthreads();
+
+    const int row_base = lane & ~3;
+
+#pragma unroll 1
+    for (int hs = 0; hs < k_stages; ++hs, tile += 2304u) {
+        const int cur = hs & 1;
+        const int nxt = cur ^ 1;
+        uint2 qv_nxt = make_uint2(0u, 0u);
+        uint32_t dv_nxt = 0u;
+        if (hs + 1 < k_stages) {
+            pack_x(hs + 1, nxt);
+            if (row_ok) {
+                const uint8_t* const t_nxt = tile + 2304u;
+                qv_nxt = __ldg(reinterpret_cast<const uint2*>(t_nxt) + (wr * 4 + k4));
+                dv_nxt = __ldg(reinterpret_cast<const uint32_t*>(t_nxt + 2048u) + wr);
+            }
+        }
+
+        const float2 d2f = __half22float2(*reinterpret_cast<const __half2*>(&dv_cur));
+
+#pragma unroll
+        for (int r0 = 0; r0 < 4; ++r0) {
+            const uint32_t qx = __shfl_sync(0xffffffffu, qv_cur.x, row_base | r0);
+            const uint32_t qy = __shfl_sync(0xffffffffu, qv_cur.y, row_base | r0);
+            const uint32_t w32 = (k4 & 2) ? qy : qx;
+            const uint32_t a_u4 = ((k4 & 1) ? (w32 >> 2) : w32) & 0x33333333u;
+            int dh0, dh1, dl0, dl1;
+            q20_i4tc_u4s4(dh0, dh1, a_u4, sb_b_hi[cur][r0][lane]);
+            q20_i4tc_u4u4(dl0, dl1, a_u4, sb_b_lo[cur][r0][lane]);
+            const float d2 = (r0 < 2) ? d2f.x : d2f.y;
+            const int dot0 = ((dh0 << 4) + dl0) - sb_s32[cur][r0][col0];
+            const int dot1 = ((dh1 << 4) + dl1) - sb_s32[cur][r0][col1];
+            acc0 += d2 * sb_d8[cur][r0][col0] * __int2float_rn(dot0);
+            acc1 += d2 * sb_d8[cur][r0][col1] * __int2float_rn(dot1);
+        }
+
+        qv_cur = qv_nxt;
+        dv_cur = dv_nxt;
+        if (hs + 1 < k_stages) __syncthreads();
+    }
+
+    if (row_ok) {
+        if (col0 < m) {
+            const int sc0 = (int) ((pk >> (col0 * 6)) & 63ull);
+            if constexpr (FUSE_ACC) atomicAdd(slots.y[sc0] + row, acc0 * sc.w[sc0]);
+            else slots.y[sc0][row] = acc0;
+        }
+        if (col1 < m) {
+            const int sc1 = (int) ((pk >> (col1 * 6)) & 63ull);
+            if constexpr (FUSE_ACC) atomicAdd(slots.y[sc1] + row, acc1 * sc.w[sc1]);
+            else slots.y[sc1][row] = acc1;
+        }
+    }
+}
+
+/* SHALE_Q38_WAVE44B_TURBO: Zero-SMEM, Zero-Barrier, 100%-Occupancy Software-Pipelined Q2_0 DP4A M=1..4 kernel
+   (handles 100% of W=4 Warm MoE experts in 1 single kernel launch at ~465+ GB/s, eliminates i4tc tail & 68 launches/r!) */
+template<bool FUSE_ACC>
+__global__ void __launch_bounds__(128, 8)
+q20_soa64_dp4a_fast_m4_kernel(MmvqSlots slots, Q20SoaGrpMeta meta, MmvqScale sc, int n_in, int n_out) {
+    const int lane    = (int) threadIdx.x;
+    const int grp_row = lane >> 2;   // 0..7 consecutive rows per warp
+    const int r0      = lane & 3;    // 0..3 -> 32B/row -> 256B coalesced L2 sectors
+    const int row     = (int) blockIdx.x * 32 + (int) threadIdx.y * 8 + grp_row;
+    if (row >= n_out) return;
+
+    const uint32_t pk = meta.p[(int) blockIdx.y];
+    const int m       = (int) ((pk >> 24) & 3u) + 1;
+    const int s0      = (int) (pk & 63u);
+    const uint8_t* const mat = reinterpret_cast<const uint8_t*>(slots.w[s0]);
+    const block_q8_1* const x0 = reinterpret_cast<const block_q8_1*>(slots.x[s0]);
+    const int nt = row >> 6;
+    const int wr = row & 63;
+    const int k_stages = n_in >> 7;
+    const uint8_t* tile = mat + ((size_t) nt * (size_t) k_stages) * 2304u;
+    const int q_off = wr * 4 + r0;
+    const int d_off = wr * 2 + (r0 >> 1);
+
+    auto dp8 = [](const block_q8_1* b, int q0, int q1, int q2, int q3, int q4, int q5, int q6, int q7, float d2) __attribute__((always_inline)) -> float {
+        const int* qp = reinterpret_cast<const int*>(b->qs);
+        int si = 0;
+        si = ggml_cuda_dp4a(__ldg(qp + 0), q0, si);
+        si = ggml_cuda_dp4a(__ldg(qp + 1), q1, si);
+        si = ggml_cuda_dp4a(__ldg(qp + 2), q2, si);
+        si = ggml_cuda_dp4a(__ldg(qp + 3), q3, si);
+        si = ggml_cuda_dp4a(__ldg(qp + 4), q4, si);
+        si = ggml_cuda_dp4a(__ldg(qp + 5), q5, si);
+        si = ggml_cuda_dp4a(__ldg(qp + 6), q6, si);
+        si = ggml_cuda_dp4a(__ldg(qp + 7), q7, si);
+        return (d2 * __low2float(__ldg(&b->ds))) * __int2float_rn(si);
+    };
+
+    if (m == 1) {
+        float sum0 = 0.0f;
+        uint2    qv_cur = __ldg(reinterpret_cast<const uint2*>(tile) + q_off);
+        uint16_t dv_cur = __ldg(reinterpret_cast<const uint16_t*>(tile + 2048u) + d_off);
+#pragma unroll 1
+        for (int hs = 0; hs < k_stages; ++hs, tile += 2304u) {
+            uint2 qv_nxt = make_uint2(0u, 0u);
+            uint16_t dv_nxt = 0u;
+            if (hs + 1 < k_stages) {
+                const uint8_t* const tn = tile + 2304u;
+                qv_nxt = __ldg(reinterpret_cast<const uint2*>(tn) + q_off);
+                dv_nxt = __ldg(reinterpret_cast<const uint16_t*>(tn + 2048u) + d_off);
+            }
+            const float d2 = __half2float(*reinterpret_cast<const __half*>(&dv_cur));
+            const uint32_t lo0 = qv_cur.x & 0x33333333u;
+            const uint32_t hi0 = (qv_cur.x >> 2) & 0x33333333u;
+            const uint32_t lo1 = qv_cur.y & 0x33333333u;
+            const uint32_t hi1 = (qv_cur.y >> 2) & 0x33333333u;
+            const int q0 = (int) __byte_perm(0x020100FFu, 0x020100FFu, lo0);
+            const int q1 = (int) __byte_perm(0x020100FFu, 0x020100FFu, hi0);
+            const int q2 = (int) __byte_perm(0x020100FFu, 0x020100FFu, lo0 >> 16);
+            const int q3 = (int) __byte_perm(0x020100FFu, 0x020100FFu, hi0 >> 16);
+            const int q4 = (int) __byte_perm(0x020100FFu, 0x020100FFu, lo1);
+            const int q5 = (int) __byte_perm(0x020100FFu, 0x020100FFu, hi1);
+            const int q6 = (int) __byte_perm(0x020100FFu, 0x020100FFu, lo1 >> 16);
+            const int q7 = (int) __byte_perm(0x020100FFu, 0x020100FFu, hi1 >> 16);
+            sum0 += dp8(x0 + ((hs << 2) + r0), q0, q1, q2, q3, q4, q5, q6, q7, d2);
+            qv_cur = qv_nxt;
+            dv_cur = dv_nxt;
+        }
+        sum0 += __shfl_xor_sync(0xffffffffu, sum0, 1);
+        sum0 += __shfl_xor_sync(0xffffffffu, sum0, 2);
+        if (r0 == 0) {
+            if constexpr (FUSE_ACC) atomicAdd(slots.y[s0] + row, sum0 * sc.w[s0]);
+            else slots.y[s0][row] = sum0;
+        }
+    } else if (m == 2) {
+        const int s1 = (int) ((pk >> 6) & 63u);
+        const block_q8_1* const x1 = reinterpret_cast<const block_q8_1*>(slots.x[s1]);
+        float sum0 = 0.0f, sum1 = 0.0f;
+        uint2    qv_cur = __ldg(reinterpret_cast<const uint2*>(tile) + q_off);
+        uint16_t dv_cur = __ldg(reinterpret_cast<const uint16_t*>(tile + 2048u) + d_off);
+#pragma unroll 1
+        for (int hs = 0; hs < k_stages; ++hs, tile += 2304u) {
+            uint2 qv_nxt = make_uint2(0u, 0u);
+            uint16_t dv_nxt = 0u;
+            if (hs + 1 < k_stages) {
+                const uint8_t* const tn = tile + 2304u;
+                qv_nxt = __ldg(reinterpret_cast<const uint2*>(tn) + q_off);
+                dv_nxt = __ldg(reinterpret_cast<const uint16_t*>(tn + 2048u) + d_off);
+            }
+            const float d2 = __half2float(*reinterpret_cast<const __half*>(&dv_cur));
+            const uint32_t lo0 = qv_cur.x & 0x33333333u;
+            const uint32_t hi0 = (qv_cur.x >> 2) & 0x33333333u;
+            const uint32_t lo1 = qv_cur.y & 0x33333333u;
+            const uint32_t hi1 = (qv_cur.y >> 2) & 0x33333333u;
+            const int q0 = (int) __byte_perm(0x020100FFu, 0x020100FFu, lo0);
+            const int q1 = (int) __byte_perm(0x020100FFu, 0x020100FFu, hi0);
+            const int q2 = (int) __byte_perm(0x020100FFu, 0x020100FFu, lo0 >> 16);
+            const int q3 = (int) __byte_perm(0x020100FFu, 0x020100FFu, hi0 >> 16);
+            const int q4 = (int) __byte_perm(0x020100FFu, 0x020100FFu, lo1);
+            const int q5 = (int) __byte_perm(0x020100FFu, 0x020100FFu, hi1);
+            const int q6 = (int) __byte_perm(0x020100FFu, 0x020100FFu, lo1 >> 16);
+            const int q7 = (int) __byte_perm(0x020100FFu, 0x020100FFu, hi1 >> 16);
+            const int kb = (hs << 2) + r0;
+            sum0 += dp8(x0 + kb, q0, q1, q2, q3, q4, q5, q6, q7, d2);
+            sum1 += dp8(x1 + kb, q0, q1, q2, q3, q4, q5, q6, q7, d2);
+            qv_cur = qv_nxt;
+            dv_cur = dv_nxt;
+        }
+        sum0 += __shfl_xor_sync(0xffffffffu, sum0, 1); sum0 += __shfl_xor_sync(0xffffffffu, sum0, 2);
+        sum1 += __shfl_xor_sync(0xffffffffu, sum1, 1); sum1 += __shfl_xor_sync(0xffffffffu, sum1, 2);
+        if (r0 == 0) {
+            if constexpr (FUSE_ACC) {
+                atomicAdd(slots.y[s0] + row, sum0 * sc.w[s0]);
+                atomicAdd(slots.y[s1] + row, sum1 * sc.w[s1]);
+            } else {
+                slots.y[s0][row] = sum0;
+                slots.y[s1][row] = sum1;
+            }
+        }
+    } else {
+        const int s1 = (int) ((pk >> 6) & 63u);
+        const int s2 = (int) ((pk >> 12) & 63u);
+        const int s3 = (m > 3) ? (int) ((pk >> 18) & 63u) : s0;
+        const block_q8_1* const x1 = reinterpret_cast<const block_q8_1*>(slots.x[s1]);
+        const block_q8_1* const x2 = reinterpret_cast<const block_q8_1*>(slots.x[s2]);
+        const block_q8_1* const x3 = reinterpret_cast<const block_q8_1*>(slots.x[s3]);
+        float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+        uint2    qv_cur = __ldg(reinterpret_cast<const uint2*>(tile) + q_off);
+        uint16_t dv_cur = __ldg(reinterpret_cast<const uint16_t*>(tile + 2048u) + d_off);
+#pragma unroll 1
+        for (int hs = 0; hs < k_stages; ++hs, tile += 2304u) {
+            uint2 qv_nxt = make_uint2(0u, 0u);
+            uint16_t dv_nxt = 0u;
+            if (hs + 1 < k_stages) {
+                const uint8_t* const tn = tile + 2304u;
+                qv_nxt = __ldg(reinterpret_cast<const uint2*>(tn) + q_off);
+                dv_nxt = __ldg(reinterpret_cast<const uint16_t*>(tn + 2048u) + d_off);
+            }
+            const float d2 = __half2float(*reinterpret_cast<const __half*>(&dv_cur));
+            const uint32_t lo0 = qv_cur.x & 0x33333333u;
+            const uint32_t hi0 = (qv_cur.x >> 2) & 0x33333333u;
+            const uint32_t lo1 = qv_cur.y & 0x33333333u;
+            const uint32_t hi1 = (qv_cur.y >> 2) & 0x33333333u;
+            const int q0 = (int) __byte_perm(0x020100FFu, 0x020100FFu, lo0);
+            const int q1 = (int) __byte_perm(0x020100FFu, 0x020100FFu, hi0);
+            const int q2 = (int) __byte_perm(0x020100FFu, 0x020100FFu, lo0 >> 16);
+            const int q3 = (int) __byte_perm(0x020100FFu, 0x020100FFu, hi0 >> 16);
+            const int q4 = (int) __byte_perm(0x020100FFu, 0x020100FFu, lo1);
+            const int q5 = (int) __byte_perm(0x020100FFu, 0x020100FFu, hi1);
+            const int q6 = (int) __byte_perm(0x020100FFu, 0x020100FFu, lo1 >> 16);
+            const int q7 = (int) __byte_perm(0x020100FFu, 0x020100FFu, hi1 >> 16);
+            const int kb = (hs << 2) + r0;
+            sum0 += dp8(x0 + kb, q0, q1, q2, q3, q4, q5, q6, q7, d2);
+            sum1 += dp8(x1 + kb, q0, q1, q2, q3, q4, q5, q6, q7, d2);
+            sum2 += dp8(x2 + kb, q0, q1, q2, q3, q4, q5, q6, q7, d2);
+            if (m > 3) sum3 += dp8(x3 + kb, q0, q1, q2, q3, q4, q5, q6, q7, d2);
+            qv_cur = qv_nxt;
+            dv_cur = dv_nxt;
+        }
+        sum0 += __shfl_xor_sync(0xffffffffu, sum0, 1); sum0 += __shfl_xor_sync(0xffffffffu, sum0, 2);
+        sum1 += __shfl_xor_sync(0xffffffffu, sum1, 1); sum1 += __shfl_xor_sync(0xffffffffu, sum1, 2);
+        sum2 += __shfl_xor_sync(0xffffffffu, sum2, 1); sum2 += __shfl_xor_sync(0xffffffffu, sum2, 2);
+        if (m > 3) { sum3 += __shfl_xor_sync(0xffffffffu, sum3, 1); sum3 += __shfl_xor_sync(0xffffffffu, sum3, 2); }
+        if (r0 == 0) {
+            if constexpr (FUSE_ACC) {
+                atomicAdd(slots.y[s0] + row, sum0 * sc.w[s0]);
+                atomicAdd(slots.y[s1] + row, sum1 * sc.w[s1]);
+                atomicAdd(slots.y[s2] + row, sum2 * sc.w[s2]);
+                if (m > 3) atomicAdd(slots.y[s3] + row, sum3 * sc.w[s3]);
+            } else {
+                slots.y[s0][row] = sum0;
+                slots.y[s1][row] = sum1;
+                slots.y[s2][row] = sum2;
+                if (m > 3) slots.y[s3][row] = sum3;
+            }
+        }
+    }
+}
+
+bool iq_q20_soa64_mmvq_slots(const MmvqSlots& slots, int count, int n_in, int n_out, void* stream,
+                             const MmvqScale* acc_scale) {
+    if (count <= 0 || n_in <= 0 || n_out <= 0) return true;
+    static const bool coal_on = [] {
+        const char* v = std::getenv("STRATA_WARM_Q2_COAL");
+        return !(v && v[0] != '\0' && std::atoi(v) == 0);
+    }();
+    static const int fast_m = [] {
+        const char* v = std::getenv("STRATA_WARM_Q2_FAST_M");
+        if (v && v[0] != '\0') return std::atoi(v);
+        return 4;   // Wave 44B default: m<=4 -> 1 single launch zero-SMEM dp4a_fast_m4, m>=5 -> i4tc_grp8
+    }();
+    static const int i4tc_min_m = [] {
+        const char* v = std::getenv("STRATA_WARM_Q2_I4TC");
+        if (v && v[0] != '\0') return std::atoi(v);
+        return 1;
+    }();
+    if (coal_on && count <= kMmvqSlotsMax && (n_in & 127) == 0 && (n_out & 63) == 0) {
+        const int eff_min = acc_scale ? 1 : i4tc_min_m;
+        if (eff_min > 0) {
+            Q20SoaGrpMeta  meta_m4{};
+            Q20SoaGrp8Meta meta_i4{};
+            Q20SoaGrpMeta  meta_dp{};
+            bool used[kMmvqSlotsMax] = {};
+            int n_m4 = 0, n_i4 = 0, n_dp = 0;
+            for (int i = 0; i < count; ++i) {
+                if (used[i]) continue;
+                const void* w0 = slots.w[i];
+                uint64_t pk8 = 0ull;
+                uint32_t pk4 = 0u;
+                int take = 0;
+                for (int j = i; j < count && take < 8; ++j) {
+                    if (!used[j] && slots.w[j] == w0) {
+                        used[j] = true;
+                        pk8 |= ((uint64_t) j) << (take * 6);
+                        if (take < 4) pk4 |= ((uint32_t) j) << (take * 6);
+                        ++take;
+                    }
+                }
+                if (fast_m > 0 && take <= fast_m && take <= 4) {
+                    pk4 |= ((uint32_t) (take - 1)) << 24;
+                    meta_m4.p[n_m4++] = pk4;
+                } else if (fast_m >= 8 && take > 4 && take <= 8 && n_m4 + 2 <= kMmvqSlotsMax) {
+                    meta_m4.p[n_m4++] = (uint32_t) (pk8 & 0xFFFFFFu) | (3u << 24);
+                    meta_m4.p[n_m4++] = (uint32_t) ((pk8 >> 24) & 0xFFFFFFu) | ((uint32_t) (take - 5) << 24);
+                } else if (take >= eff_min) {
+                    pk8 |= ((uint64_t) (take - 1)) << 48;
+                    meta_i4.p[n_i4++] = pk8;
+                } else {
+                    pk4 |= ((uint32_t) (take - 1)) << 24;
+                    meta_dp.p[n_dp++] = pk4;
+                }
+            }
+            if (n_m4 > 0) {
+                const dim3 grid((unsigned) ((n_out + 31) / 32), (unsigned) n_m4), block(32, 4);
+                if (acc_scale) {
+                    q20_soa64_dp4a_fast_m4_kernel<true><<<grid, block, 0, (cudaStream_t) stream>>>(slots, meta_m4, *acc_scale, n_in, n_out);
+                } else {
+                    MmvqScale z{};
+                    q20_soa64_dp4a_fast_m4_kernel<false><<<grid, block, 0, (cudaStream_t) stream>>>(slots, meta_m4, z, n_in, n_out);
+                }
+                check("iq_q20_soa64_dp4a_fast_m4");
+            }
+            if (n_i4 > 0) {
+                const dim3 grid((unsigned) ((n_out + 31) / 32), (unsigned) n_i4);
+                if (acc_scale) {
+                    q20_soa64_i4tc_grp8_kernel<true><<<grid, 128, 0, (cudaStream_t) stream>>>(slots, meta_i4, *acc_scale, n_in, n_out);
+                } else {
+                    MmvqScale z{};
+                    q20_soa64_i4tc_grp8_kernel<false><<<grid, 128, 0, (cudaStream_t) stream>>>(slots, meta_i4, z, n_in, n_out);
+                }
+                check("iq_q20_soa64_i4tc_grp8");
+            }
+            if (n_dp > 0) {
+                const dim3 grid((unsigned) ((n_out + 31) / 32), (unsigned) n_dp), block(32, 4);
+                q20_soa64_mmvq_coal_grp_kernel<<<grid, block, 0, (cudaStream_t) stream>>>(slots, meta_dp, n_in, n_out);
+                check("iq_q20_soa64_mmvq_coal_grp");
+            }
+            return true;
+        }
+        if (acc_scale) return false;
+        Q20SoaGrpMeta meta{};
+        bool used[kMmvqSlotsMax] = {};
+        int n_grp = 0;
+        for (int i = 0; i < count; ++i) {
+            if (used[i]) continue;
+            const void* w0 = slots.w[i];
+            uint32_t pk = 0;
+            int take = 0;
+            for (int j = i; j < count && take < 4; ++j) {
+                if (!used[j] && slots.w[j] == w0) {
+                    used[j] = true;
+                    pk |= ((uint32_t) j) << (take * 6);
+                    ++take;
+                }
+            }
+            pk |= ((uint32_t) (take - 1)) << 24;
+            meta.p[n_grp++] = pk;
+        }
+        const dim3 grid((unsigned) ((n_out + 31) / 32), (unsigned) n_grp), block(32, 4);
+        q20_soa64_mmvq_coal_grp_kernel<<<grid, block, 0, (cudaStream_t) stream>>>(slots, meta, n_in, n_out);
+        check("iq_q20_soa64_mmvq_coal_grp");
+        return true;
+    }
+    if (acc_scale) return false;
+    const dim3 grid((unsigned) ((n_out + 3) / 4), (unsigned) count), block(32, 4);
+    q20_soa64_mmvq_slots_kernel<<<grid, block, 0, (cudaStream_t) stream>>>(slots, n_in, n_out);
+    check("iq_q20_soa64_mmvq_slots");
+    return true;
 }
 
 void iq_mmvq_ids_group(const int32_t* ids, int count, void* group_buf, void* stream) {

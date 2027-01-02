@@ -93,20 +93,28 @@ gpu_sample_penalty_sliding_kernel(float* __restrict__ logits, int n_vocab, int n
     const int32_t id = pen_ids[i];
     const int32_t local_id = id - vocab_lo;
     if (local_id < 0 || local_id >= n_vocab) return;
-    int32_t c = pen_cnt[i];
+    const int tree_fs = h_ep->tree_fs;
+    const int32_t c0 = pen_cnt[i];
+    int32_t c = c0;
     const float p_rep  = h_ep->penalty_repeat;
     const float p_freq = h_ep->penalty_freq;
     const float p_pres = h_ep->penalty_present;
 
     for (int r = 0; r < n_rows; ++r) {
-        if (r > 0) {
-            if (id == s_add[r - 1])  ++c;
-            if (id == s_drop[r - 1]) --c;
+        int32_t cr;
+        if (tree_fs > 0 && r >= tree_fs) {
+            cr = c0 + (id == s_add[r - 1] ? 1 : 0) - (id == s_drop[r - 1] ? 1 : 0);
+        } else {
+            if (r > 0) {
+                if (id == s_add[r - 1])  ++c;
+                if (id == s_drop[r - 1]) --c;
+            }
+            cr = c;
         }
-        if (c > 0) {
+        if (cr > 0) {
             float& l = logits[size_t(r) * size_t(n_vocab) + size_t(local_id)];
             l = (l <= 0.0f) ? (l * p_rep) : (l / p_rep);
-            l -= float(c) * p_freq + p_pres;
+            l -= float(cr) * p_freq + p_pres;
         }
     }
 }
@@ -996,6 +1004,7 @@ void gpu_sample_sm75_set_exec_params(GpuSampleState* st, const GpuSampleParams& 
         ep.win_add[i]  = params.win_add[i];
         ep.win_drop[i] = params.win_drop[i];
     }
+    ep.tree_fs = params.tree_fs;
     *st->h_exec_params = ep;
 }
 

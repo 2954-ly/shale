@@ -31,7 +31,8 @@ bool fill(Q::Type t, std::vector<uint8_t>& w, int blocks, std::mt19937& rng) {
         uint8_t* b = w.data() + (size_t) i * ti->bytes;
         auto put = [&](size_t at) { const uint16_t h = scale_half(rng); std::memcpy(b + at, &h, 2); };
         switch (t) {
-            case Q::Type::Q4_0: case Q::Type::Q8_0: case Q::Type::IQ4_XS: case Q::Type::IQ3_XXS: put(0); break;
+            /* SHALE_Q38_WAVE2_FULL_HW */
+            case Q::Type::Q4_0: case Q::Type::Q5_0: case Q::Type::Q8_0: case Q::Type::IQ4_XS: case Q::Type::IQ3_XXS: put(0); break;
             case Q::Type::Q4_K: case Q::Type::Q5_K: put(0); put(2); break;
             case Q::Type::Q6_K: put(208); break;
             case Q::Type::MXFP4: b[0] = (uint8_t) (118 + rng() % 18); break;
@@ -44,7 +45,7 @@ bool fill(Q::Type t, std::vector<uint8_t>& w, int blocks, std::mt19937& rng) {
 }  // namespace
 
 int main() {
-    const Q::Type types[] = {Q::Type::Q4_0, Q::Type::Q8_0, Q::Type::MXFP4, Q::Type::Q4_K, Q::Type::Q5_K,
+    const Q::Type types[] = {Q::Type::Q4_0, Q::Type::Q5_0, Q::Type::Q8_0, Q::Type::MXFP4, Q::Type::Q4_K, Q::Type::Q5_K,
                              Q::Type::Q6_K, Q::Type::IQ4_XS, Q::Type::IQ3_XXS, Q::Type::IQ4_NL, Q::Type::Q3_K,
                              Q::Type::Q2_K, Q::Type::IQ2_S, Q::Type::IQ3_S, Q::Type::NVFP4};
     int failed = 0, checked = 0;

@@ -23,12 +23,16 @@ void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
 ///   r[t, c, d] += block_out[t, d] * (2.0f * sigmoid(inject[t, c] / hc)).
 void q4_gr_write(float* r, const float* block_out, const float* inject,
                  int n_embd, int hc, int rows, void* stream);
+/* SHALE_Q38_WAVE38B_DECODE_FUSE: fused 2-source float4 HC=4 GR write (b = block_out + extra_add in regs, 0-ULP!) */
+void q4_gr_write_2src(float* r, const float* block_out, const float* extra_add, const float* inject,
+                      int n_embd, int hc, int rows, void* stream);
 
 /// Fused residual write of the previous sub-layer + per-stream RMSNorm of the next sub-layer + optional Q8_1/i8m quant.
 /// Updates r in place, writes xn [rows, hc * n_embd], and optionally quantizes xn into xq (Q8_1) or i8m_xq (i8m planar).
 void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_inject,
                             const float* w_norm, float* xn, void* xq,
-                            int n_embd, int hc, int rows, float eps, void* stream, void* i8m_xq = nullptr);
+                            int n_embd, int hc, int rows, float eps, void* stream, void* i8m_xq = nullptr,
+                            const float* extra_bo = nullptr);
 
 /// Splits merged down+inject projection output [rows, hc_lr + hc] into:
 ///   lo[t, k]     = silu(in[t, k] / hc),   k in [0, hc_lr)
@@ -52,6 +56,32 @@ void q4_gr_norm_f16_inj4(float* r, const float* block_out, const float* prev_inj
                          const void* w_down_inject_q8_soa, int total_n_out, int hc_lr,
                          float* inj_part, int n_embd, int hc, int rows, float eps, void* stream,
                          bool block_out_is_f16 = false, bool w_is_bf16 = false);
+
+/// SHALE_Q38_WAVE11B_ROCKET: Fused optional residual write + per-stream RMSNorm writing FP16 xn_f16 [rows, 4, 2560] directly
+/// + L1-resident Q5_1 4-row w.inject dot product partials [rows, 4, 4] (320 threads, 0-Spill).
+/* SHALE_Q38_WAVE12_3K: add block_out_is_f16 & r_is_bf16 support + BF16-resident q4_gr_write_bf16_2560 */
+void q4_gr_norm_f16_q51_inj4_2560(float* r, const float* block_out, const float* prev_inject,
+                                  const float* w_norm, void* xn_f16, const void* w_inj_q5_1,
+                                  float* inj_part, int rows, float eps, void* stream,
+                                  bool block_out_is_f16 = false, bool r_is_bf16 = false);
+/// Wave 70C: 320-thread zero-spill GR RMSNorm -> FP16 xn_f16 + F32 inject (UD-Q4_K_XL) + BO_F16 + R_BF16.
+void q4_gr_norm_f16_f32_inj4_2560(float* r, const float* block_out, const float* prev_inject,
+                                  const float* w_norm, void* xn_f16, const float* w_inj_f32,
+                                  float* inj_part, int rows, float eps, void* stream,
+                                  bool block_out_is_f16 = false, bool r_is_bf16 = false);
+
+void q4_gr_write_bf16_2560(void* r_bf16, const float* block_out, const float* inject,
+                           int rows, void* stream);
+/// SHALE_Q38_WAVE14_3K_EXACT: 0-ULP single-rounding dual-write BF16 residual (fuses attn ao_ + ffn fo_ in exact FP32!).
+void q4_gr_write_2in_bf16_2560(void* r_bf16, const void* ao, const float* inj_a,
+                               const float* fo, const float* inj_f, int rows, void* stream,
+                               bool ao_is_f16 = false);
+/// SHALE_Q38_WAVE15_QSA48_MOEFUSE: 0-ULP zero-fo-write fusion of moe_sum_v4(K=8) + shared sigmoid gate + dual-write r_bf16.
+/* SHALE_Q38_WAVE15B_TOP10_NJ1: support n_used == 8 or 10 (unlocks all 752 layers on Top-10 Qwen3.8!) */
+void q4_moe_sum_write_2in_bf16_2560(void* r_bf16, const void* ao, const float* inj_a,
+                                    const float* fo_sh, const void* dx, const float* w, const float* sh_gate,
+                                    const float* inj_f, int n_used, int rows, void* stream,
+                                    bool ao_is_f16 = false, bool dx_is_f16 = false);
 
 /// M11: Coalesced FP16 dequantization of rows [row_start, row_start + n_rows) from a Q8_0 Dual-Plane SoA matrix.
 void q4_q8_soa_dequant_rows_f16(const void* w_soa, int n_in, int total_n_out, int row_start, int n_rows,
@@ -100,6 +130,11 @@ void q4_ple_gate_norm(const float* ple_k, const float* ple_v, const float* hidde
 void q4_ple_conv_res(const float* conv_in, const float* gated, const float* w_conv,
                      float* hist, float* hidden, int channels, int conv_k, int dil, int rows,
                      void* stream, float* snap = nullptr, size_t stride = 0, unsigned snaps = 0);
+
+/* SHALE_Q38_WAVE69C_TREE_VERIFY: 1-ply fanout tree PLE conv1d (rows [fs..rows-1] branch from row 0) */
+void q4_ple_conv_res_tree(const float* conv_in, const float* gated, const float* w_conv,
+                          float* hist, float* hidden, int channels, int conv_k, int dil, int rows, int fanout_start,
+                          void* stream, float* snap, size_t stride, unsigned snaps);
 
 /// Multi-sequence variant of q4_ple_conv_res for Engine::step().
 void q4_ple_conv_res_seqs(const float* conv_in, const float* gated, const float* w_conv,
@@ -156,7 +191,7 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
                    void* q8_out = nullptr, const float* gate_qg = nullptr, bool* q8_fused_done = nullptr,
                    bool is_rk4v4 = false);
 /// P3 QSA-PA: q8_0 -> per-kvh contiguous FP16 pool dequant (cells [0,ncells)) and steps scatter.
-void q4_qsa_pa_dequant(const int8_t* codes, const uint16_t* scales, uint16_t* pool, int n_kv, int dim, int ncells, void* stream);
+void q4_qsa_pa_dequant(const int8_t* codes, const uint16_t* scales, uint16_t* pool, int n_kv, int dim, int ncells, void* stream, int start_cell = 0);
 void q4_qsa_pa_steps(const int32_t* counts, int32_t* steps, int n, void* stream);
 /// For tests: false makes q4_qsa_attend() take the general batch kernel for eight query heads a KV head too, the
 /// code the eight-head instance stands in for, so the two can be compared bit for bit (default true).
@@ -210,6 +245,18 @@ void q4_gdn_replay_all_layers(const float* qkv_log, const float* alpha_log, cons
                               float* const* s_ptrs, int n_gdn, int max_win, int s_dim, int v_heads,
                               int k_heads, int n_replay, void* stream);
 
+/* SHALE_Q38_WAVE69C_TREE_VERIFY: 0-spill 1-ply fanout tree GDN decode & 2-step branch replay [0, leaf_row] */
+void q4_gdn_decode_fused_pp_ind_tree(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                                     float* past, float* qkv_log, float* alpha_log, float* beta_log,
+                                     const float* dt, const float* a, float* s_bank0, float* s_bank1,
+                                     const int* d_bank, bool windowed_swap,
+                                     const float* o_norm, float* out, void* out_xq, int s_dim, int v_heads,
+                                     int k_heads, int rows, int fanout_start, float eps, void* stream, float* snap_past,
+                                     size_t past_stride, unsigned snaps_past);
+void q4_gdn_replay_branch_all_layers(const float* qkv_log, const float* alpha_log, const float* beta_log,
+                                     float* const* s_ptrs, int n_gdn, int max_win, int s_dim, int v_heads,
+                                     int k_heads, int leaf_row, void* stream);
+
 /// Shale v0.5 D3: Single-launch vectorized restore of tiny conv states (ple_hist + 30x B.past) from small_snap.
 void q4_restore_small_snap(float* const* dst_ptrs, const float* src_snap,
                            size_t ple_n, size_t past_n, int n_gdn, void* stream);
@@ -253,7 +300,19 @@ void q4_swiglu_clamp_q8_1(const float* gate, const float* up, void* q8, int n, i
 bool q4_gr_down_silu_quant(int w_type, const void* w, const void* xn_xq, const float* xn_f32,
                            float* lo, void* lo_xq, float* inject, unsigned* q8_cnt,
                            int hc_dim, int hc_lr, int hc, bool has_inject, int rows, void* stream,
-                           float* part_scratch = nullptr, bool w_soa = false);
+                           float* part_scratch = nullptr, int w_soa = 0); /* SHALE_Q38_WAVE27_Q5SOA_HEADQ4 */
+/* SHALE_Q38_WAVE70G_1A: 64-CTA vectorized float4 Split-K F32 GEMV for GR inject (hc=4, hc_dim=10240, rows=1..8) */
+bool q4_gr_inject_f32_splitk(const float* w_inj, const float* xn, float* out_inj,
+                             float* part_scratch, unsigned* q8_cnt,
+                             int hc_dim, int hc, int rows, void* stream);
+/// SHALE_Q38_WAVE20_DECODE_SOA_GR + SHALE_Q38_WAVE27_Q5SOA_HEADQ4: Fused 4-in-1 GR Down (Q5_0/Q5_1 AoS or SoA3) + Inject.
+bool q4_gr_down_q5_sep_silu_quant(int down_type, const void* w_down, int inj_type, const void* w_inj,
+                                  const void* xn_xq, float* lo, void* lo_xq, float* inject, unsigned* q8_cnt,
+                                  int hc_dim, int hc_lr, int hc, int rows, void* stream, int down_soa = 0,
+                                  float* part_scratch = nullptr); /* SHALE_Q38_WAVE34_IMMA_Q5_Q6_ROUTE */
+/// SHALE_Q38_WAVE21_GDN_SHEXP_COAL: Fused Q4_K 1-row sh_gate_inp dot(w, xq) + sg write + fo *= sigmoid(sg) (3 launches -> 1, 0-spill).
+bool q4_shexp_q4k_gate_mul(const void* w_q4k, const void* xq, float* fo, float* sg,
+                           int n_embd, int rows, void* stream);
 
 /// Fused GR up GEMV + sigmoid gate + stream mean + optional Q8_1 quantization of mixed (rows in 1..8).
 /// Eliminates the [rows, hc * n_embd] gr_gate_ DRAM round-trip and separate gate_mean launch.
@@ -263,7 +322,7 @@ bool q4_gr_down_silu_quant(int w_type, const void* w, const void* xn_xq, const f
 /// Returns false (nothing launched) if the weight type or geometry is outside the fused fast path.
 bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, const float* lo_f32,
                               const float* xn, float* mixed, void* mixed_xq, unsigned* q8_cnt,
-                              int n_embd, int hc, int hc_lr, int rows, void* stream, bool w_soa = false);
+                              int n_embd, int hc, int hc_lr, int rows, void* stream, int w_soa = 0); /* SHALE_Q38_WAVE27_Q5SOA_HEADQ4 */
 
 /// Fused MoE combine + GR tail write + optional DFlash2 HC mean tap:
 ///   1) fo_i = fo[t, i] * sigmoid(sg[t]) + sum_k (w[t,k] * down_scale[ids[t,k]]) * d[t,k,i]
@@ -315,8 +374,9 @@ void q4_mul_sigmoid_i8m(float* att, const float* qg, void* out_i8m, int head_dim
                         bool write_att, void* stream);
 
 /// M10 bit2: Fused prompt-path attention output gate + FP16 output directly into xh_f16 buffer (128-bit float4).
+/* SHALE_Q38_WAVE13_Q2SOA_3K: optional qg_is_f16 for 128T h1688 B.wq direct FP16 output */
 void q4_mul_sigmoid_f16(float* att, const float* qg, void* out_f16, int head_dim, int n_head, int rows,
-                        bool write_att, void* stream);
+                        bool write_att, void* stream, bool qg_is_f16 = false);
 
 /// Shale v0.6 / v0.7 512K-1M long-context prefill & decode control mask (env STRATA_PF_512K_V06, default 15 on CUDA, 0 = off).
 /// bit0(1): 2048-batch QSA full-wave launch + coalesced cold-block UVA dedup/staging into shared VRAM pool.

@@ -20,7 +20,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -50,14 +49,8 @@ struct CacheOptions {
 template<class E>
 class Conversations {
 public:
-    // SHALE_V08_TP2_PHASE2G_STEP2: allow STRATA_CKPT_EVERY to align checkpoint stride with --prompt-batch 4096
     Conversations(E& engine, CacheOptions o)
-        : e_(engine), o_(std::move(o)), slots_((size_t) std::max(o_.park_slots, 0) + 1) {
-        if (const char* ev = std::getenv("STRATA_CKPT_EVERY"); ev != nullptr && ev[0] != '\0') {
-            const int64_t v = std::atoll(ev);
-            if (v >= 0) o_.every = v;
-        }
-    }
+        : e_(engine), o_(std::move(o)), slots_((size_t) std::max(o_.park_slots, 0) + 1) {}
 
     /// The tokens the engine has read.
     std::vector<int32_t> seq() const {
@@ -168,10 +161,11 @@ public:
             after_.push_back(p);
             while (after_.size() > (size_t) o_.checkpoints) after_.erase(after_.begin() + (std::ptrdiff_t) drop_of(after_));
         }
+        // SHALE_V07_PB2048_UNLOCK: skip emitting nullptr virtual marks so Engine::read() doesn't split batches on dropped checkpoints
         for (const int64_t p : due) {
             const bool stays = std::find(after_.begin(), after_.end(), p) != after_.end();
             due_.push_back({p, stays ? blob(e_.state_bytes()) : nullptr});
-            out.emplace_back(p - at, due_.back().state ? due_.back().state->data() : nullptr);
+            if (due_.back().state) out.emplace_back(p - at, due_.back().state->data());
         }
     }
 

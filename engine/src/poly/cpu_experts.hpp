@@ -98,6 +98,8 @@ struct CpuExpert {
     strata::quant::TmacFormat tmac_gu_fmt{};
     strata::quant::TmacFormat tmac_u_fmt{};
     strata::quant::TmacFormat tmac_d_fmt{};
+    /* SHALE_Q38_WAVE64B_AOS_Q3K_COLD_MIRROR: 1 when gate/up are AoS Q3_K (11) and down is AoS Q4_0 (2) */
+    uint8_t aos_q3k_q40 = 0;
 };
 
 /// Checks that ggml-cpu has a dot product for both types.  Call once per layer format at load.

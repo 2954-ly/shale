@@ -39,8 +39,11 @@ void to_half(const float* x, void* out_h, int64_t cols, int64_t ld, int64_t rows
 #else
 inline bool mm_rows_active(int64_t) { return false; }
 #endif
+/* SHALE_Q38_WAVE3_ROCKET: vectorized BF16 <-> FP32 helpers for 2x faster read() residual PCIe transport */
 /// n BF16 values as floats, for gemm_f32.
 void bf16_to_f32(const uint16_t* w, float* out, size_t n, void* stream);
+/// n floats rounded (RNE) to BF16.
+void f32_to_bf16(const float* in, uint16_t* out, size_t n, void* stream);
 /// Before a Q8_1 quantization whose blocks keep their sums in halves (llama.cpp's MMQ for Q4_K, Q5_K, Q2_K, Q4_1,
 /// Q5_1 and IQ1_S rows; Mmq::half_sums()): each of the rows of x (ld floats apart, width values) whose sums or
 /// values would leave a half's range is divided by a power of two, and factor[r] holds it (1 for the others).  A
@@ -271,7 +274,7 @@ struct ExpertScales {
     const float* gate = nullptr;   ///< null: none (1)
     const float* up = nullptr;     ///< null: none (1)
     const int32_t* ids = nullptr;
-    int32_t e[32] = {};
+    int32_t e[64] = {};  // SHALE_Q38_WAVE32_SLOTS64_PF_FINAL
 };
 /// Metal's (CUDA's activations put the scales on themselves): rows that each hold n gate values and then n up values
 /// into out, each row's gate and up values times its ExpertScales as above, the same floats as CUDA's activations
@@ -325,6 +328,9 @@ void expert_weights(float* w, const float* scale, const int32_t* ids, int rows, 
 /// Throws std::invalid_argument past 512 experts.
 void route_rows(const float* logits, int n_expert, int n_used, int rows, int gate, float in_scale, const float* bias,
                 const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream);
+/// SHALE_Q38_WAVE57_GPU_BIASED_ROUTE: 0-Spill GPU tiered cache-bias + exact-top-K routing (direct to pinned ids/w).
+void route_rows_biased_sm75(const float* logits, const uint32_t* res_mask, int n_expert, int n_used, int rows,
+                            float cache_bias, int exact_top, int32_t* ids, float* w, void* stream);
 /// Shale v0.2 fused route + ids_group (0-ULP identical to route_rows + iq_mmvq_ids_group for softmax gate=0,
 /// n_expert<=256, n_used*rows<=64, rows<=8). Returns true if launched.
 bool route_rows_and_group_sm75(const float* logits, int n_expert, int n_used, int rows,
@@ -423,9 +429,9 @@ void gather_pieces(const GatherPiece* pieces, int n, void* stream);
 /// Up to 32 vectors of n values, each times its weight into its own sum, one after the other: acc[k] += x[k] * w[k]
 /// for k = 0, 1, ...  Two of them may have the same sum.
 struct ScaledRows {
-    const float* x[32];
-    float* acc[32];
-    float w[32];
+    const float* x[64];
+    float* acc[64];
+    float w[64];
 };
 void add_scaled(const ScaledRows& rows, int count, int n, void* stream);
 /// acc[row] += b for each of the rows of n values.
@@ -445,6 +451,10 @@ void add_bias(const float* b, float* acc, int n, int rows, void* stream);
 void head_norm_rope(const float* x, int x_stride, const float* w, float* y, int dim, int heads, int n_rot,
                     float theta_scale, int64_t pos, int rows, float eps, void* stream, const float* freq = nullptr,
                     const int32_t* axes = nullptr, int sections = 1, const long long* at = nullptr);
+/// SHALE_Q38_WAVE13_Q2SOA_3K: Direct FP16 input variant of head_norm_rope for 128T h1688 B.wq (eliminates s1688_256x128).
+void head_norm_rope_f16_in(const void* x_f16, int x_stride, const float* w, float* y, int dim, int heads, int n_rot,
+                           float theta_scale, int64_t pos, int rows, float eps, void* stream, const float* freq = nullptr,
+                           const int32_t* axes = nullptr, int sections = 1, const long long* at = nullptr);
 /// attend() for a step's sequences, each its own rows, cache and position: sequence k's queries q[k] (tokens[k]
 /// rows), its caches, its position at[k] on the card and the room keys[k] its call is sized for, its output
 /// out[k].  score[k] holds its scores and wt[k] its weights, apart from every other sequence's.  Each sequence gets

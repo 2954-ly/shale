@@ -50,9 +50,53 @@
       "preset_json": "presets/dual-gpu-tp2/rtx2080ti-22gb-tp2-v4-q4km.json",
       "preset_sh": "presets/dual-gpu-tp2/rtx2080ti-22gb-tp2-v4-q4km.sh",
       "gpu_vision_recommended": true
+    },
+    "venus_125b_tp2": {
+      "edition": "v0.9.0-venus-125b-tp2",
+      "branch": "venus-125b-tp2",
+      "hardware": "2x RTX 2080 Ti 22GB + NVLink NV2 (44 GB VRAM, sm_75, stock 250W PL, >= 94 GiB RAM)",
+      "supported_model_ids": [
+        "agent_venus_125ba6b_iq4_xs"
+      ],
+      "default_model_id": "agent_venus_125ba6b_iq4_xs",
+      "preset_json": "presets/dual-gpu-tp2/rtx2080ti-22gb-tp2-agent-venus-125b-iq4xs.json",
+      "preset_sh": "presets/dual-gpu-tp2/rtx2080ti-22gb-tp2-agent-venus-125b-iq4xs.sh",
+      "mandatory_sampling": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "presence_penalty": 0.15,
+        "penalty_last_n": 512
+      },
+      "gpu_vision_recommended": true
     }
   },
   "models": [
+    {
+      "id": "agent_venus_125ba6b_iq4_xs",
+      "name": "Agent-Venus-125BA6B-IQ4_XS (Dual-GPU 125B-A6B MoE, 0% 2-bit Plan-A, 3,617 PF / 142.5-176.2 DEC, 512K UVA)",
+      "track": "venus_125b_tp2",
+      "filename": "Agent-Venus-125BA6B-IQ4_XS-00001-of-00003.gguf",
+      "shards": 3,
+      "size_gb": 95.0,
+      "mtp_builtin": false,
+      "requires_external_ple": false,
+      "recommended_drafter": "dflash2_venus_125b",
+      "expert_profile": "presets/dual-gpu-tp2/agent_venus_profile_v1.txt",
+      "draft_vocab_file": "presets/dual-gpu-tp2/draft_tile32_96k_v2.bin",
+      "preset_json": "presets/dual-gpu-tp2/rtx2080ti-22gb-tp2-agent-venus-125b-iq4xs.json",
+      "preset_sh": "presets/dual-gpu-tp2/rtx2080ti-22gb-tp2-agent-venus-125b-iq4xs.sh",
+      "client_config": {
+        "contextWindow": 524288,
+        "maxTokens": 131072,
+        "input": ["text", "image"],
+        "requiresReasoningContentOnAssistantMessages": true,
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "presence_penalty": 0.15
+      }
+    },
     {
       "id": "v4_standard_mixed_q4_k_m",
       "name": "Qwen4-35B-A3B v4-Standard-Mixed-Q4_K_M (Dual-GPU All-Round Peak 996.9 tok/s)",
@@ -158,6 +202,22 @@
       "vram_bytes": 0,
       "hf_url": "https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-PLE-Q8_0.gguf",
       "mirror_url": "https://hf-mirror.com/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-PLE-Q8_0.gguf"
+    },
+    "dflash2_venus_125b": {
+      "dir": "Qwen3.8-Flash-Next-DFlash2",
+      "files": [
+        {
+          "filename": "config.json",
+          "hf_url": "https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2/resolve/main/config.json",
+          "mirror_url": "https://hf-mirror.com/incoai/Qwen3.8-Flash-Next-DFlash2/resolve/main/config.json"
+        },
+        {
+          "filename": "model.safetensors",
+          "size_mb": 1200,
+          "hf_url": "https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2/resolve/main/model.safetensors",
+          "mirror_url": "https://hf-mirror.com/incoai/Qwen3.8-Flash-Next-DFlash2/resolve/main/model.safetensors"
+        }
+      ]
     },
     "dflash2_q4": {
       "dir": "dflash2",

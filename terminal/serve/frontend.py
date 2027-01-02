@@ -2646,10 +2646,15 @@ class OutputParser:
             snap = self._snap()
             self._track(self.buf[:i])
             inside = bool(self.fence) or (self.ticks + self.line.count("`")) % 2 == 1
+            on_own_line = not self.line.strip()
             self._restore(snap)
             if inside:
                 if not after:
                     return None
+                # Unclosed code fence / backtick left open during reasoning must NOT swallow a real standalone `</think>\n`
+                # (matches #4077 stray-think-in-a-fence and prevents out_len=0 + <tool_call> leak into reasoning).
+                if on_own_line and after[0] in "\r\n":
+                    return False
                 return True
             return False
         # #5605: a quote that CLOSES a sentence ("... said "Reply with the number only."" + tag + answer) is not the opening of a quotation the tag

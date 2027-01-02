@@ -85,8 +85,6 @@ public:
     static bool fixed_env_enabled() { return fixed_env_override() == 1; }
 
     void set_fixed(bool on) { fixed_ = on; }
-    /* SHALE_V082_FIX_T0_SLOPE: allow full-VRAM TP=2 flat static ratios without wall-clock reads */
-    void set_fixed_ratios(double step, double ask) { fixed_step_ov_ = step; fixed_ask_ov_ = ask; }
     bool fixed() const { return fixed_; }
 
     /// A round begins.  `blocks`: the block may be asked in it.  `at_once`: the first draft call makes the whole
@@ -118,7 +116,8 @@ public:
             return sure_ * round_ms(to - 1) > tokens_ * (more_ * one_ + ask);
         }
         const bool dyn = dyn_window_enabled() && !at_once_;
-        const double min_more = dyn ? 0.10 : 0.2;
+        const double sf = dcut_slope_floor();
+        const double min_more = (sf < 0.159) ? sf : (dyn ? 0.10 : 0.2); /* SHALE_Q38_WAVE41_T07_TURBO */
         more_ = knows(to) ? std::clamp((ms_[to] - round_ms(to - 1)) / one_, min_more, 0.8) : unmeasured_step();
         // asking takes time too: not when a guess the block were sure of would not pay for it (with at_once, only
         // the first call runs the block; later guesses are already computed)
@@ -217,12 +216,6 @@ public:
                 best_k = k;
             }
         }
-        // SHALE_V08_TP2_PHASE6E_POLISH: optional min draft depth floor for TP=2 cheap parallel DFlash2 verification
-        static const int min_d = [] {
-            const char* v = std::getenv("STRATA_DF2_MIN_DRAFTS");
-            return (v && v[0] != '\0') ? std::clamp(std::atoi(v), 0, 7) : 0;
-        }();
-        if (min_d > 0 && best_k < min_d) best_k = std::min(n, min_d);
         return best_k;
     }
 
@@ -285,7 +278,7 @@ private:
     static constexpr int kMaxD = spec::DraftPolicy::kMaxT;
     bool fresh(long long at) const { return at && round_ - at <= kFresh; }
     bool knows(int t) const { return t >= 1 && t <= spec::DraftPolicy::kMaxT && fresh(at_[t]); }
-    double cal(int i) const { return std::clamp((acc_sum_[i] + 3.0) / (pred_sum_[i] + 3.0), 0.30, 1.80); }
+    double cal(int i) const { return std::clamp((acc_sum_[i] + 3.0) / (pred_sum_[i] + 3.0), 0.30, 2.20); } /* SHALE_Q38_WAVE25_SCHED_UNLEASH */
     double estimate_step_ms(int max_t) const {
         int hi = -1;
         for (int t = std::min(max_t, spec::DraftPolicy::kMaxT); t >= 2; --t)
@@ -293,36 +286,38 @@ private:
                 hi = t;
                 break;
             }
-        // SHALE_V08_TP2_PHASE6D_ALLROUND: allow flatter TP=2 verify slope floor for D-cut (STRATA_DCUT_SLOPE_FLOOR default 0.06 vs old 0.16)
-        static const double slope_floor = [] {
+        const double sf = dcut_slope_floor();
+        if (hi >= 2 && one_ > 0.0) {
+            const double slope = (ms_[hi] - one_) / double(hi - 1);
+            return std::clamp(slope, sf * one_, 0.95 * one_);
+        }
+        return std::min(0.25, std::max(sf * 2.0, 0.08)) * one_;
+    }
+    static double dcut_slope_floor() { /* SHALE_Q38_WAVE41_T07_TURBO */
+        static const double f = [] {
             const char* v = std::getenv("STRATA_DCUT_SLOPE_FLOOR");
             if (v && v[0] != '\0') {
                 const double x = std::strtod(v, nullptr);
-                if (x >= 0.01 && x <= 0.50) return x;
+                if (x >= 0.005 && x <= 0.50) return x;
             }
-            return 0.03; // SHALE_V08_TP2_PHASE6E_POLISH
+            return 0.16;
         }();
-        if (hi >= 2 && one_ > 0.0) {
-            const double slope = (ms_[hi] - one_) / double(hi - 1);
-            return std::clamp(slope, slope_floor * one_, 0.95 * one_);
-        }
-        return std::min(0.25, slope_floor * 2.5) * one_;
+        return f;
     }
-    double fixed_step_ratio(bool at_once) const {
+    static double fixed_step_ratio(bool at_once) {
         static const double env_step = [] {
             const char* v = std::getenv("STRATA_GUESS_FIXED_STEP");
             if (v && v[0] != '\0') {
                 const double x = std::strtod(v, nullptr);
-                if (x >= 0.01 && x <= 0.95) return x;
+                if (x >= 0.05 && x <= 0.95) return x;
             }
             return -1.0;
         }();
         if (env_step > 0.0) return env_step;
-        if (fixed_step_ov_ > 0.0) return fixed_step_ov_;
         if (at_once) return 0.18;
         return dyn_window_enabled() ? 0.15 : kUnmeasured;
     }
-    double fixed_ask_ratio(bool at_once) const {
+    static double fixed_ask_ratio(bool at_once) {
         static const double env_ask = [] {
             const char* v = std::getenv("STRATA_GUESS_FIXED_ASK");
             if (v && v[0] != '\0') {
@@ -332,7 +327,6 @@ private:
             return -1.0;
         }();
         if (env_ask >= 0.0) return env_ask;
-        if (fixed_ask_ov_ >= 0.0) return fixed_ask_ov_;
         return at_once ? 0.15 : 0.08;
     }
     double unmeasured_step() const { return (dyn_window_enabled() && !at_once_) ? 0.18 : kUnmeasured; }
@@ -343,7 +337,6 @@ private:
     }
 
     bool fixed_ = false;
-    double fixed_step_ov_ = -1.0, fixed_ask_ov_ = -1.0;
     long long round_ = 0;                            // the first is 1
     double ms_[spec::DraftPolicy::kMaxT + 1] = {};   // a round's verify time by its window's tokens
     long long at_[spec::DraftPolicy::kMaxT + 1] = {};   // the round that time is of; 0: none yet

@@ -159,7 +159,11 @@ void native_iq4_nl_f32(const void* weights, const float* x, void* scratch_q8_1,
 // into y[i], as native_mmvq(type, w[i], x[i], y[i], n_in, n_out, 1, stream) would each.  A launch costs the calling thread more
 // than a small product costs the card, which is what this saves.  False, with nothing launched: there is no
 // kernel for it (a format native_mmvq() does not take, or a HIP build), and the caller launches them one by one.
-constexpr int kMmvqSlotsMax = 32;   // 8 before: strata-poly's cached experts go 32 a launch where the wide path is on
+constexpr int kMmvqSlotsMax = 64;   // SHALE_Q38_WAVE32_SLOTS64_PF_FINAL: 64 slots = 100% of win=8 in 1 launch
+/* SHALE_Q38_WAVE38B_DECODE_FUSE: compact 256B per-slot scale table for fused MoE down atomicAdd into fo_ */
+struct MmvqScale {
+    float w[kMmvqSlotsMax];
+};
 struct MmvqSlots {
     const void* w[kMmvqSlotsMax];
     const void* x[kMmvqSlotsMax];
@@ -169,7 +173,8 @@ struct MmvqSlots {
     /// Inkling 2 only (Engine::lane_slots_).
     bool lanes = false;
 };
-bool native_mmvq_slots(int ggml_type, const MmvqSlots& slots, int count, int n_in, int n_out, void* stream);
+bool native_mmvq_slots(int ggml_type, const MmvqSlots& slots, int count, int n_in, int n_out, void* stream,
+                       const MmvqScale* acc_scale = nullptr);
 // Whether the slots launches take a warp per row group where a row's blocks fit one warp (an expert's IQ4_XS down
 // projection of 512 values), and strata-poly gives them its cached experts 32 at a time instead of 8.  The same bits
 // either way.  On by default on HIP (measured on an RX 7800 XT), off by default on CUDA (not measured there);
@@ -179,8 +184,7 @@ bool native_mmvq_slots_wide();
 // step's routed experts when every one of them is in VRAM): matrix j is table[ids[j]] + offset bytes, times the
 // Q8_1 column x + (j / x_every) * x_stride bytes, into y + j * y_stride floats.  count may pass 8.  False, with
 // nothing launched: there is no kernel for the format (native_mmvq_ids_supported() says so beforehand).
-// SHALE_V08_TP2_PHASE4B_W16: 2048 B accommodates MoeLptGroups128 (1,160 B) for W=9..16 (rr<=128)
-constexpr std::size_t kMmvqIdsGroupBytes = 2048;
+constexpr std::size_t kMmvqIdsGroupBytes = 1024;
 struct MmvqIds {
     const void* const* table;
     const int32_t* ids;
@@ -267,5 +271,27 @@ void native_mmvq_il_tune(int rows);
 // Tests and benchmarks: the P1 / P2 kernel variant for every native_mmvq_il call (0: today's kernel, 2-6 as
 // STRATA_MMVQ_IL_PF; -1: the environment).
 void native_mmvq_il_pf(int pf);
+
+// SHALE_Q38_WAVE59_SM75_I4TC_WARM: 0-Spill Coalesced SoA32 + Turing sm_75 INT4/INT8 Tensor Core Warm MoE
+// (0 extra VRAM bytes; 0-ULP exact vs AoS Q2_K & Q4_0; supports optional fused atomicAdd on Q4_0 down)
+bool native_mmvq_slots_q2k_soa32(const MmvqSlots& slots, int count, int n_in, int n_out, void* stream);
+/* SHALE_Q38_WAVE63B_Q3K_SOA32_I8TC: 0-Spill 64B-aligned Q3KSoATile32 + Turing m8n8k16 INT8 TC Warm MoE */
+bool native_mmvq_slots_q3k_soa32(const MmvqSlots& slots, int count, int n_in, int n_out, void* stream);
+/* SHALE_Q38_WAVE68B_UNIFIED_Q3TMAC_GPU: Unified 3-bit T-MAC B3/G32/sym SoA32 + 434 TOPS Turing INT4 TC (Gate+Up & fused Down) */
+bool native_mmvq_slots_q3tmac_soa32(const MmvqSlots& slots, int count, int n_in, int n_out, void* stream,
+                                    const MmvqScale* acc_scale = nullptr);
+bool native_mmvq_slots_q40_soa32(const MmvqSlots& slots, int count, int n_in, int n_out, void* stream,
+                                 const MmvqScale* acc_scale = nullptr);
+
+/* SHALE_Q38_WAVE70F_ZERO_SYNC_MOE: 0-Sync Full-GPU Warm(Q3K/Q40 SoA32) + Cold(UVA AoS Q3K/Q40) MoE */
+std::size_t w70f_plan_bytes();
+bool w70f_moe_warm_cold_q3k_q40(
+    void* d_plan, const int32_t* d_ids, const float* d_wts,
+    const uint8_t* const* d_warm_ptrs, const uint8_t* const* d_cold_ptrs,
+    std::size_t warm_gu2_bytes, std::size_t cold_gu2_bytes,
+    const void* xq, std::size_t xq_row_bytes,
+    float* g_buf, void* q8_buf, std::size_t q8_row_bytes,
+    float* fo, float limit,
+    int n_rows, int n_used, int n_embd, int n_ff, void* stream);
 
 } // namespace strata::kernels

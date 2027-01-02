@@ -51,6 +51,12 @@
 #endif
 
 #include "strata/core/vision_shm.hpp"
+#if defined(STRATA_POLY_INPROC_VISION)
+#include "gguf_lite.h"
+#include "image_prep.h"
+#include "vit_geometry.h"
+#include "vit_gpu.h"
+#endif
 
 #ifndef STRATA_VERSION
 #define STRATA_VERSION "dev"
@@ -564,6 +570,19 @@ struct Session {
     std::string pin_dir;                  // --pin-dir: folder of persisted <name>.bin named prefix pins
     std::vector<Engine::CoRead> co_read;  // BCO: prompts for generate()'s first read() to take along
     bool co_done = false;                 // and that read took them
+#if defined(STRATA_POLY_INPROC_VISION)
+    struct InprocVision {
+        strata_vit::Gguf gg;
+        strata_vit::VitGeometry geo;
+        strata_vit::VitGpu gpu;
+        bool loaded = false;
+        int max_tokens = 1024;
+        int min_tokens = 0;
+        strata::vision_shm::ShmRegion in_shm;
+        std::unordered_map<std::string, strata::vision_shm::ShmRegion> held_handles;
+    };
+    std::unique_ptr<InprocVision> vision;
+#endif
 
     static uint64_t min_free_mib_to_bytes(int64_t mib) {
         const uint64_t clamped = (uint64_t) std::max<int64_t>(mib, 0);
@@ -832,10 +851,25 @@ struct Session {
             return v >= 0.99999994f ? 0.99999994f : v;
         };
         std::vector<int32_t> pen_ids_buf, pen_cnt_buf;
-        std::unordered_map<int32_t, int> pen_seen;
-        auto arm_gpu_sample = [&](int n_rows, int n_draft_slots = 0, const int32_t* win_toks = nullptr) -> bool {
-            /* SHALE_V081_TP2_GPU_SAMPLE: unlock W=1..16 (DFlash2 W=8 & MTP W=16) */
-            if (!card_sample || n_rows < 1 || n_rows > strata::kernels::kGpuSampleMaxRows) return false;
+        /* SHALE_Q38_WAVE44_TURBO: O(1) flat direct-indexed stamp table replaces std::unordered_map (0 heap allocs/round!) */
+        std::vector<uint32_t> pen_stamp;
+        std::vector<int32_t>  pen_pos;
+        uint32_t pen_epoch = 0;
+        if (has_penalty) {
+            pen_stamp.assign((size_t) engine.n_vocab(), 0u);
+            pen_pos.resize((size_t) engine.n_vocab());
+            pen_ids_buf.reserve(2048);
+            pen_cnt_buf.reserve(2048);
+        }
+        auto next_pen_epoch = [&]() -> uint32_t {
+            if (++pen_epoch == 0u) {
+                std::fill(pen_stamp.begin(), pen_stamp.end(), 0u);
+                pen_epoch = 1u;
+            }
+            return pen_epoch;
+        };
+        auto arm_gpu_sample = [&](int n_rows, int n_draft_slots = 0, const int32_t* win_toks = nullptr, int tree_fs_arg = 0) -> bool {
+            if (!card_sample || n_rows < 1 || n_rows > 8) return false;
             if (has_penalty && n_rows > 1 && (!gpu_pen_v05 || !win_toks)) return false;   // exact per-row sliding history fallback
             strata::kernels::GpuSampleParams gp{};
             gp.temperature = s.temperature;
@@ -845,42 +879,54 @@ struct Session {
             gp.penalty_repeat = s.penalty_repeat;
             gp.penalty_freq = s.penalty_freq;
             gp.penalty_present = s.penalty_present;
+            gp.tree_fs = tree_fs_arg;
             for (int i = 0; i < n_rows; ++i) gp.u[i] = next_u();
             if (use_spec_reject && n_draft_slots > 0) {
-                const int ns = std::min(n_draft_slots, strata::kernels::kSpecMaxSlots);
-                for (int i = 0; i < ns; ++i) gp.u_acc[i] = next_u();
+                for (int i = 0; i < n_draft_slots; ++i) gp.u_acc[i] = next_u();
                 gp.draft_slots = engine.draft_slots();
-                gp.n_draft_slots = ns;
+                gp.n_draft_slots = n_draft_slots;
             }
             if (has_penalty) {
                 const size_t H = history.size();
                 const int L = s.penalty_last_n;
                 const size_t n_win = L < 0 ? H : std::min(H, (size_t) L);
-                pen_seen.clear();
+                const uint32_t ep = next_pen_epoch();
+                const int32_t nv = engine.n_vocab();
+                pen_ids_buf.clear(); pen_cnt_buf.clear();
                 for (size_t i = H - n_win; i < H; ++i) {
                     const int32_t id = history[i];
-                    if (id >= 0 && id < engine.n_vocab()) ++pen_seen[id];
+                    if (id >= 0 && id < nv) {
+                        if (pen_stamp[(size_t) id] != ep) {
+                            pen_stamp[(size_t) id] = ep;
+                            pen_pos[(size_t) id] = (int32_t) pen_ids_buf.size();
+                            pen_ids_buf.push_back(id);
+                            pen_cnt_buf.push_back(1);
+                        } else {
+                            ++pen_cnt_buf[(size_t) pen_pos[(size_t) id]];
+                        }
+                    }
                 }
                 if (n_rows > 1 && win_toks) {
                     for (int rr = 1; rr < n_rows; ++rr) {
                         const int32_t add_id = win_toks[rr];
                         gp.win_add[rr - 1] = add_id;
-                        if (add_id >= 0 && add_id < engine.n_vocab()) pen_seen.try_emplace(add_id, 0);
+                        if (add_id >= 0 && add_id < nv && pen_stamp[(size_t) add_id] != ep) {
+                            pen_stamp[(size_t) add_id] = ep;
+                            pen_pos[(size_t) add_id] = (int32_t) pen_ids_buf.size();
+                            pen_ids_buf.push_back(add_id);
+                            pen_cnt_buf.push_back(0);
+                        }
                         int32_t drop_id = -1;
-                        if (L > 0 && H + (size_t) rr > (size_t) L) {
-                            const size_t drop_idx = H + (size_t) rr - 1 - (size_t) L;
+                        const size_t step_off = (tree_fs_arg > 0 && rr >= tree_fs_arg) ? size_t(1) : (size_t) rr;
+                        if (L > 0 && H + step_off > (size_t) L) {
+                            const size_t drop_idx = H + step_off - 1 - (size_t) L;
                             drop_id = (drop_idx < H) ? history[drop_idx] : win_toks[1 + (drop_idx - H)];
                         }
                         gp.win_drop[rr - 1] = drop_id;
                     }
                 }
                 const size_t max_pen = gpu_pen_v05 ? (size_t) strata::kernels::kGpuSampleMaxPen : size_t(2048);
-                if (pen_seen.size() > max_pen) return false;
-                pen_ids_buf.clear(); pen_cnt_buf.clear();
-                for (const auto& [id, c] : pen_seen) {
-                    pen_ids_buf.push_back(id);
-                    pen_cnt_buf.push_back(c);
-                }
+                if (pen_ids_buf.size() > max_pen) return false;
                 gp.pen_ids = pen_ids_buf.data();
                 gp.pen_cnt = pen_cnt_buf.data();
                 gp.n_pen = (int) pen_ids_buf.size();
@@ -898,33 +944,11 @@ struct Session {
                 return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
             }();
             const int guess_ov = Guesses::fixed_env_override();
-            const bool fixed_det = (guess_ov == 1) || (guess_ov != 0 && Sampler::greedy(s) && t0_fixed_on);
+            const bool fixed_det = (guess_ov == 1) || (guess_ov != 0 && s.temperature <= 0.f && t0_fixed_on);
             strata::spec::DraftPolicy det_policy(most);
             Guesses det_guesses;
             if (fixed_det) {
-                /* SHALE_V082_FIX_T0_SLOPE: full-VRAM GPUs (especially TP=2 NVLink) have flat ~0.03-0.05/tok verify cost;
-                 * never choke T=0 with CPU-offload kShape (+0.35..0.40/tok) or single-GPU 0.18 slope! */
-                if (!det_policy.fixed()) {
-                    if (engine.all_cached()) {
-                        static const double dcut_floor = [] {
-                            const char* v = std::getenv("STRATA_DCUT_SLOPE_FLOOR");
-                            if (v && v[0] != '\0') {
-                                const double x = std::strtod(v, nullptr);
-                                if (x >= 0.01 && x <= 0.50) return x;
-                            }
-                            return 0.03;
-                        }();
-                        const double step_r = engine.guesses_at_once() ? dcut_floor : std::max(0.03, dcut_floor);
-                        const double ask_r  = engine.guesses_at_once() ? 0.10 : 0.05;
-                        double gpu_tab[strata::spec::DraftPolicy::kMaxT];
-                        for (int i = 0; i < strata::spec::DraftPolicy::kMaxT; ++i)
-                            gpu_tab[i] = 1.0 + step_r * double(i);
-                        det_policy.set_fixed_costs(gpu_tab, most);
-                        det_guesses.set_fixed_ratios(step_r, ask_r);
-                    } else {
-                        det_policy.set_fixed_costs(nullptr, 0);
-                    }
-                }
+                if (!det_policy.fixed()) det_policy.set_fixed_costs(nullptr, 0);
                 det_guesses.set_fixed(true);
             }
             strata::spec::DraftPolicy& req_policy = fixed_det ? det_policy : policy;
@@ -936,6 +960,166 @@ struct Session {
             bool prefetched_draft = false;
             int32_t prefetched_anchor = -1;
             int64_t prefetched_pos = -1;
+            /* SHALE_Q38_WAVE29A_GREENCTX_ASYNC: non-blocking DFlash2 launch immediately after keep() for T==0 & T>0 */
+            static const bool async_df2_on = [] {
+                const char* v = std::getenv("STRATA_DF2_ASYNC_PREFETCH");
+                return !(v && v[0] != '\0' && std::atoi(v) == 0);
+            }();
+            static const float spec_alpha_env = [] {
+                const char* v = std::getenv("STRATA_SPEC_ALPHA");
+                if (v && v[0] != '\0') {
+                    const float a = std::strtof(v, nullptr);
+                    if (a > 0.0f && a <= 2.0f) return a;
+                }
+                return 1.00f;
+            }();
+            bool async_df2_armed = false;
+            int32_t async_df2_anchor = -1;
+            int64_t async_df2_pos = -1;
+            /* SHALE_Q38_WAVE40_CPP_TURBO + SHALE_Q38_WAVE41_T07_TURBO: Lossless T>0 DFlash2 penalty alignment & window control */
+            static const int t_pos_win = [] {
+                const char* v = std::getenv("STRATA_T_POS_WIN");
+                return (v && v[0] != '\0') ? std::atoi(v) : 0;
+            }();
+            static const int t_pos_fixed_w_env = [] {
+                const char* v = std::getenv("STRATA_T_POS_FIXED_W");
+                return (v && v[0] != '\0') ? std::atoi(v) : 0;
+            }();
+            static const bool df2_spec_pen_on = [] {
+                const char* v = std::getenv("STRATA_DF2_SPEC_PEN");
+                return !(v && v[0] != '\0' && std::atoi(v) == 0);
+            }();
+            static const int df2_spec_prob_mode_env = [] {
+                const char* v = std::getenv("STRATA_DF2_SPEC_PROB");
+                return (v && v[0] != '\0') ? std::atoi(v) : 0;
+            }();
+            static const float df2_spec_top_p_env = [] {
+                const char* v = std::getenv("STRATA_DF2_SPEC_TOP_P");
+                if (v && v[0] != '\0') {
+                    const float x = std::strtof(v, nullptr);
+                    if (x > 0.0f && x <= 1.0f) return x;
+                }
+                return 0.0f;
+            }();
+            static const int df2_spec_top_k_env = [] {
+                const char* v = std::getenv("STRATA_DF2_SPEC_TOP_K");
+                return (v && v[0] != '\0') ? std::atoi(v) : -1;
+            }();
+            static const float expand_p_env = [] {
+                const char* v = std::getenv("STRATA_T_POS_EXPAND_P");
+                if (v && v[0] != '\0') {
+                    const float x = std::strtof(v, nullptr);
+                    if (x >= 0.1f && x <= 1.01f) return x;
+                }
+                return 0.96f;
+            }();
+            static const float cum_p_thr_env = [] {
+                const char* v = std::getenv("STRATA_T_POS_CUM_P");
+                if (v && v[0] != '\0') {
+                    const float x = std::strtof(v, nullptr);
+                    if (x > 0.0f && x <= 1.0f) return x;
+                }
+                return 0.0f;
+            }();
+            float spec_alpha = spec_alpha_env;
+            int t_pos_fixed_w = t_pos_fixed_w_env;
+            int df2_spec_prob_mode = df2_spec_prob_mode_env;
+            float df2_spec_top_p_ov = df2_spec_top_p_env;
+            int df2_spec_top_k_ov = df2_spec_top_k_env;
+            float expand_p_cur = expand_p_env;
+            float cum_p_thr_cur = cum_p_thr_env;
+            if (const char* tf = std::getenv("STRATA_SPEC_TUNE_FILE"); tf && tf[0] != '\0') {
+                if (FILE* f = std::fopen(tf, "r")) {
+                    char buf[256];
+                    while (std::fgets(buf, sizeof(buf), f)) {
+                        char k[64]; float v = 0.0f;
+                        if (std::sscanf(buf, "%63[^=]=%f", k, &v) == 2) {
+                            if (std::strcmp(k, "alpha") == 0 && v > 0.0f && v <= 2.0f) spec_alpha = v;
+                            else if (std::strcmp(k, "fw") == 0) t_pos_fixed_w = (int) v;
+                            else if (std::strcmp(k, "prob_mode") == 0) df2_spec_prob_mode = (int) v;
+                            else if (std::strcmp(k, "spec_top_p") == 0) df2_spec_top_p_ov = v;
+                            else if (std::strcmp(k, "spec_top_k") == 0) df2_spec_top_k_ov = (int) v;
+                            else if (std::strcmp(k, "expand_p") == 0) expand_p_cur = v;
+                            else if (std::strcmp(k, "cum_p") == 0) cum_p_thr_cur = v;
+                        }
+                    }
+                    std::fclose(f);
+                }
+            }
+            const int eff_block_win = (s.temperature > 0.0f && t_pos_win >= 2 && t_pos_win < block_window) ? t_pos_win : block_window;
+            const int max_d_all = std::min(most, eff_block_win) - 1;
+            std::vector<int32_t> df2_pen_ids_buf, df2_pen_cnt_buf;
+            if (has_penalty) {
+                df2_pen_ids_buf.reserve(2048);
+                df2_pen_cnt_buf.reserve(2048);
+            }
+            auto arm_block_spec = [&](int32_t anchor_tok, bool anchor_in_history) {
+                if (use_spec_reject && engine.guesses_at_once()) {
+                    Engine::BlockDraftSpec bsp{};
+                    bsp.temperature = (s.temperature > 0.0f) ? (s.temperature * spec_alpha) : 0.0f; /* SHALE_Q38_WAVE25B_FIX_ALPHA */
+                    bsp.top_p = (df2_spec_top_p_ov > 0.0f) ? df2_spec_top_p_ov : s.top_p;
+                    bsp.min_p = s.min_p;
+                    bsp.top_k = (df2_spec_top_k_ov >= 0) ? df2_spec_top_k_ov : s.top_k;
+                    bsp.prob_mode = df2_spec_prob_mode;
+                    const int nu = std::min(max_d_all, 8);
+                    for (int i = 0; i < nu; ++i) bsp.u[i] = next_u();
+                    if (has_penalty && df2_spec_pen_on) {
+                        bsp.penalty_repeat = s.penalty_repeat;
+                        bsp.penalty_freq = s.penalty_freq;
+                        bsp.penalty_present = s.penalty_present;
+                        const size_t H0 = history.size();
+                        const size_t H_eff = H0 + (anchor_in_history ? 0u : 1u);
+                        const int L = s.penalty_last_n;
+                        const size_t n_win = (L < 0) ? H_eff : std::min(H_eff, (size_t) L);
+                        const size_t start_eff = H_eff - n_win;
+                        const uint32_t ep = next_pen_epoch();
+                        const int32_t nv = engine.n_vocab();
+                        df2_pen_ids_buf.clear();
+                        df2_pen_cnt_buf.clear();
+                        const size_t hist_end = std::min(H0, H_eff);
+                        for (size_t idx = start_eff; idx < hist_end; ++idx) {
+                            const int32_t id = history[idx];
+                            if (id >= 0 && id < nv) {
+                                if (pen_stamp[(size_t) id] != ep) {
+                                    pen_stamp[(size_t) id] = ep;
+                                    pen_pos[(size_t) id] = (int32_t) df2_pen_ids_buf.size();
+                                    df2_pen_ids_buf.push_back(id);
+                                    df2_pen_cnt_buf.push_back(1);
+                                } else {
+                                    ++df2_pen_cnt_buf[(size_t) pen_pos[(size_t) id]];
+                                }
+                            }
+                        }
+                        if (!anchor_in_history && n_win > 0 && anchor_tok >= 0 && anchor_tok < nv) {
+                            if (pen_stamp[(size_t) anchor_tok] != ep) {
+                                pen_stamp[(size_t) anchor_tok] = ep;
+                                pen_pos[(size_t) anchor_tok] = (int32_t) df2_pen_ids_buf.size();
+                                df2_pen_ids_buf.push_back(anchor_tok);
+                                df2_pen_cnt_buf.push_back(1);
+                            } else {
+                                ++df2_pen_cnt_buf[(size_t) pen_pos[(size_t) anchor_tok]];
+                            }
+                        }
+                        if (L > 0) {
+                            for (int m = 0; m < std::min(nu, 7); ++m) {
+                                if (H_eff + (size_t) m >= (size_t) L) {
+                                    const size_t drop_idx = H_eff + (size_t) m - (size_t) L;
+                                    if (drop_idx < H0) bsp.win_drop[m] = history[drop_idx];
+                                    else if (!anchor_in_history && drop_idx == H0) bsp.win_drop[m] = anchor_tok;
+                                }
+                            }
+                        }
+                        if (df2_pen_ids_buf.size() <= 2048u) {
+                            bsp.pen_ids = df2_pen_ids_buf.data();
+                            bsp.pen_cnt = df2_pen_cnt_buf.data();
+                            bsp.n_pen = (int32_t) df2_pen_ids_buf.size();
+                        }
+                    }
+                    engine.set_block_draft_spec(bsp);
+                } else {
+                    engine.clear_draft_spec();
+                }
+            };
             // DFlash2 routing: an explicit on/off (STRATA_DF2_USE=0) and an automatic acceptance breaker (default on).
             // The breaker watches the block's accepted drafts a round: when their average over a small window is below
             // one -- the block's extra tokens no longer pay for its draft -- it pauses DFlash2 for the rest of THIS
@@ -985,31 +1169,37 @@ struct Session {
                 }
                 int dcut_sent = 0;
                 int n_d = 0;
+                const bool have_async_df2 =
+                    async_df2_armed && async_df2_anchor == t && async_df2_pos == engine.pos();
+                if (async_df2_armed && (!ask || !have_async_df2)) {
+                    engine.cancel_async_draft();
+                    async_df2_armed = false;
+                }
                 if (ask) {
-                    static const float spec_alpha = [] {
-                        const char* v = std::getenv("STRATA_SPEC_ALPHA");
-                        if (v && v[0] != '\0') {
-                            const float a = std::strtof(v, nullptr);
-                            if (a > 0.0f && a <= 2.0f) return a;
+                    const int max_d = max_d_all;
+                    if (s.temperature > 0.0f && t_pos_fixed_w >= 2 && engine.guesses_at_once() && max_d > 0) {
+                        const int min_d = std::min(max_d, t_pos_fixed_w - 1);
+                        if (!have_async_df2) arm_block_spec(t, true);
+                        async_df2_armed = false;
+                        d[0] = engine.draft(t, 0, &dp[0]);
+                        const int avail = std::min(max_d, engine.block_drafts());
+                        int keep_d = std::min(min_d, avail);
+                        for (int i = 1; i < avail; ++i) {
+                            d[i] = engine.block_token(i);
+                            dp[i] = engine.block_prob(i);
                         }
-                        return 1.00f;
-                    }();
-                    const int max_d = std::min(most, block_window) - 1;
-                    auto arm_block_spec = [&]() {
-                        if (use_spec_reject && engine.guesses_at_once()) {
-                            Engine::BlockDraftSpec bsp{};
-                            bsp.temperature = s.temperature * spec_alpha;
-                            bsp.top_p = s.top_p;
-                            bsp.min_p = s.min_p;
-                            bsp.top_k = s.top_k;
-                            const int nu = std::min(max_d, 8);
-                            for (int i = 0; i < nu; ++i) bsp.u[i] = next_u();
-                            engine.set_block_draft_spec(bsp);
-                        } else {
-                            engine.clear_draft_spec();
+                        // Smart expand past floor when DFlash2 confidence is very high (code editing / boilerplate)
+                        const float expand_p = expand_p_cur;
+                        const float cum_p_thr = cum_p_thr_cur;
+                        float cum_p = 1.0f;
+                        for (int i = 0; i < keep_d; ++i) cum_p *= dp[i];
+                        for (int i = keep_d; i < avail; ++i) {
+                            cum_p *= dp[i];
+                            if (dp[i] >= expand_p || (cum_p_thr > 0.0f && cum_p >= cum_p_thr)) keep_d = i + 1;
+                            else break;
                         }
-                    };
-                    if (use_dcut && max_d > 0) {
+                        n_d = keep_d;
+                    } else if (use_dcut && max_d > 0) {
                         double ask_ms = 0.0;
                         int avail = 0;
                         if (have_prefetched && req_guesses.has_ask_ms()) {
@@ -1019,7 +1209,8 @@ struct Session {
                                 dp[i] = engine.block_prob(i);
                             }
                         } else {
-                            arm_block_spec();
+                            if (!have_async_df2) arm_block_spec(t, true);
+                            async_df2_armed = false;
                             const Clock::time_point asked_at = Clock::now();
                             d[0] = engine.draft(t, 0, &dp[0]);
                             ask_ms = ms_since(asked_at);
@@ -1041,10 +1232,13 @@ struct Session {
                     } else {
                         for (int32_t from = t; n_d < max_d && req_guesses.wants(n_d); from = d[n_d++]) {
                             if (engine.guesses_at_once()) {
-                                if (n_d == 0) arm_block_spec();
-                            } else if (use_spec_reject && n_d < strata::kernels::kSpecMaxSlots) { // SHALE_V082_TP2_MAX_SPEED (W=16 all 15 slots!)
+                                if (n_d == 0) {
+                                    if (!have_async_df2) arm_block_spec(t, true);
+                                    async_df2_armed = false;
+                                }
+                            } else if (use_spec_reject) {
                                 strata::kernels::DraftSpecParams dsp{};
-                                dsp.temperature = s.temperature * spec_alpha;
+                                dsp.temperature = (s.temperature > 0.0f) ? (s.temperature * spec_alpha) : 0.0f; /* SHALE_Q38_WAVE25B_FIX_ALPHA */
                                 dsp.top_p = s.top_p;
                                 dsp.min_p = s.min_p;
                                 dsp.top_k = s.top_k;
@@ -1079,33 +1273,148 @@ struct Session {
                 }
                 w[0] = t;
                 if (!use.lookup) std::copy(d, d + use.t - 1, w + 1);
+                /* SHALE_Q38_WAVE69C_TREE_VERIFY: adaptive lossless 1-ply fanout tree at pos+1 for high-entropy T>0 rounds */
+                static const bool tree_on_env = [] {
+                    const char* v = std::getenv("STRATA_DF2_TREE");
+                    return v && v[0] != '\0' && std::atoi(v) != 0;
+                }();
+                static const float tree_p_thr_env = [] {
+                    const char* v = std::getenv("STRATA_DF2_TREE_P");
+                    if (v && v[0] != '\0') { const float x = std::strtof(v, nullptr); if (x > 0.0f && x <= 1.0f) return x; }
+                    return 0.60f;
+                }();
+                static const float tree_min_alt_p_env = [] {
+                    const char* v = std::getenv("STRATA_DF2_TREE_MIN_ALT_P");
+                    if (v && v[0] != '\0') { const float x = std::strtof(v, nullptr); if (x >= 0.0f && x <= 1.0f) return x; }
+                    return 0.12f;
+                }();
+                static const int tree_max_alt_env = [] {
+                    const char* v = std::getenv("STRATA_DF2_TREE_MAX_ALT");
+                    if (v && v[0] != '\0') return std::max(1, std::min(3, std::atoi(v)));
+                    return 2;
+                }();
+                static const int tree_swap_env = [] {
+                    const char* v = std::getenv("STRATA_DF2_TREE_SWAP");
+                    return (v && v[0] != '\0') ? std::atoi(v) : 1;
+                }();
+                bool tree_on = tree_on_env;
+                float tree_p_thr = tree_p_thr_env;
+                float tree_min_alt_p = tree_min_alt_p_env;
+                int tree_max_alt = tree_max_alt_env;
+                int tree_swap = tree_swap_env;
+                if (const char* tf = std::getenv("STRATA_SPEC_TUNE_FILE"); tf && tf[0] != '\0') {
+                    if (FILE* fp = std::fopen(tf, "r")) {
+                        char line[128];
+                        while (std::fgets(line, sizeof(line), fp)) {
+                            int iv = 0; float fv = 0.0f;
+                            if (std::sscanf(line, "tree_on=%d", &iv) == 1) tree_on = (iv != 0);
+                            else if (std::sscanf(line, "tree_p=%f", &fv) == 1 && fv > 0.0f && fv <= 1.0f) tree_p_thr = fv;
+                            else if (std::sscanf(line, "tree_min_alt=%f", &fv) == 1 && fv >= 0.0f && fv <= 1.0f) tree_min_alt_p = fv;
+                            else if (std::sscanf(line, "tree_max_alt=%d", &iv) == 1) tree_max_alt = std::max(1, std::min(3, iv));
+                            else if (std::sscanf(line, "tree_swap=%d", &iv) == 1) tree_swap = iv;
+                        }
+                        std::fclose(fp);
+                    }
+                }
+                int tree_fs = 0;
+                int eff_t = use.t;
+                if (tree_on && !card_picks && s.temperature > 0.0f && use_spec_reject && ask && !use.lookup &&
+                    use.t >= 2 && engine.guesses_at_once() && engine.tree_verify_supported() &&
+                    engine.pos() + most <= engine.max_context()) {
+                    int32_t alt_toks[3] = {};
+                    float alt_probs[3] = {};
+                    float chosen_p = 1.0f;
+                    const int raw_alt = engine.block_alt_tokens(alt_toks, alt_probs, &chosen_p, 3);
+                    int k_alt = 0;
+                    int32_t filt_toks[3] = {};
+                    for (int a = 0; a < raw_alt && k_alt < tree_max_alt; ++a) {
+                        if (alt_probs[a] >= tree_min_alt_p && alt_toks[a] != w[1]) filt_toks[k_alt++] = alt_toks[a];
+                    }
+                    if (chosen_p < tree_p_thr && k_alt >= 1) {
+                        if (tree_swap > 0 && use.t >= 4) {
+                            // Zero-extra-token swap: replace low-prob chain tail with strong pos+1 runner(s)-up
+                            k_alt = std::min(k_alt, use.t - 2);
+                            tree_fs = use.t - k_alt;
+                            for (int a = 0; a < k_alt; ++a) w[tree_fs + a] = filt_toks[a];
+                            eff_t = use.t;
+                        } else {
+                            // Expand by at most 1 token when chain is short (use.t == 2 or 3)
+                            const int cap_k = (tree_swap > 0) ? 1 : k_alt;
+                            k_alt = std::min(k_alt, cap_k);
+                            const int max_fs = std::max(2, most - k_alt);
+                            tree_fs = std::min(use.t, max_fs);
+                            if (tree_fs + k_alt <= most) {
+                                for (int a = 0; a < k_alt; ++a) w[tree_fs + a] = filt_toks[a];
+                                eff_t = tree_fs + k_alt;
+                            } else {
+                                tree_fs = 0;
+                            }
+                        }
+                    }
+                }
+                engine.set_tree_fanout(tree_fs);
                 if (card_picks) {
                     engine.eval_picks();
                     if (use_df2 && engine.can_fuse_draft() && !use.lookup && k == 0 &&
-                        engine.pos() + use.t + engine.draft_block_cap() <= engine.max_context() &&
-                        r.produced + use.t < max_new)
+                        engine.pos() + eff_t + engine.draft_block_cap() <= engine.max_context() &&
+                        r.produced + eff_t < max_new)
                         engine.fuse_draft_next();
                 } else {
-                    const int spec_slots = (use_spec_reject && ask && !use.lookup) ? std::min(n_d, use.t - 1) : 0;
-                    (void) arm_gpu_sample(use.t, spec_slots, w);
+                    const int chain_d = (tree_fs > 0) ? (tree_fs - 1) : std::min(n_d, eff_t - 1);
+                    const int spec_slots = (use_spec_reject && ask && !use.lookup) ? chain_d : 0;
+                    (void) arm_gpu_sample(eff_t, spec_slots, w, tree_fs);
                 }
-                engine.window(w, use.t);
+                engine.window(w, eff_t);
                 // logits_of(i) is what follows w[i].  A guess that is what was picked has been through the model
                 // already; the token an answer ends with is shown and never fed, as without guesses.
                 int right = 0;
                 bool more = true;
+                int tree_hit_leaf = -1;
+                const int chain_lim = (tree_fs > 0) ? (tree_fs - 1) : (eff_t - 1);
                 t = card_picks ? engine.picked(0)
                                : (engine.has_sampled(0) ? engine.sampled(0)
                                                         : pick(engine.logits_of(0), engine.sampled_penalized()));
-                while (right < use.t - 1 && t == w[right + 1] && (more = show(t))) {
-                    ++right;
-                    t = card_picks ? engine.picked(right)
-                                   : (engine.has_sampled(right) ? engine.sampled(right)
-                                                                : pick(engine.logits_of(right), engine.sampled_penalized()));
+                if (tree_fs > 0 && t != w[1]) {
+                    for (int b = tree_fs; b < eff_t; ++b) {
+                        if (t == w[b]) { tree_hit_leaf = b; break; }
+                    }
                 }
-                engine.keep(right + 1);
-                kept.read(w, right + 1);
-                r.guessed += use.t - 1;
+                if (tree_hit_leaf >= 0) {
+                    more = show(t);
+                    right = 1;
+                    if (more) {
+                        t = engine.has_sampled(tree_hit_leaf)
+                                ? engine.sampled(tree_hit_leaf)
+                                : pick(engine.logits_of(tree_hit_leaf), engine.sampled_penalized());
+                    }
+                    engine.keep_tree_branch(tree_hit_leaf, w[tree_hit_leaf]);
+                } else {
+                    while (right < chain_lim && t == w[right + 1] && (more = show(t))) {
+                        ++right;
+                        t = card_picks ? engine.picked(right)
+                                       : (engine.has_sampled(right) ? engine.sampled(right)
+                                                                    : pick(engine.logits_of(right), engine.sampled_penalized()));
+                    }
+                    engine.keep(right + 1);
+                }
+                /* SHALE_Q38_WAVE29A_GREENCTX_ASYNC: fire DFlash2 async right after keep() so it overlaps host bookkeeping, show(t), and GreenCtx GDN replay! */
+                if (more && async_df2_on && use_df2 && df2_loaded && engine.has_dflash2() &&
+                    engine.guesses_at_once() && !engine.fused_draft_ready() &&
+                    engine.pos() + most <= engine.max_context() && r.produced + 1 < max_new) {
+                    arm_block_spec(t, false);
+                    if (engine.prefetch_draft_async(t)) {
+                        async_df2_armed = true;
+                        async_df2_anchor = t;
+                        async_df2_pos = engine.pos();
+                    }
+                }
+                if (tree_hit_leaf >= 0) {
+                    int32_t pair_toks[2] = {w[0], w[tree_hit_leaf]};
+                    kept.read(pair_toks, 2);
+                } else {
+                    kept.read(w, right + 1);
+                }
+                r.guessed += eff_t - 1;
                 r.guessed_right += right + (more ? 0 : 1);
                 if (ask && !use.lookup && use_df2 && df2_loaded) {   // a round the DFlash2 block drafted: its accepted drafts
                     df2_acc += right;
@@ -1133,6 +1442,10 @@ struct Session {
                     prefetched_anchor = t;
                     prefetched_pos = engine.pos();
                 }
+            }
+            if (async_df2_armed) {
+                engine.cancel_async_draft();
+                async_df2_armed = false;
             }
         }
         r.decode_ms = ms_since(t0);
@@ -1588,13 +1901,18 @@ int serve(Session& ss) {
     }
     if (!ss.pin_dir.empty()) load_pin_dir(ss);
     engine.trim();
+    int inproc_vision_on = 0;
+#if defined(STRATA_POLY_INPROC_VISION)
+    inproc_vision_on = (ss.vision && ss.vision->loaded) ? 1 : 0;
+#endif
     std::printf("INFO context=%d expert_slots=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
-                "batch_slots=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 pinned_tokens=%lld pinned_slots=%zu engine=" STRATA_VERSION "\n",
+                "batch_slots=%d co_read=%d sessions=1 vision_shm=1 inproc_vision=%d bin_tok=1 pinned_tokens=%lld pinned_slots=%zu engine=" STRATA_VERSION "\n",
                 engine.max_context(), engine.cached_experts(), (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 engine.reserve_mib(), (long long) engine.vram_free_mib(), (int) slots.size(),
-                !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count());
+                !slots.empty() && engine.co_reads() ? 1 : 0, inproc_vision_on,
+                (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count());
     std::printf("READY %d stop\n", engine.max_context());
     std::fflush(stdout);
     // READY goes to the server alone: without this line the log of an engine that waits for its first request ends
@@ -1921,6 +2239,188 @@ int serve(Session& ss) {
             std::fflush(stdout);
             continue;
         }
+#if defined(STRATA_POLY_INPROC_VISION)
+        // Route C in-process GPU vision commands: VINSHM / VREL / VENC / VENCS
+        if (line.rfind("VREL ", 0) == 0) {
+            if (ss.vision) ss.vision->held_handles.erase(line.substr(5));
+            continue;
+        }
+        if (line.rfind("VINSHM ", 0) == 0) {
+            if (!ss.vision || !ss.vision->loaded) {
+                std::printf("VERR in-process vision is not loaded\n");
+                std::fflush(stdout);
+                continue;
+            }
+            const std::string rest = line.substr(7);
+            const size_t sp = rest.rfind(' ');
+            if (sp == std::string::npos || sp == 0) {
+                std::printf("VERR expected: VINSHM <name> <bytes>\n");
+                std::fflush(stdout);
+                continue;
+            }
+            const std::string name = rest.substr(0, sp);
+            const std::string bstr = rest.substr(sp + 1);
+            char* end = nullptr;
+            const unsigned long long v = std::strtoull(bstr.c_str(), &end, 10);
+            if (name.empty() || end == bstr.c_str() || *end != '\0' || v == 0 || v > (1ULL << 31)) {
+                std::printf("VERR bad VINSHM arguments\n");
+                std::fflush(stdout);
+                continue;
+            }
+            std::string verr;
+            if (!ss.vision->in_shm.create(name, (size_t) v, true, verr)) {
+                std::printf("VERR %s\n", verr.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            std::printf("VOK %zu\n", (size_t) v);
+            std::fflush(stdout);
+            continue;
+        }
+        if (line.rfind("VENC ", 0) == 0 || line.rfind("VENCS ", 0) == 0) {
+            const bool is_encs = (line[4] == 'S');
+            if (!ss.vision || !ss.vision->loaded) {
+                std::printf("VERR in-process vision is not loaded\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if (writing()) {
+                std::printf("VERR cannot encode image while batch slots are writing\n");
+                std::fflush(stdout);
+                continue;
+            }
+            const std::string rest = line.substr(is_encs ? 6 : 5);
+            const size_t sp = rest.rfind(' ');
+            if (sp == std::string::npos || sp == 0) {
+                std::printf("VERR expected: VENC <img_path> <out_path> or VENCS <in_spec> <out_spec>\n");
+                std::fflush(stdout);
+                continue;
+            }
+            const std::string img_spec = rest.substr(0, sp);
+            const std::string out_spec = rest.substr(sp + 1);
+            const auto t0 = Clock::now();
+            auto& V = *ss.vision;
+            std::string verr;
+            strata_vit::ImageU8 src;
+            bool decoded = false;
+            if (is_encs && img_spec.rfind("shm:", 0) == 0) {
+                const std::string body = img_spec.substr(4);
+                const size_t col = body.rfind(':');
+                if (col == std::string::npos || col == 0) {
+                    std::printf("VERR bad input shm spec %s\n", img_spec.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                const std::string in_name = body.substr(0, col);
+                const std::string bstr = body.substr(col + 1);
+                char* end = nullptr;
+                const unsigned long long nbytes = std::strtoull(bstr.c_str(), &end, 10);
+                if (end == bstr.c_str() || *end != '\0' || nbytes == 0 || nbytes > (1ULL << 31)) {
+                    std::printf("VERR bad input shm bytes\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (V.in_shm.ptr && V.in_shm.name == in_name) {
+                    if ((size_t) nbytes > V.in_shm.size) {
+                        std::printf("VERR input shm too small\n");
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    decoded = strata_vit::image_decode((const uint8_t*) V.in_shm.ptr, (size_t) nbytes, src, verr);
+                } else {
+                    strata::vision_shm::ShmView tmp_view;
+                    if (!strata::vision_shm::ShmView::open(in_name, (size_t) nbytes, tmp_view, verr)) {
+                        std::printf("VERR %s\n", verr.c_str());
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    decoded = strata_vit::image_decode((const uint8_t*) tmp_view.ptr, (size_t) nbytes, src, verr);
+                }
+            } else {
+                decoded = strata_vit::image_load_file(img_spec, src, verr);
+            }
+            if (!decoded) {
+                std::printf("VERR cannot decode image (%s)\n", verr.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            strata_vit::PreparedImage prep;
+            if (!strata_vit::prepare_image(src, V.geo, V.min_tokens, V.max_tokens, prep, verr)) {
+                std::printf("VERR cannot preprocess image (%s)\n", verr.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            const int n_expect = (prep.w / V.geo.align()) * (prep.h / V.geo.align());
+            if (V.max_tokens > 0 && n_expect > V.max_tokens + V.max_tokens / 8) {
+                std::printf("VERR image became %d tokens, over vision_max_tokens=%d\n", n_expect, V.max_tokens);
+                std::fflush(stdout);
+                continue;
+            }
+            std::vector<float> rows;
+            int nx = 0, ny = 0;
+            bool ok_enc = false;
+            try {
+                const Engine::VisionArena arena = engine.acquire_vision_arena();
+                struct ArenaGuard {
+                    Engine& e;
+                    const Engine::VisionArena& a;
+                    bool keep_mapped = false;
+                    ~ArenaGuard() { e.release_vision_arena(a, keep_mapped); }
+                } ag{engine, arena};
+                ok_enc = V.gpu.encode_with_arena(prep, arena.base, arena.bytes, arena.blas, rows, nx, ny, verr);
+                ag.keep_mapped = ok_enc;
+            } catch (const std::exception& e) {
+                verr = e.what();
+                ok_enc = false;
+            }
+            if (!ok_enc) {
+                std::printf("VERR vision encode failed (%s)\n", verr.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            const int n = nx * ny;
+            const size_t total_bytes = 20 + sizeof(float) * (size_t) V.geo.out_dim * (size_t) n;
+            const bool out_is_shm = is_encs && out_spec.rfind("shm:", 0) == 0;
+            const std::string out_target = out_is_shm ? out_spec.substr(4) : out_spec;
+            if (out_is_shm) {
+                strata::vision_shm::ShmRegion reg;
+                if (!reg.create(out_target, total_bytes, false, verr)) {
+                    std::printf("VERR %s\n", verr.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                const int32_t hdr[5] = {0x31455653, n, nx, ny, V.geo.out_dim};
+                uint8_t* dst = (uint8_t*) reg.ptr;
+                std::memcpy(dst, hdr, sizeof hdr);
+                std::memcpy(dst + sizeof hdr, rows.data(), total_bytes - sizeof hdr);
+                reg.unmap_view();
+#if defined(_WIN32)
+                V.held_handles[out_target] = std::move(reg);
+#endif
+            } else {
+                FILE* f = std::fopen(out_target.c_str(), "wb");
+                if (!f) {
+                    std::printf("VERR cannot write %s\n", out_target.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                const int32_t hdr[5] = {0x31455653, n, nx, ny, V.geo.out_dim};
+                const bool ok_w = std::fwrite(hdr, sizeof hdr, 1, f) == 1 &&
+                                  std::fwrite(rows.data(), sizeof(float) * (size_t) V.geo.out_dim, (size_t) n, f) == (size_t) n;
+                std::fclose(f);
+                if (!ok_w) {
+                    std::printf("VERR short write to %s\n", out_target.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+            }
+            const double ms = ms_since(t0);
+            if (is_encs) std::printf("VOK %d %d %d %.0f %zu\n", n, nx, ny, ms, total_bytes);
+            else std::printf("VOK %d %d %d %.0f\n", n, nx, ny, ms);
+            std::fflush(stdout);
+            continue;
+        }
+#endif
         // A refusal is in the session protocol's own words: a bare ERR is a reply out of step there, and the server
         // ended this engine for it (issue 114).
         if (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
@@ -2252,6 +2752,47 @@ int serve(Session& ss) {
         // the cache's share of the experts looked up while answering: a prompt batch's go through VRAM either way
         const long long hits = now.gpu_experts - before.gpu_experts;
         const long long misses = now.cpu_experts - before.cpu_experts;
+        static const bool moe_trace = [] {
+            const char* v = std::getenv("STRATA_MOE_TRACE");
+            return v && v[0] != '\0' && std::atoi(v) != 0;
+        }();
+        if (moe_trace) {
+            const double d_cpu_ms = now.cpu_ms - before.cpu_ms;
+            const double d_rw_ms = now.route_wait_ms - before.route_wait_ms;
+            const double d_dw_ms = now.defer_wait_ms - before.defer_wait_ms;
+            const double hit_pct = (hits + misses > 0) ? (100.0 * (double) hits / (double) (hits + misses)) : 0.0;
+            /* SHALE_Q38_WAVE65_DUALPIPE_STEAL: expose imm_steal jobs/slots in moe_trace */
+            const long long d_steal_e = now.imm_steal_experts - before.imm_steal_experts;
+            const long long d_steal_s = now.imm_steal_slots - before.imm_steal_slots;
+            std::fprintf(stderr, "strata moe_trace: vram_hit=%.1f%% (gpu=%lld cpu=%lld imm_steal=%lld/%lld) cpu_ms=%.1fms (%.2fms/tok) defer_wait=%.1fms route_wait=%.1fms dec_ms=%.1fms warm_swaps=%lld\n",
+                         hit_pct, hits, misses, d_steal_e, d_steal_s, d_cpu_ms, d_cpu_ms / (double) std::max<long long>(r.produced, 1),
+                         d_dw_ms, d_rw_ms, r.decode_ms, (long long) engine.warm_swaps_done());
+            const long long d_tr = now.tree_rounds - before.tree_rounds;
+            const long long d_th = now.tree_hits - before.tree_hits;
+            if (d_tr > 0) {
+                std::fprintf(stderr, "strata tree_trace: rounds=%lld hits=%lld (%.1f%%)\n",
+                             d_tr, d_th, 100.0 * (double) d_th / (double) d_tr);
+            }
+            static const bool w68_prof_log = [] {
+                const char* v = std::getenv("STRATA_W68_PROF");
+                return v && v[0] != '\0' && std::atoi(v) != 0;
+            }();
+            if (w68_prof_log) {
+                const long long rds = std::max<long long>(1, now.prof_rounds - before.prof_rounds);
+                const double avg_t = (double) (now.prof_sum_n - before.prof_sum_n) / (double) rds;
+                const double d_up = now.prof_up_ms - before.prof_up_ms;
+                const double d_pr = now.prof_prep_ms - before.prof_prep_ms;
+                const double d_ln = now.prof_launch_ms - before.prof_launch_ms;
+                const double d_im = now.prof_imm_ms - before.prof_imm_ms;
+                const double d_tl = now.prof_tail_ms - before.prof_tail_ms;
+                const long long d_in = now.prof_imm_n - before.prof_imm_n;
+                const double sum_l = d_up + d_rw_ms + d_pr + d_ln + d_im + d_dw_ms + d_tl;
+                const double other = r.decode_ms - sum_l;
+                std::fprintf(stderr, "strata w68_prof: rds=%lld avg_t=%.2f | ms/rd: tot=%.2f up=%.2f rw=%.2f prep=%.2f lnch=%.2f imm=%.2f(n=%.1f) dw=%.2f tail=%.2f other=%.2f\n",
+                             rds, avg_t, r.decode_ms / rds, d_up / rds, d_rw_ms / rds, d_pr / rds,
+                             d_ln / rds, d_im / rds, (double) d_in / rds, d_dw_ms / rds, d_tl / rds, other / rds);
+            }
+        }
         std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld 0 0 0.0 %lld 0\n", (long long) r.produced, n,
                     r.prompt_ms, r.decode_ms, r.finish, (long long) r.guessed_right, (long long) r.guessed,
                     (long long) r.resume, hits, hits + misses, (long long) r.read);
@@ -2526,8 +3067,7 @@ void usage() {
                  "                         which is then the margin left outside), keep it for the whole run and move\n"
                  "                         it between the expert cache and the attention caches as the context grows\n"
                  "                         and shrinks, in 2 MiB pieces; nothing is given back to the card (needs VMM)\n"
-                 // SHALE_V08_TP2_PHASE1B
-                 "  --tp N                 Shale v0.8 tensor parallelism (1=single GPU, 2=2x NVLink TP=2 Qwen4)\n"
+                 "  --tp N                 tensor parallel degree across NVLink GPUs (1 or 2; default 1)\n"
                  "  --layer-split S        the model's layers across the CUDA devices this process sees, in their\n"
                  "                         order: S is auto (by each card's free VRAM) or the first layer of each\n"
                  "                         later card, as 20 or 20,30 (default: the first card alone)\n"
@@ -2596,6 +3136,7 @@ void usage() {
                  "                         into --cold-lut / pool; else pins into pinned memory or locked file pages\n"
                  "  --cold-lut             repack RAM-resident cold experts into T-MAC bit-plane LUT format at load\n"
                  "  --cold-q2-lut          quantize and repack RAM-resident cold experts into 2-bit T-MAC LUT format\n"
+                 "  --cold-q3-lut          quantize and repack RAM-resident cold experts into 3-bit T-MAC LUT format\n" /* SHALE_Q38_WAVE68A_Q3LUT_HOTCAP */
                  "  --prompt-batch N       prompt tokens read at a time (default 1024); about 1.4 MiB of VRAM each\n"
                  "  --stage-mib N          VRAM the experts outside the cache pass through in a prompt batch (default\n"
                  "                         128 on an NVIDIA card where a longer read widens it, else 2048; never more\n"
@@ -2742,7 +3283,8 @@ int main(int argc, char** argv) {
     long long max_new = 32;
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
     bool stagger = false;   // --check-stagger
-    std::string images, pinned, pin_dir;
+    std::string images, pinned, pin_dir, vision_mmproj;
+    int vision_max_tokens = 1024, vision_min_tokens = 0;
     std::vector<int32_t> ids, eos, follow;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -2781,6 +3323,7 @@ int main(int argc, char** argv) {
         else if (a == "--lock-experts") o.lock_experts = true;
         else if (a == "--cold-lut") o.cold_lut = true;
         else if (a == "--cold-q2-lut") o.cold_q2_lut = true;
+        else if (a == "--cold-q3-lut") o.cold_q3_lut = true; /* SHALE_Q38_WAVE68A_Q3LUT_HOTCAP */
         else if (a == "--no-graphs") o.graphs = false;
         else if (a == "--kv-whole") o.kv_grow = false;
         else if (a == "--kv-resident") o.kv_resident = std::atoi(val());
@@ -2887,6 +3430,9 @@ int main(int argc, char** argv) {
         else if (a == "--dump-layers") o.dump = true;
         else if (a == "--images") images = val();
         else if (a == "--image-pad") image_pad = std::atoi(val());
+        else if (a == "--vision-mmproj") vision_mmproj = val();
+        else if (a == "--vision-max-tokens") vision_max_tokens = std::atoi(val());
+        else if (a == "--vision-min-tokens") vision_min_tokens = std::atoi(val());
         else if (a == "--top-probs") top_probs = std::atoi(val());
         else if (a == "--max-new") max_new = std::atoll(val());
         else if (a == "--temperature") s.temperature = std::strtof(val(), nullptr);
@@ -2971,7 +3517,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr,
                          "strata-poly: cold T-MAC LUT (%s, %s): repacked %d cold experts in %.2f s "
                          "(%.2f GiB -> %.2f GiB, %.1f%% RAM saved)\n",
-                         engine.cold_lut_q2() ? "q2" : "native",
+                         engine.cold_lut_q3() ? "q3" : (engine.cold_lut_q2() ? "q2" : "native"), /* SHALE_Q38_WAVE68A_Q3LUT_HOTCAP */
                          strata::quant::tmac_isa_name(strata::quant::tmac_best_isa()), engine.cold_lut_experts(),
                          engine.cold_lut_repack_s(), engine.cold_lut_orig_gib(), engine.cold_lut_gib(), saved_pct);
         }
@@ -3033,6 +3579,32 @@ int main(int argc, char** argv) {
         engine.set_host_min_free_bytes(ss.ram_policy ? ss.ram_policy->soft_floor_bytes() : 0);
         ss.pinned = pinned;
         ss.pin_dir = pin_dir;
+#if defined(STRATA_POLY_INPROC_VISION)
+        if (!vision_mmproj.empty()) {
+            auto iv = std::make_unique<Session::InprocVision>();
+            iv->max_tokens = vision_max_tokens;
+            iv->min_tokens = vision_min_tokens;
+            std::string verr;
+            const Clock::time_point vt0 = Clock::now();
+            if (!iv->gg.open(vision_mmproj, verr) ||
+                !strata_vit::vit_geometry_from_gguf(iv->gg, iv->geo, verr) ||
+                !iv->gpu.load_streamed(iv->gg, iv->geo, engine.device_id(), verr)) {
+                std::fprintf(stderr, "strata-poly: --vision-mmproj %s failed (%s); in-process vision disabled\n",
+                             vision_mmproj.c_str(), verr.c_str());
+            } else {
+                iv->loaded = true;
+                std::fprintf(stderr,
+                             "strata-poly: in-process streamed GPU vision loaded (%s, %d layers, width %d, out %d) in %.0f ms: "
+                             "%.1f MiB pinned host RAM, 0.0 MiB extra resident VRAM (max_tokens=%d)\n",
+                             iv->geo.projector.c_str(), iv->geo.layers, iv->geo.width, iv->geo.out_dim,
+                             ms_since(vt0), (double) iv->gpu.host_bytes() / 1048576.0, iv->max_tokens);
+                ss.vision = std::move(iv);
+            }
+        }
+#else
+        if (!vision_mmproj.empty())
+            std::fprintf(stderr, "strata-poly: --vision-mmproj ignored (built without STRATA_POLY_INPROC_VISION)\n");
+#endif
         int rc = 0;
         if (want_serve) {
             rc = serve(ss);

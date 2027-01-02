@@ -787,6 +787,29 @@ void Tp2Runtime::init(int dev0, int dev1, int max_dec_tokens, int max_pf_tokens,
     devs[1] = dev1;
     if (const char* e = std::getenv("STRATA_TP2_AR_F32"); e && e[0] != '\0' && std::atoi(e) != 0)
         wire_f32_exact = true;
+    if (const char* e = std::getenv("STRATA_TP2_PF_AR_F32"); e && e[0] != '\0' && std::atoi(e) != 0)
+        pf_ar_f32 = true;
+    pf_relay_pct = 0;
+    if (const char* e = std::getenv("STRATA_TP2_PF_RELAY_PCT"); e && e[0] != '\0') {
+        int v = std::atoi(e);
+        if (v < 0) v = 0;
+        if (v > 100) v = 100;
+        pf_relay_pct = v;
+    }
+    pf_hres_relay_pct = 0;
+    if (const char* e = std::getenv("STRATA_TP2_PF_HRES_RELAY_PCT"); e && e[0] != '\0') {
+        int v = std::atoi(e);
+        if (v < 0) v = 0;
+        if (v > 100) v = 100;
+        pf_hres_relay_pct = v;
+    }
+    pf_hres_d2h_relay_pct = 0;
+    if (const char* e = std::getenv("STRATA_TP2_PF_HRES_D2H_RELAY_PCT"); e && e[0] != '\0') {
+        int v = std::atoi(e);
+        if (v < 0) v = 0;
+        if (v > 100) v = 100;
+        pf_hres_d2h_relay_pct = v;
+    }
 
     int c01 = 0, c10 = 0;
     ck(cudaDeviceCanAccessPeer(&c01, dev0, dev1), "canAccessPeer 0->1");
@@ -839,6 +862,77 @@ void Tp2Runtime::init(int dev0, int dev1, int max_dec_tokens, int max_pf_tokens,
     }
     ck(cudaHostAlloc(&h_tag_pinned, sizeof(uint32_t), cudaHostAllocPortable), "h_tag_pinned");
     *h_tag_pinned = 0;
+    if (pf_relay_pct > 0) {
+        ck(cudaSetDevice(devs[0]), "relay init dev0");
+        int lo_p = 0, hi_p = 0;
+        (void) cudaDeviceGetStreamPriorityRange(&lo_p, &hi_p);
+        ck(cudaMalloc(&relay_buf[0], kRelayChunkBytes), "relay_buf[0]");
+        ck(cudaMalloc(&relay_buf[1], kRelayChunkBytes), "relay_buf[1]");
+        ck(cudaStreamCreateWithPriority(&relay_h2d_st, cudaStreamNonBlocking, lo_p), "relay_h2d_st");
+        ck(cudaStreamCreateWithPriority(&relay_p2p_st, cudaStreamNonBlocking, lo_p), "relay_p2p_st");
+        ck(cudaEventCreateWithFlags(&relay_h2d_done[0], cudaEventDisableTiming), "relay_h2d_done[0]");
+        ck(cudaEventCreateWithFlags(&relay_h2d_done[1], cudaEventDisableTiming), "relay_h2d_done[1]");
+        ck(cudaEventCreateWithFlags(&relay_p2p_done[0], cudaEventDisableTiming), "relay_p2p_done[0]");
+        ck(cudaEventCreateWithFlags(&relay_p2p_done[1], cudaEventDisableTiming), "relay_p2p_done[1]");
+        ck(cudaEventCreateWithFlags(&relay_r0_done, cudaEventDisableTiming), "relay_r0_done");
+        ck(cudaSetDevice(devs[1]), "relay init dev1");
+        ck(cudaEventCreateWithFlags(&relay_r1_start, cudaEventDisableTiming), "relay_r1_start");
+        std::fprintf(stderr, "strata-poly: [tp2] P2 NVLink Proxy Relay ready (dev0=%d -> dev1=%d, pct=%d%%, buf=2x%zu MiB)\n",
+                     devs[0], devs[1], pf_relay_pct, kRelayChunkBytes >> 20);
+    }
+    if (pf_hres_relay_pct > 0) {
+        ck(cudaSetDevice(devs[0]), "hres relay init dev0");
+        int lo_p = 0, hi_p = 0;
+        (void) cudaDeviceGetStreamPriorityRange(&lo_p, &hi_p);
+        ck(cudaMalloc(&hres_relay_buf[0], kRelayChunkBytes), "hres_relay_buf[0]");
+        ck(cudaMalloc(&hres_relay_buf[1], kRelayChunkBytes), "hres_relay_buf[1]");
+        ck(cudaStreamCreateWithPriority(&hres_h2d_st, cudaStreamNonBlocking, lo_p), "hres_h2d_st");
+        ck(cudaStreamCreateWithPriority(&hres_p2p_st, cudaStreamNonBlocking, lo_p), "hres_p2p_st");
+        ck(cudaEventCreateWithFlags(&hres_h2d_done[0], cudaEventDisableTiming), "hres_h2d_done[0]");
+        ck(cudaEventCreateWithFlags(&hres_h2d_done[1], cudaEventDisableTiming), "hres_h2d_done[1]");
+        ck(cudaEventCreateWithFlags(&hres_p2p_done[0], cudaEventDisableTiming), "hres_p2p_done[0]");
+        ck(cudaEventCreateWithFlags(&hres_p2p_done[1], cudaEventDisableTiming), "hres_p2p_done[1]");
+        ck(cudaEventCreateWithFlags(&hres_r0_done[0], cudaEventDisableTiming), "hres_r0_done[0]");
+        ck(cudaEventCreateWithFlags(&hres_r0_done[1], cudaEventDisableTiming), "hres_r0_done[1]");
+        ck(cudaSetDevice(devs[1]), "hres relay init dev1");
+        ck(cudaEventCreateWithFlags(&hres_r1_start[0], cudaEventDisableTiming), "hres_r1_start[0]");
+        ck(cudaEventCreateWithFlags(&hres_r1_start[1], cudaEventDisableTiming), "hres_r1_start[1]");
+        std::fprintf(stderr, "strata-poly: [tp2] P3 HRes H2D NVLink Relay ready (dev0=%d -> dev1=%d, pct=%d%%, buf=2x%zu MiB)\n",
+                     devs[0], devs[1], pf_hres_relay_pct, kRelayChunkBytes >> 20);
+    }
+    if (pf_hres_d2h_relay_pct > 0) {
+        ck(cudaSetDevice(devs[0]), "hres d2h init dev0");
+        int lo_p = 0, hi_p = 0;
+        (void) cudaDeviceGetStreamPriorityRange(&lo_p, &hi_p);
+        ck(cudaMalloc(&hres_d2h_buf[0], kRelayChunkBytes), "hres_d2h_buf[0]");
+        ck(cudaMalloc(&hres_d2h_buf[1], kRelayChunkBytes), "hres_d2h_buf[1]");
+        ck(cudaStreamCreateWithPriority(&hres_d2h_p2p_st, cudaStreamNonBlocking, lo_p), "hres_d2h_p2p_st");
+        ck(cudaStreamCreateWithPriority(&hres_d2h_st, cudaStreamNonBlocking, lo_p), "hres_d2h_st");
+        ck(cudaEventCreateWithFlags(&hres_d2h_p2p_done[0], cudaEventDisableTiming), "hres_d2h_p2p_done[0]");
+        ck(cudaEventCreateWithFlags(&hres_d2h_p2p_done[1], cudaEventDisableTiming), "hres_d2h_p2p_done[1]");
+        ck(cudaEventCreateWithFlags(&hres_d2h_done[0], cudaEventDisableTiming), "hres_d2h_done[0]");
+        ck(cudaEventCreateWithFlags(&hres_d2h_done[1], cudaEventDisableTiming), "hres_d2h_done[1]");
+        ck(cudaEventCreateWithFlags(&hres_d2h_r0_done[0], cudaEventDisableTiming), "hres_d2h_r0_done[0]");
+        ck(cudaEventCreateWithFlags(&hres_d2h_r0_done[1], cudaEventDisableTiming), "hres_d2h_r0_done[1]");
+        ck(cudaSetDevice(devs[1]), "hres d2h init dev1");
+        ck(cudaEventCreateWithFlags(&hres_d2h_r1_start[0], cudaEventDisableTiming), "hres_d2h_r1_start[0]");
+        ck(cudaEventCreateWithFlags(&hres_d2h_r1_start[1], cudaEventDisableTiming), "hres_d2h_r1_start[1]");
+        std::fprintf(stderr, "strata-poly: [tp2] P5 HRes D2H NVLink Relay ready (dev1=%d -> dev0=%d -> Host, pct=%d%%, buf=2x%zu MiB)\n",
+                     devs[1], devs[0], pf_hres_d2h_relay_pct, kRelayChunkBytes >> 20);
+    }
+    if (pf_relay_pct > 0 || pf_hres_relay_pct > 0 || pf_hres_d2h_relay_pct > 0) {
+        ck(cudaSetDevice(devs[0]), "relay warmup dev0");
+        const size_t w_b = 65536u;
+        if (relay_buf[0] && r[1].pf_recv && relay_p2p_st)
+            (void) cudaMemcpyPeerAsync(r[1].pf_recv, devs[1], relay_buf[0], devs[0], w_b, relay_p2p_st);
+        if (hres_relay_buf[0] && r[1].pf_recv && hres_p2p_st)
+            (void) cudaMemcpyPeerAsync(r[1].pf_recv, devs[1], hres_relay_buf[0], devs[0], w_b, hres_p2p_st);
+        if (hres_d2h_buf[0] && r[1].pf_recv && hres_d2h_p2p_st)
+            (void) cudaMemcpyPeerAsync(hres_d2h_buf[0], devs[0], r[1].pf_recv, devs[1], w_b, hres_d2h_p2p_st);
+        cudaDeviceSynchronize();
+        ck(cudaSetDevice(devs[1]), "relay warmup dev1");
+        cudaDeviceSynchronize();
+    }
     cudaSetDevice(saved_dev);
     initialized = true;
 }
@@ -860,6 +954,55 @@ void Tp2Runtime::destroy() {
         if (r[i].pf_ev_ready) { cudaEventDestroy(r[i].pf_ev_ready); r[i].pf_ev_ready = nullptr; }
         if (r[i].pf_ev_done)  { cudaEventDestroy(r[i].pf_ev_done);  r[i].pf_ev_done = nullptr; }
         r[i] = RankCommBuf{};
+    }
+    if (relay_buf[0] || relay_buf[1] || relay_h2d_st || relay_p2p_st) {
+        cudaSetDevice(devs[0]);
+        if (relay_buf[0]) { cudaFree(relay_buf[0]); relay_buf[0] = nullptr; }
+        if (relay_buf[1]) { cudaFree(relay_buf[1]); relay_buf[1] = nullptr; }
+        if (relay_h2d_st) { cudaStreamDestroy(relay_h2d_st); relay_h2d_st = nullptr; }
+        if (relay_p2p_st) { cudaStreamDestroy(relay_p2p_st); relay_p2p_st = nullptr; }
+        for (int b = 0; b < 2; ++b) {
+            if (relay_h2d_done[b]) { cudaEventDestroy(relay_h2d_done[b]); relay_h2d_done[b] = nullptr; }
+            if (relay_p2p_done[b]) { cudaEventDestroy(relay_p2p_done[b]); relay_p2p_done[b] = nullptr; }
+        }
+        if (relay_r0_done) { cudaEventDestroy(relay_r0_done); relay_r0_done = nullptr; }
+    }
+    if (relay_r1_start) {
+        cudaSetDevice(devs[1]);
+        cudaEventDestroy(relay_r1_start);
+        relay_r1_start = nullptr;
+    }
+    if (hres_relay_buf[0] || hres_relay_buf[1] || hres_h2d_st || hres_p2p_st) {
+        cudaSetDevice(devs[0]);
+        if (hres_relay_buf[0]) { cudaFree(hres_relay_buf[0]); hres_relay_buf[0] = nullptr; }
+        if (hres_relay_buf[1]) { cudaFree(hres_relay_buf[1]); hres_relay_buf[1] = nullptr; }
+        if (hres_h2d_st) { cudaStreamDestroy(hres_h2d_st); hres_h2d_st = nullptr; }
+        if (hres_p2p_st) { cudaStreamDestroy(hres_p2p_st); hres_p2p_st = nullptr; }
+        for (int b = 0; b < 2; ++b) {
+            if (hres_h2d_done[b]) { cudaEventDestroy(hres_h2d_done[b]); hres_h2d_done[b] = nullptr; }
+            if (hres_p2p_done[b]) { cudaEventDestroy(hres_p2p_done[b]); hres_p2p_done[b] = nullptr; }
+        }
+        for (int b = 0; b < 2; ++b) if (hres_r0_done[b]) { cudaEventDestroy(hres_r0_done[b]); hres_r0_done[b] = nullptr; }
+    }
+    if (hres_r1_start[0] || hres_r1_start[1]) {
+        cudaSetDevice(devs[1]);
+        for (int b = 0; b < 2; ++b) if (hres_r1_start[b]) { cudaEventDestroy(hres_r1_start[b]); hres_r1_start[b] = nullptr; }
+    }
+    if (hres_d2h_buf[0] || hres_d2h_buf[1] || hres_d2h_p2p_st || hres_d2h_st) {
+        cudaSetDevice(devs[0]);
+        if (hres_d2h_buf[0]) { cudaFree(hres_d2h_buf[0]); hres_d2h_buf[0] = nullptr; }
+        if (hres_d2h_buf[1]) { cudaFree(hres_d2h_buf[1]); hres_d2h_buf[1] = nullptr; }
+        if (hres_d2h_p2p_st) { cudaStreamDestroy(hres_d2h_p2p_st); hres_d2h_p2p_st = nullptr; }
+        if (hres_d2h_st) { cudaStreamDestroy(hres_d2h_st); hres_d2h_st = nullptr; }
+        for (int b = 0; b < 2; ++b) {
+            if (hres_d2h_p2p_done[b]) { cudaEventDestroy(hres_d2h_p2p_done[b]); hres_d2h_p2p_done[b] = nullptr; }
+            if (hres_d2h_done[b]) { cudaEventDestroy(hres_d2h_done[b]); hres_d2h_done[b] = nullptr; }
+            if (hres_d2h_r0_done[b]) { cudaEventDestroy(hres_d2h_r0_done[b]); hres_d2h_r0_done[b] = nullptr; }
+        }
+    }
+    if (hres_d2h_r1_start[0] || hres_d2h_r1_start[1]) {
+        cudaSetDevice(devs[1]);
+        for (int b = 0; b < 2; ++b) if (hres_d2h_r1_start[b]) { cudaEventDestroy(hres_d2h_r1_start[b]); hres_d2h_r1_start[b] = nullptr; }
     }
     if (h_tag_pinned) {
         cudaFreeHost(h_tag_pinned);
@@ -952,7 +1095,7 @@ void Tp2Runtime::allreduce_prefill_f32(int rank, float* x, size_t n_elems, uint3
     const RankCommBuf& rb = r[rank];
     auto* recv = reinterpret_cast<uint4*>(rb.pf_recv);
     auto* peer_recv = reinterpret_cast<uint4*>(rb.peer_pf_recv);
-    if (wire_f32_exact) {
+    if (wire_f32_exact || pf_ar_f32) {
         const size_t n_f4 = n_elems / 4;
         k_tp2_pf_push_u4<<<136, 256, 0, st>>>(
             reinterpret_cast<const uint4*>(x), peer_recv, rb.peer_pf_flag, rb.pf_done_cnt,
@@ -993,14 +1136,25 @@ void Tp2Runtime::prefill_rs_half_f32(int rank, float* buf, int M_rows, int cols,
     const size_t e1 = (size_t)m1 * (size_t)cols;
     float* send_ptr = buf + (rank == 0 ? e0 : 0ull);
     float* own_ptr  = buf + (rank == 0 ? 0ull : e0);
-    const size_t send_u4 = (rank == 0 ? e1 : e0) / 8;
-    const size_t recv_u4 = (rank == 0 ? e0 : e1) / 8;
-    k_tp2_pf_push_f32_pack16<false><<<136, 256, 0, st>>>(
-        reinterpret_cast<float4*>(send_ptr), reinterpret_cast<uint4*>(rb.peer_pf_recv),
-        rb.peer_pf_flag, rb.pf_done_cnt, send_u4, rb.max_pf_u4, seq, rb.err);
-    k_tp2_pf_reduce_f32_wire16<<<136, 256, 0, st>>>(
-        reinterpret_cast<const float4*>(own_ptr), reinterpret_cast<const uint4*>(rb.pf_recv),
-        reinterpret_cast<float4*>(own_ptr), rb.pf_flag, recv_u4, rb.max_pf_u4, seq, rb.err);
+    if (wire_f32_exact || pf_ar_f32) {
+        const size_t send_f4 = (rank == 0 ? e1 : e0) / 4;
+        const size_t recv_f4 = (rank == 0 ? e0 : e1) / 4;
+        k_tp2_pf_push_u4<<<136, 256, 0, st>>>(
+            reinterpret_cast<const uint4*>(send_ptr), reinterpret_cast<uint4*>(rb.peer_pf_recv),
+            rb.peer_pf_flag, rb.pf_done_cnt, send_f4, rb.max_pf_u4, seq);
+        k_tp2_pf_reduce_f32_wire32<<<136, 256, 0, st>>>(
+            reinterpret_cast<const float4*>(own_ptr), reinterpret_cast<const uint4*>(rb.pf_recv),
+            reinterpret_cast<float4*>(own_ptr), rb.pf_flag, recv_f4, rb.max_pf_u4, seq, rb.err);
+    } else {
+        const size_t send_u4 = (rank == 0 ? e1 : e0) / 8;
+        const size_t recv_u4 = (rank == 0 ? e0 : e1) / 8;
+        k_tp2_pf_push_f32_pack16<false><<<136, 256, 0, st>>>(
+            reinterpret_cast<float4*>(send_ptr), reinterpret_cast<uint4*>(rb.peer_pf_recv),
+            rb.peer_pf_flag, rb.pf_done_cnt, send_u4, rb.max_pf_u4, seq, rb.err);
+        k_tp2_pf_reduce_f32_wire16<<<136, 256, 0, st>>>(
+            reinterpret_cast<const float4*>(own_ptr), reinterpret_cast<const uint4*>(rb.pf_recv),
+            reinterpret_cast<float4*>(own_ptr), rb.pf_flag, recv_u4, rb.max_pf_u4, seq, rb.err);
+    }
 }
 
 void Tp2Runtime::prefill_rs_half_f16(int rank, void* buf_half, int M_rows, int cols, uint32_t seq, cudaStream_t st,
@@ -1161,6 +1315,163 @@ void Tp2Runtime::vocab_argmax_likeliest(int rank, const float* logits, int T, vo
     k_tp2_vocab_argmax<<<dim3(32, T), 256, 0, st>>>(logits, sh.vocab_n, sh.vocab_lo, rb.argmax_keys, rb.err);
     k_tp2_vocab_argmax_likeliest_fin<<<1, std::max(32, T), 0, st>>>(
         rb.argmax_keys, T, reinterpret_cast<Tp2LikeliestOut*>(out_likeliest));
+}
+
+
+bool Tp2Runtime::pf_relay_h2d_to_rank1(const void* h_src, void* d1_dst, size_t n_bytes, cudaStream_t r1_stream) const {
+    if (!pf_relay_active() || !h_src || !d1_dst || n_bytes == 0) return false;
+    const size_t relay_b = (pf_relay_pct >= 100)
+        ? n_bytes
+        : (((n_bytes * (size_t) pf_relay_pct) / 100u) & ~size_t(4095u));
+    const size_t direct_b = n_bytes - relay_b;
+    if (relay_b == 0) return false;
+
+    const uint8_t* const src = static_cast<const uint8_t*>(h_src);
+    uint8_t* const dst = static_cast<uint8_t*>(d1_dst);
+
+    // Record r1_stream readiness BEFORE any direct tail H2D so dev0 P2P overlaps concurrently with dev1 x4 direct H2D.
+    ck(cudaEventRecord(relay_r1_start, r1_stream), "relay r1_start");
+    if (direct_b > 0) {
+        ck(cudaMemcpyAsync(dst + relay_b, src + relay_b, direct_b, cudaMemcpyHostToDevice, r1_stream), "relay r1 direct tail");
+    }
+
+    struct DevRestore {
+        int dev;
+        ~DevRestore() { cudaSetDevice(dev); }
+    } restore_dev1{devs[1]};
+
+    ck(cudaSetDevice(devs[0]), "relay setDev0");
+    ck(cudaStreamWaitEvent(relay_p2p_st, relay_r1_start, 0), "relay wait r1_start");
+
+    size_t off = 0;
+    int idx = 0;
+    while (off < relay_b) {
+        const size_t chunk = (relay_b - off < kRelayChunkBytes) ? (relay_b - off) : kRelayChunkBytes;
+        const int b = idx & 1;
+        ck(cudaStreamWaitEvent(relay_h2d_st, relay_p2p_done[b], 0), "relay wait p2p_done");
+        ck(cudaMemcpyAsync(relay_buf[b], src + off, chunk, cudaMemcpyHostToDevice, relay_h2d_st), "relay h2d");
+        ck(cudaEventRecord(relay_h2d_done[b], relay_h2d_st), "relay h2d_done");
+        ck(cudaStreamWaitEvent(relay_p2p_st, relay_h2d_done[b], 0), "relay wait h2d_done");
+        ck(cudaMemcpyPeerAsync(dst + off, devs[1], relay_buf[b], devs[0], chunk, relay_p2p_st), "relay p2p");
+        ck(cudaEventRecord(relay_p2p_done[b], relay_p2p_st), "relay p2p_done");
+        off += chunk;
+        ++idx;
+    }
+    ck(cudaEventRecord(relay_r0_done, relay_p2p_st), "relay r0_done");
+
+    ck(cudaSetDevice(devs[1]), "relay setDev1");
+    ck(cudaStreamWaitEvent(r1_stream, relay_r0_done, 0), "relay wait r0_done");
+    return true;
+}
+
+
+bool Tp2Runtime::pf_hres_relay_h2d_to_rank1(const void* h_src, void* d1_dst, size_t n_bytes, cudaStream_t r1_stream, int slot) const {
+    if (!pf_hres_relay_active() || !h_src || !d1_dst || n_bytes < (size_t(4) << 20)) return false;
+    const int sl = slot & 1;
+    const size_t relay_b = (pf_hres_relay_pct >= 100)
+        ? n_bytes
+        : (((n_bytes * (size_t) pf_hres_relay_pct) / 100u) & ~size_t(4095u));
+    const size_t direct_b = n_bytes - relay_b;
+    if (relay_b == 0) return false;
+
+    const uint8_t* const src = static_cast<const uint8_t*>(h_src);
+    uint8_t* const dst = static_cast<uint8_t*>(d1_dst);
+
+    ck(cudaEventRecord(hres_r1_start[sl], r1_stream), "hres r1_start");
+    if (direct_b > 0) {
+        ck(cudaMemcpyAsync(dst + relay_b, src + relay_b, direct_b, cudaMemcpyHostToDevice, r1_stream), "hres r1 direct tail");
+    }
+
+    struct DevRestore {
+        int dev;
+        ~DevRestore() { cudaSetDevice(dev); }
+    } restore_dev1{devs[1]};
+
+    ck(cudaSetDevice(devs[0]), "hres setDev0");
+    ck(cudaStreamWaitEvent(hres_h2d_st, hres_r1_start[sl], 0), "hres h2d wait r1_start");
+    ck(cudaStreamWaitEvent(hres_p2p_st, hres_r1_start[sl], 0), "hres wait r1_start");
+
+    size_t off = 0;
+    int idx = 0;
+    while (off < relay_b) {
+        const size_t chunk = (relay_b - off < kRelayChunkBytes) ? (relay_b - off) : kRelayChunkBytes;
+        const int b = idx & 1;
+        ck(cudaStreamWaitEvent(hres_h2d_st, hres_p2p_done[b], 0), "hres wait p2p_done");
+        ck(cudaMemcpyAsync(hres_relay_buf[b], src + off, chunk, cudaMemcpyHostToDevice, hres_h2d_st), "hres h2d");
+        ck(cudaEventRecord(hres_h2d_done[b], hres_h2d_st), "hres h2d_done");
+        ck(cudaStreamWaitEvent(hres_p2p_st, hres_h2d_done[b], 0), "hres wait h2d_done");
+        ck(cudaMemcpyPeerAsync(dst + off, devs[1], hres_relay_buf[b], devs[0], chunk, hres_p2p_st), "hres p2p");
+        ck(cudaEventRecord(hres_p2p_done[b], hres_p2p_st), "hres p2p_done");
+        off += chunk;
+        ++idx;
+    }
+    ck(cudaEventRecord(hres_r0_done[sl], hres_p2p_st), "hres r0_done");
+
+    ck(cudaSetDevice(devs[1]), "hres setDev1");
+    ck(cudaStreamWaitEvent(r1_stream, hres_r0_done[sl], 0), "hres wait r0_done");
+    return true;
+}
+
+bool Tp2Runtime::pf_hres_relay_d2h_from_rank1(const void* d1_src, void* h_dst, size_t n_bytes, cudaStream_t r1_stream, int slot) const {
+    if (!pf_hres_d2h_relay_active() || !d1_src || !h_dst || n_bytes < (size_t(4) << 20)) return false;
+    const int sl = slot & 1;
+    const size_t relay_b = (pf_hres_d2h_relay_pct >= 100)
+        ? n_bytes
+        : (((n_bytes * (size_t) pf_hres_d2h_relay_pct) / 100u) & ~size_t(4095u));
+    const size_t direct_b = n_bytes - relay_b;
+    if (relay_b == 0) return false;
+
+    const uint8_t* const src = static_cast<const uint8_t*>(d1_src);
+    uint8_t* const dst = static_cast<uint8_t*>(h_dst);
+
+    ck(cudaEventRecord(hres_d2h_r1_start[sl], r1_stream), "hres d2h r1_start");
+    if (direct_b > 0) {
+        ck(cudaMemcpyAsync(dst + relay_b, src + relay_b, direct_b, cudaMemcpyDeviceToHost, r1_stream), "hres d2h r1 direct tail");
+    }
+
+    struct DevRestore {
+        int dev;
+        ~DevRestore() { cudaSetDevice(dev); }
+    } restore_dev1{devs[1]};
+
+    ck(cudaSetDevice(devs[0]), "hres d2h setDev0");
+    ck(cudaStreamWaitEvent(hres_d2h_p2p_st, hres_d2h_r1_start[sl], 0), "hres d2h wait r1_start");
+
+    size_t off = 0;
+    int idx = 0;
+    while (off < relay_b) {
+        const size_t chunk = (relay_b - off < kRelayChunkBytes) ? (relay_b - off) : kRelayChunkBytes;
+        const int b = idx & 1;
+        ck(cudaStreamWaitEvent(hres_d2h_p2p_st, hres_d2h_done[b], 0), "hres d2h wait d2h_done");
+        ck(cudaMemcpyPeerAsync(hres_d2h_buf[b], devs[0], src + off, devs[1], chunk, hres_d2h_p2p_st), "hres d2h p2p");
+        ck(cudaEventRecord(hres_d2h_p2p_done[b], hres_d2h_p2p_st), "hres d2h p2p_done");
+        ck(cudaStreamWaitEvent(hres_d2h_st, hres_d2h_p2p_done[b], 0), "hres d2h wait p2p_done");
+        ck(cudaMemcpyAsync(dst + off, hres_d2h_buf[b], chunk, cudaMemcpyDeviceToHost, hres_d2h_st), "hres d2h");
+        ck(cudaEventRecord(hres_d2h_done[b], hres_d2h_st), "hres d2h_done");
+        off += chunk;
+        ++idx;
+    }
+    // Wait on hres_d2h_p2p_st (all d1_src bytes read off GPU1) AND hres_d2h_st? Wait on hres_d2h_st to guarantee host dst visible next layer.
+    ck(cudaEventRecord(hres_d2h_r0_done[sl], hres_d2h_st), "hres d2h r0_done");
+
+    ck(cudaSetDevice(devs[1]), "hres d2h setDev1");
+    ck(cudaStreamWaitEvent(r1_stream, hres_d2h_r0_done[sl], 0), "hres d2h wait r0_done");
+    return true;
+}
+
+void Tp2Runtime::pf_relay_sync() const {
+    if (!initialized) return;
+    if (!relay_h2d_st && !relay_p2p_st && !hres_h2d_st && !hres_p2p_st && !hres_d2h_p2p_st && !hres_d2h_st) return;
+    int saved_dev = 0;
+    cudaGetDevice(&saved_dev);
+    cudaSetDevice(devs[0]);
+    if (relay_h2d_st) cudaStreamSynchronize(relay_h2d_st);
+    if (relay_p2p_st) cudaStreamSynchronize(relay_p2p_st);
+    if (hres_h2d_st) cudaStreamSynchronize(hres_h2d_st);
+    if (hres_p2p_st) cudaStreamSynchronize(hres_p2p_st);
+    if (hres_d2h_p2p_st) cudaStreamSynchronize(hres_d2h_p2p_st);
+    if (hres_d2h_st) cudaStreamSynchronize(hres_d2h_st);
+    cudaSetDevice(saved_dev);
 }
 
 uint32_t Tp2Runtime::check_errors() const {

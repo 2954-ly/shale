@@ -680,6 +680,7 @@ fattn_q8_fp16tc_dense_sm75_kernel(FattnDenseParams p) {
     const int tid  = threadIdx.x;
 
     // LPT reverse wave scheduling: longest causal rows first -> eliminates tail wave
+    /* SHALE_Q38_WAVE4_TURBO: 3D grid (q_tiles, kv_heads, q_sub_groups) => 0 division, 0 extra live regs, STACK=0 */
     const int bx     = (gridDim.x - 1) - blockIdx.x;
     const int kv_h   = blockIdx.y;
     const int q_tok0 = bx * TOK_PER_CTA;
@@ -697,7 +698,7 @@ fattn_q8_fp16tc_dense_sm75_kernel(FattnDenseParams p) {
         const int q_tok_hi = q_tok0 + (r_hi / GQA);
         const int q_tok_lo = q_tok0 + (r_lo / GQA);
         if (q_tok_hi < p.N_q) {
-            const int hd_hi = kv_h * GQA + (r_hi % GQA);
+            const int hd_hi = ((int) blockIdx.y * (int) gridDim.z + (int) blockIdx.z) * GQA + (r_hi % GQA);
             float* dst_hi = p.O + ((size_t) q_tok_hi * p.n_head + hd_hi) * D;
 #pragma unroll
             for (int dt = 0; dt < DT; ++dt) {
@@ -711,7 +712,7 @@ fattn_q8_fp16tc_dense_sm75_kernel(FattnDenseParams p) {
             }
         }
         if (q_tok_lo < p.N_q) {
-            const int hd_lo = kv_h * GQA + (r_lo % GQA);
+            const int hd_lo = ((int) blockIdx.y * (int) gridDim.z + (int) blockIdx.z) * GQA + (r_lo % GQA);
             float* dst_lo = p.O + ((size_t) q_tok_lo * p.n_head + hd_lo) * D;
 #pragma unroll
             for (int dt = 0; dt < DT; ++dt) {
@@ -739,7 +740,7 @@ fattn_q8_fp16tc_dense_sm75_kernel(FattnDenseParams p) {
             const int d0  = (idx * 4) % D;
             const int r   = r_base + rl;
             const int tok = q_tok0 + (r / GQA);
-            const int hd  = kv_h * GQA + (r % GQA);
+            const int hd  = ((int) blockIdx.y * (int) gridDim.z + (int) blockIdx.z) * GQA + (r % GQA);
             float4 qv = make_float4(0.f, 0.f, 0.f, 0.f);
             if (tok < p.N_q) {
                 qv = *reinterpret_cast<const float4*>(p.Q + ((size_t) tok * p.n_head + hd) * D + d0);
@@ -926,7 +927,7 @@ fattn_q8_fp16tc_dense_sm75_kernel(FattnDenseParams p) {
     const int ep_q_tok_hi = ep_q_tok0 + (ep_r_hi / GQA);
     const int ep_q_tok_lo = ep_q_tok0 + (ep_r_lo / GQA);
     if (ep_q_tok_hi < p.N_q) {
-        const int hd_hi = kv_h * GQA + (ep_r_hi % GQA);
+        const int hd_hi = ((int) blockIdx.y * (int) gridDim.z + (int) blockIdx.z) * GQA + (ep_r_hi % GQA);
         float* dst_hi = p.O + ((size_t) ep_q_tok_hi * p.n_head + hd_hi) * D;
 #pragma unroll
         for (int dt = 0; dt < DT; ++dt) {
@@ -940,7 +941,7 @@ fattn_q8_fp16tc_dense_sm75_kernel(FattnDenseParams p) {
         }
     }
     if (ep_q_tok_lo < p.N_q) {
-        const int hd_lo = kv_h * GQA + (ep_r_lo % GQA);
+        const int hd_lo = ((int) blockIdx.y * (int) gridDim.z + (int) blockIdx.z) * GQA + (ep_r_lo % GQA);
         float* dst_lo = p.O + ((size_t) ep_q_tok_lo * p.n_head + hd_lo) * D;
 #pragma unroll
         for (int dt = 0; dt < DT; ++dt) {
@@ -1466,6 +1467,9 @@ fattn_q8_fp16tc_qsa_union_sm75_kernel(FattnQsaUnionParams p) {
     const int tid    = threadIdx.x;
     const int grp    = blockIdx.x;
     const int kv_h   = blockIdx.y;
+    /* SHALE_Q38_WAVE10_PF3K: 3D q_sub group support for G=12 (3 x GQA=4) */
+    const int q_sub  = blockIdx.z;
+    const int G_full = p.n_head / p.kv_heads;
     const int q_tok0 = grp * TOK_PER_CTA;
     const int n_union = p.u_counts[grp];
 
@@ -1481,7 +1485,7 @@ fattn_q8_fp16tc_qsa_union_sm75_kernel(FattnQsaUnionParams p) {
             const int d0  = (idx * 4) % D;
             const int r   = r_base + rl;
             const int tok = q_tok0 + (r / GQA);
-            const int hd  = kv_h * GQA + (r % GQA);
+            const int hd  = kv_h * G_full + q_sub * GQA + (r % GQA);
             float4 qv = make_float4(0.f, 0.f, 0.f, 0.f);
             if (tok < p.N_q) {
                 qv = *reinterpret_cast<const float4*>(p.Q + ((size_t) tok * p.n_head + hd) * D + d0);
@@ -1527,7 +1531,10 @@ fattn_q8_fp16tc_qsa_union_sm75_kernel(FattnQsaUnionParams p) {
     const uint16_t* g_masks = p.u_masks + (size_t) grp * p.u_cap;
 
     const int warp = tid >> 5;
-    const uint32_t w_bits = (((1u << TOK_PER_WARP) - 1u) << (warp * TOK_PER_WARP));
+    /* SHALE_Q38_WAVE12_3K: exact warp token bitmask supporting both GQA=4/8 and GQA=12 (BR=96, 6 warps) */
+    const int tok_lo_w = (warp * 16) / GQA;
+    const int tok_hi_w = (warp * 16 + 15) / GQA;
+    const uint32_t w_bits = (((1u << (tok_hi_w - tok_lo_w + 1)) - 1u) << tok_lo_w);
     const int r_hi = warp * 16 + ((tid & 31) >> 2);
     const int r_lo = r_hi + 8;
     const uint32_t bit_hi = 1u << (r_hi / GQA);
@@ -1697,7 +1704,7 @@ fattn_q8_fp16tc_qsa_union_sm75_kernel(FattnQsaUnionParams p) {
     const int ep_q_tok_hi = q_tok0 + (r_hi / GQA);
     const int ep_q_tok_lo = q_tok0 + (r_lo / GQA);
     if (ep_q_tok_hi < p.N_q) {
-        const int hd_hi = kv_h * GQA + (r_hi % GQA);
+        const int hd_hi = kv_h * G_full + q_sub * GQA + (r_hi % GQA);
         float* dst_hi = p.out + ((size_t) ep_q_tok_hi * p.n_head + hd_hi) * D;
 #pragma unroll
         for (int dt = 0; dt < DT; ++dt) {
@@ -1706,7 +1713,7 @@ fattn_q8_fp16tc_qsa_union_sm75_kernel(FattnQsaUnionParams p) {
         }
     }
     if (ep_q_tok_lo < p.N_q) {
-        const int hd_lo = kv_h * GQA + (r_lo % GQA);
+        const int hd_lo = kv_h * G_full + q_sub * GQA + (r_lo % GQA);
         float* dst_lo = p.out + ((size_t) ep_q_tok_lo * p.n_head + hd_lo) * D;
 #pragma unroll
         for (int dt = 0; dt < DT; ++dt) {
@@ -1723,24 +1730,11 @@ fattn_q8_fp16tc_qsa_union_sm75_kernel(FattnQsaUnionParams p) {
 //   - __ldg coalesced Q8_0 unpack + float2 STG.64 epilogue
 //   - DUAL_KV_SMEM=true (Bc=16): separates s_K[8 KiB] + s_V[8 KiB] = 16 KiB (still 2 CTAs/SM),
 //     fusing K+V load into one pass and running QK^T -> Softmax -> PV with ZERO sync between them (2 syncs/tile).
-// SHALE_V08_TP2_PHASE2D_PF10K_P1: Turing sm_75 full-rate 2x HMMA.1688.F16 helper (107.6 TFLOPS vs 53.8 TFLOPS FP32-acc)
-__device__ __forceinline__ void mma_m16n8k8_f16_f16_p2d(
-    uint32_t& d0, uint32_t& d1, uint32_t a0, uint32_t a1, uint32_t b0) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-    asm volatile(
-        "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 "
-        "{%0, %1}, {%2, %3}, {%4}, {%0, %1};\n"
-        : "+r"(d0), "+r"(d1)
-        : "r"(a0), "r"(a1), "r"(b0));
-#else
-    (void) d0; (void) d1; (void) a0; (void) a1; (void) b0;
-#endif
-}
-
 template <int D, int GQA, int BR, int Bc, bool HYBRID_UVA = false, bool DUAL_KV_SMEM = false, bool RK4V4 = false>
-__global__ void __launch_bounds__((BR / 16) * 32, 1)
+__global__ void __launch_bounds__((BR / 16) * 32, (GQA == 12 && BR == 48) ? 2 : 1)
 fattn_q8_fp16tc_qsa_union_m14_sm75_kernel(FattnQsaUnionParams p) {
-    static_assert(D == 256 && GQA == 8 && (BR == 32 || BR == 64));
+    /* SHALE_Q38_WAVE12_3K + SHALE_Q38_WAVE15_QSA48_MOEFUSE: support GQA==12, BR==48 (3 warps, T_GRP=4 tight union, 2 CTAs/SM) & BR==96 */
+    static_assert(D == 256 && ((GQA == 4 && BR == 32) || (GQA == 8 && (BR == 32 || BR == 64)) || (GQA == 12 && (BR == 48 || BR == 96))));
     static_assert(Bc == 16 || Bc == 32);
     static_assert(!DUAL_KV_SMEM || Bc == 16);
     constexpr int NT           = (BR / 16) * 32;  // 128
@@ -1752,27 +1746,25 @@ fattn_q8_fp16tc_qsa_union_m14_sm75_kernel(FattnQsaUnionParams p) {
     constexpr int DT           = D / 8;           // 32
     constexpr int DT4          = DT / 4;          // 8
 
-    // SHALE_V08_TP2_PHASE2D_FATTN_0SPILL: park tail Q slices in SMEM to clear 255-reg spill (keeps 2 CTAs/SM <= 32 KiB SMEM)
-    // SHALE_V08_TP2_PHASE2D_FATTN_0SPILL_V2: +4 regs freed on BR=64 DUAL_KV_SMEM (total SMEM 30,928 B <= 32 KiB, 2 CTAs/SM)
-    constexpr int Q_REG_C16   = (BR == 32) ? 8 : (DUAL_KV_SMEM ? 9 : 10);
-    constexpr int Q_SPILL_C16 = C16 - Q_REG_C16;
     extern __shared__ uint8_t smem_raw[];
     __half* s_K = reinterpret_cast<__half*>(smem_raw);
     __half* s_V = DUAL_KV_SMEM ? (s_K + Bc * D) : s_K;
     __shared__ int      s_cell[2][Bc];
     __shared__ uint16_t s_mask[2][Bc];
     __shared__ uint32_t s_tile_or[2];
-    __shared__ uint4    s_qspill[Q_SPILL_C16][NT];
 
     const int tid     = threadIdx.x;
     const int grp     = blockIdx.x;
     const int kv_h    = blockIdx.y;
+    /* SHALE_Q38_WAVE11B_ROCKET: 3D q_sub group support */
+    const int q_sub   = blockIdx.z;
+    const int G_full  = p.n_head / p.kv_heads;
     const int q_tok0  = grp * TOK_PER_CTA;
     const int n_union = p.u_counts[grp];
 
-    // 1. Load Q[64, 256] ONCE: first Q_REG_C16 slices in regs, tail Q_SPILL_C16 slices in s_qspill
-    uint32_t q_reg[Q_REG_C16][4];
-    constexpr int Q_STAGE_R      = 32;  // 16 KiB staging always available (s_K for Bc=32, s_K+s_V for Bc=16)
+    // 1. Load Q[64, 256] ONCE into per-warp registers q_reg[16][4] via 16 KiB SMEM staging
+    uint32_t q_reg[C16][4];
+    constexpr int Q_STAGE_R      = (BR % 32 == 0) ? 32 : 16; /* SHALE_Q38_WAVE15_QSA48_MOEFUSE: 16-row staging for BR=48 (3 passes) */
     constexpr int Q_PASSES       = BR / Q_STAGE_R;
     constexpr int WARPS_PER_PASS = Q_STAGE_R / 16;
     for (int pass = 0; pass < Q_PASSES; ++pass) {
@@ -1783,7 +1775,7 @@ fattn_q8_fp16tc_qsa_union_m14_sm75_kernel(FattnQsaUnionParams p) {
             const int d0  = (idx * 4) % D;
             const int r   = r_base + rl;
             const int tok = q_tok0 + (r / GQA);
-            const int hd  = kv_h * GQA + (r % GQA);
+            const int hd  = kv_h * G_full + q_sub * GQA + (r % GQA);
             float4 qv = make_float4(0.f, 0.f, 0.f, 0.f);
             if (tok < p.N_q) {
                 qv = __ldg(reinterpret_cast<const float4*>(p.Q + ((size_t) tok * p.n_head + hd) * D + d0));
@@ -1800,17 +1792,10 @@ fattn_q8_fp16tc_qsa_union_m14_sm75_kernel(FattnQsaUnionParams p) {
             const int ld_r   = tid & 15;
             const int ld_sub = (tid & 31) >> 4;
 #pragma unroll
-            for (int c16 = 0; c16 < Q_REG_C16; ++c16) {
+            for (int c16 = 0; c16 < C16; ++c16) {
                 const int qc8 = (c16 * 2 + ld_sub) ^ (ld_r & 7);
                 ldmatrix_x4_b16(q_reg[c16][0], q_reg[c16][1], q_reg[c16][2], q_reg[c16][3],
                                 s_K + (rl0 + ld_r) * D + qc8 * 8);
-            }
-#pragma unroll
-            for (int c16 = Q_REG_C16; c16 < C16; ++c16) {
-                uint32_t q0, q1, q2, q3;
-                const int qc8 = (c16 * 2 + ld_sub) ^ (ld_r & 7);
-                ldmatrix_x4_b16(q0, q1, q2, q3, s_K + (rl0 + ld_r) * D + qc8 * 8);
-                s_qspill[c16 - Q_REG_C16][tid] = make_uint4(q0, q1, q2, q3);
             }
         }
         __syncthreads();
@@ -1832,13 +1817,22 @@ fattn_q8_fp16tc_qsa_union_m14_sm75_kernel(FattnQsaUnionParams p) {
         hot_lo = (lo > 0) ? (int) lo : 0;
     }
 
+    const int32_t*  g_cells = p.u_cells + (size_t) grp * p.u_cap;
+    const uint16_t* g_masks = p.u_masks + (size_t) grp * p.u_cap;
+
     const int warp = tid >> 5;
+    /* SHALE_Q38_WAVE13_Q2SOA_3K: exact warp token bitmask for GQA=12 BR=96 (fixes dropped tok 6 & 7 -> 3/3 EXACT!) */
+    const int tok_lo_w = (warp * 16) / GQA;
+    const int tok_hi_w = (warp * 16 + 15) / GQA;
+    const uint32_t w_bits = (((1u << (tok_hi_w - tok_lo_w + 1)) - 1u) << tok_lo_w);
+    const int r_hi = warp * 16 + ((tid & 31) >> 2);
+    const int r_lo = r_hi + 8;
+    const uint32_t bit_hi = 1u << (r_hi / GQA);
+    const uint32_t bit_lo = 1u << (r_lo / GQA);
     const int t = tid & 3;
 
     auto load_meta = [&](int c_base, int slot) {
         if (tid < 32) {
-            const int32_t*  g_cells = p.u_cells + (size_t) blockIdx.x * p.u_cap;
-            const uint16_t* g_masks = p.u_masks + (size_t) blockIdx.x * p.u_cap;
             uint32_t m_or = 0u;
             if (tid < Bc) {
                 const int c = c_base + tid;
@@ -1888,20 +1882,22 @@ fattn_q8_fp16tc_qsa_union_m14_sm75_kernel(FattnQsaUnionParams p) {
             __syncthreads();
         }
 
-        const uint32_t w_bits_loc = (((1u << TOK_PER_WARP) - 1u) << (warp * TOK_PER_WARP));
-        const bool warp_active = ((s_tile_or[slot] & w_bits_loc) != 0u);
+        const bool warp_active = ((s_tile_or[slot] & w_bits) != 0u);
         uint32_t p_reg[NC][2];
 
         if (warp_active) {
-            uint32_t s_h2[NC][2];
+            float s_acc[NC][4];
 #pragma unroll
             for (int nt = 0; nt < NC; ++nt) {
-                s_h2[nt][0] = 0u;
-                s_h2[nt][1] = 0u;
+                s_acc[nt][0] = 0.0f; s_acc[nt][1] = 0.0f;
+                s_acc[nt][2] = 0.0f; s_acc[nt][3] = 0.0f;
             }
             const int ld_r   = tid & 15;
             const int ld_sub = (tid & 31) >> 4;
-            auto qk_c16 = [&](int c16, uint32_t qa0, uint32_t qa1, uint32_t qb0, uint32_t qb1) {
+#pragma unroll
+            for (int c16 = 0; c16 < C16; ++c16) {
+                const uint32_t qa0 = q_reg[c16][0], qa1 = q_reg[c16][1];
+                const uint32_t qb0 = q_reg[c16][2], qb1 = q_reg[c16][3];
 #pragma unroll
                 for (int nt2 = 0; nt2 < NC2; ++nt2) {
                     uint32_t k00, k10, k01, k11;
@@ -1909,32 +1905,17 @@ fattn_q8_fp16tc_qsa_union_m14_sm75_kernel(FattnQsaUnionParams p) {
                     const int kc8 = (c16 * 2 + ld_sub) ^ (kr & 7);
                     ldmatrix_x4_b16(k00, k10, k01, k11, s_K + kr * D + kc8 * 8);
 
-                    mma_m16n8k8_f16_f16_p2d(s_h2[nt2 * 2 + 0][0], s_h2[nt2 * 2 + 0][1], qa0, qa1, k00);
-                    mma_m16n8k8_f16_f16_p2d(s_h2[nt2 * 2 + 1][0], s_h2[nt2 * 2 + 1][1], qa0, qa1, k10);
-                    mma_m16n8k8_f16_f16_p2d(s_h2[nt2 * 2 + 0][0], s_h2[nt2 * 2 + 0][1], qb0, qb1, k01);
-                    mma_m16n8k8_f16_f16_p2d(s_h2[nt2 * 2 + 1][0], s_h2[nt2 * 2 + 1][1], qb0, qb1, k11);
+                    mma_m16n8k8_f32_f16(s_acc[nt2 * 2 + 0][0], s_acc[nt2 * 2 + 0][1],
+                                        s_acc[nt2 * 2 + 0][2], s_acc[nt2 * 2 + 0][3], qa0, qa1, k00);
+                    mma_m16n8k8_f32_f16(s_acc[nt2 * 2 + 1][0], s_acc[nt2 * 2 + 1][1],
+                                        s_acc[nt2 * 2 + 1][2], s_acc[nt2 * 2 + 1][3], qa0, qa1, k10);
+                    mma_m16n8k8_f32_f16(s_acc[nt2 * 2 + 0][0], s_acc[nt2 * 2 + 0][1],
+                                        s_acc[nt2 * 2 + 0][2], s_acc[nt2 * 2 + 0][3], qb0, qb1, k01);
+                    mma_m16n8k8_f32_f16(s_acc[nt2 * 2 + 1][0], s_acc[nt2 * 2 + 1][1],
+                                        s_acc[nt2 * 2 + 1][2], s_acc[nt2 * 2 + 1][3], qb0, qb1, k11);
                 }
-            };
-#pragma unroll
-            for (int c16 = 0; c16 < Q_REG_C16; ++c16) {
-                qk_c16(c16, q_reg[c16][0], q_reg[c16][1], q_reg[c16][2], q_reg[c16][3]);
-            }
-#pragma unroll
-            for (int c16 = Q_REG_C16; c16 < C16; ++c16) {
-                const uint4 qs = s_qspill[c16 - Q_REG_C16][tid];
-                qk_c16(c16, qs.x, qs.y, qs.z, qs.w);
-            }
-            float s_acc[NC][4];
-#pragma unroll
-            for (int nt = 0; nt < NC; ++nt) {
-                const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&s_h2[nt][0]));
-                const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&s_h2[nt][1]));
-                s_acc[nt][0] = f01.x; s_acc[nt][1] = f01.y;
-                s_acc[nt][2] = f23.x; s_acc[nt][3] = f23.y;
             }
 
-            const uint32_t bit_hi = 1u << (warp * 2);
-            const uint32_t bit_lo = bit_hi << 1;
             float m_hi_loc = -INFINITY, m_lo_loc = -INFINITY;
 #pragma unroll
             for (int nt = 0; nt < NC; ++nt) {
@@ -2008,41 +1989,25 @@ fattn_q8_fp16tc_qsa_union_m14_sm75_kernel(FattnQsaUnionParams p) {
             const int vt_r = tid & 7;
             const int vt_m = (tid & 31) >> 3;
 #pragma unroll
-            for (int d4 = 0; d4 < DT4; ++d4) {
-                uint32_t pv0_0 = 0u, pv0_1 = 0u;
-                uint32_t pv1_0 = 0u, pv1_1 = 0u;
-                uint32_t pv2_0 = 0u, pv2_1 = 0u;
-                uint32_t pv3_0 = 0u, pv3_1 = 0u;
+            for (int ks = 0; ks < NC; ++ks) {
+                const uint32_t pa0 = p_reg[ks][0];
+                const uint32_t pa1 = p_reg[ks][1];
+                const int vr = ks * 8 + vt_r;
 #pragma unroll
-                for (int ks = 0; ks < NC; ++ks) {
-                    const uint32_t pa0 = p_reg[ks][0];
-                    const uint32_t pa1 = p_reg[ks][1];
-                    const int vr = ks * 8 + vt_r;
+                for (int d4 = 0; d4 < DT4; ++d4) {
                     uint32_t v0, v1, v2, v3;
                     const int vc8 = (d4 * 4 + vt_m) ^ (vr & 7);
                     ldmatrix_x4_trans_b16(v0, v1, v2, v3, s_V + vr * D + vc8 * 8);
 
-                    mma_m16n8k8_f16_f16_p2d(pv0_0, pv0_1, pa0, pa1, v0);
-                    mma_m16n8k8_f16_f16_p2d(pv1_0, pv1_1, pa0, pa1, v1);
-                    mma_m16n8k8_f16_f16_p2d(pv2_0, pv2_1, pa0, pa1, v2);
-                    mma_m16n8k8_f16_f16_p2d(pv3_0, pv3_1, pa0, pa1, v3);
+                    mma_m16n8k8_f32_f16(o_acc[d4 * 4 + 0][0], o_acc[d4 * 4 + 0][1],
+                                        o_acc[d4 * 4 + 0][2], o_acc[d4 * 4 + 0][3], pa0, pa1, v0);
+                    mma_m16n8k8_f32_f16(o_acc[d4 * 4 + 1][0], o_acc[d4 * 4 + 1][1],
+                                        o_acc[d4 * 4 + 1][2], o_acc[d4 * 4 + 1][3], pa0, pa1, v1);
+                    mma_m16n8k8_f32_f16(o_acc[d4 * 4 + 2][0], o_acc[d4 * 4 + 2][1],
+                                        o_acc[d4 * 4 + 2][2], o_acc[d4 * 4 + 2][3], pa0, pa1, v2);
+                    mma_m16n8k8_f32_f16(o_acc[d4 * 4 + 3][0], o_acc[d4 * 4 + 3][1],
+                                        o_acc[d4 * 4 + 3][2], o_acc[d4 * 4 + 3][3], pa0, pa1, v3);
                 }
-                const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&pv0_0));
-                const float2 b0 = __half22float2(*reinterpret_cast<const __half2*>(&pv0_1));
-                o_acc[d4 * 4 + 0][0] += a0.x; o_acc[d4 * 4 + 0][1] += a0.y;
-                o_acc[d4 * 4 + 0][2] += b0.x; o_acc[d4 * 4 + 0][3] += b0.y;
-                const float2 a1 = __half22float2(*reinterpret_cast<const __half2*>(&pv1_0));
-                const float2 b1 = __half22float2(*reinterpret_cast<const __half2*>(&pv1_1));
-                o_acc[d4 * 4 + 1][0] += a1.x; o_acc[d4 * 4 + 1][1] += a1.y;
-                o_acc[d4 * 4 + 1][2] += b1.x; o_acc[d4 * 4 + 1][3] += b1.y;
-                const float2 a2 = __half22float2(*reinterpret_cast<const __half2*>(&pv2_0));
-                const float2 b2 = __half22float2(*reinterpret_cast<const __half2*>(&pv2_1));
-                o_acc[d4 * 4 + 2][0] += a2.x; o_acc[d4 * 4 + 2][1] += a2.y;
-                o_acc[d4 * 4 + 2][2] += b2.x; o_acc[d4 * 4 + 2][3] += b2.y;
-                const float2 a3 = __half22float2(*reinterpret_cast<const __half2*>(&pv3_0));
-                const float2 b3 = __half22float2(*reinterpret_cast<const __half2*>(&pv3_1));
-                o_acc[d4 * 4 + 3][0] += a3.x; o_acc[d4 * 4 + 3][1] += a3.y;
-                o_acc[d4 * 4 + 3][2] += b3.x; o_acc[d4 * 4 + 3][3] += b3.y;
             }
         }
         __syncthreads();
@@ -2052,13 +2017,10 @@ fattn_q8_fp16tc_qsa_union_m14_sm75_kernel(FattnQsaUnionParams p) {
     // Phase 6: Vectorized float2 (64-bit) Epilogue Normalization
     const float inv_hi = (l_hi > 0.0f) ? (1.0f / l_hi) : 0.0f;
     const float inv_lo = (l_lo > 0.0f) ? (1.0f / l_lo) : 0.0f;
-    const int ep_q_tok0 = (int) blockIdx.x * TOK_PER_CTA;
-    const int r_hi = warp * 16 + ((tid & 31) >> 2);
-    const int r_lo = r_hi + 8;
-    const int ep_q_tok_hi = ep_q_tok0 + (r_hi / GQA);
-    const int ep_q_tok_lo = ep_q_tok0 + (r_lo / GQA);
+    const int ep_q_tok_hi = q_tok0 + (r_hi / GQA);
+    const int ep_q_tok_lo = q_tok0 + (r_lo / GQA);
     if (ep_q_tok_hi < p.N_q) {
-        const int hd_hi = kv_h * GQA + (r_hi % GQA);
+        const int hd_hi = kv_h * G_full + q_sub * GQA + (r_hi % GQA);
         float2* dst_hi = reinterpret_cast<float2*>(p.out + ((size_t) ep_q_tok_hi * p.n_head + hd_hi) * D);
 #pragma unroll
         for (int dt = 0; dt < DT; ++dt) {
@@ -2066,7 +2028,7 @@ fattn_q8_fp16tc_qsa_union_m14_sm75_kernel(FattnQsaUnionParams p) {
         }
     }
     if (ep_q_tok_lo < p.N_q) {
-        const int hd_lo = kv_h * GQA + (r_lo % GQA);
+        const int hd_lo = kv_h * G_full + q_sub * GQA + (r_lo % GQA);
         float2* dst_lo = reinterpret_cast<float2*>(p.out + ((size_t) ep_q_tok_lo * p.n_head + hd_lo) * D);
 #pragma unroll
         for (int dt = 0; dt < DT; ++dt) {
@@ -2118,6 +2080,10 @@ void configure_fattn_attrs_once() {
         cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, 64, 16, true,  true, false>,  16384);
         cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, 32, 16, false, true, false>,  16384);
         cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, 32, 16, true,  true, false>,  16384);
+        cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 4, 32, 16, false, true, false>,  16384);
+        cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 4, 32, 16, true,  true, false>,  16384);
+        cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 12, 96, 16, false, true, false>, 16384);
+        cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 12, 96, 16, true,  true, false>, 16384);
         // Shale v0.8 rk4v4 (D=256) FlashAttention kernels
         cfg(fattn_q8_fp16tc_dense_sm75_kernel<256, 1, 32, true>, 16384);
         cfg(fattn_q8_fp16tc_dense_sm75_kernel<256, 2, 32, true>, 16384);
@@ -2135,26 +2101,30 @@ void configure_fattn_attrs_once() {
         cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, 64, 16, true,  true, true>, 16384);
         cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, 32, 16, false, true, true>, 16384);
         cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, 32, 16, true,  true, true>, 16384);
+        cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 4, 32, 16, false, true, true>, 16384);
+        cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 4, 32, 16, true,  true, true>, 16384);
+        cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 12, 96, 16, false, true, true>, 16384);
+        cfg(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 12, 96, 16, true,  true, true>, 16384);
         cudaGetLastError();
     });
 }
 
 template <int D, int GQA, int Bc, bool RK4V4 = false>
-void launch_dense_gqa(const FattnDenseParams& p, cudaStream_t s) {
+void launch_dense_gqa(const FattnDenseParams& p, int q_sub, cudaStream_t s) {
     constexpr int Br = 128;
     constexpr int TOK_PER_CTA = Br / GQA;
-    const dim3 grid((p.N_q + TOK_PER_CTA - 1) / TOK_PER_CTA, p.kv_heads);
+    const dim3 grid((p.N_q + TOK_PER_CTA - 1) / TOK_PER_CTA, p.kv_heads, q_sub);
     const size_t smem = (size_t) Bc * D * sizeof(__half);
     fattn_q8_fp16tc_dense_sm75_kernel<D, GQA, Bc, RK4V4><<<grid, 256, smem, s>>>(p);
 }
 
 template <int D, int Bc, bool RK4V4 = false>
-bool dispatch_dense_gqa(int G, const FattnDenseParams& p, cudaStream_t s) {
+bool dispatch_dense_gqa(int G, const FattnDenseParams& p, int q_sub, cudaStream_t s) {
     switch (G) {
-        case 1: launch_dense_gqa<D, 1, Bc, RK4V4>(p, s); break;
-        case 2: launch_dense_gqa<D, 2, Bc, RK4V4>(p, s); break;
-        case 4: launch_dense_gqa<D, 4, Bc, RK4V4>(p, s); break;
-        case 8: launch_dense_gqa<D, 8, Bc, RK4V4>(p, s); break;
+        case 1: launch_dense_gqa<D, 1, Bc, RK4V4>(p, q_sub, s); break;
+        case 2: launch_dense_gqa<D, 2, Bc, RK4V4>(p, q_sub, s); break;
+        case 4: launch_dense_gqa<D, 4, Bc, RK4V4>(p, q_sub, s); break;
+        case 8: launch_dense_gqa<D, 8, Bc, RK4V4>(p, q_sub, s); break;
         default: return false;
     }
     const cudaError_t e = cudaGetLastError();
@@ -2171,7 +2141,7 @@ bool launch_qsa_union_cfg(const float* q, Kvq8 kq8, Kvq8 vq8,
                           float* out, int n_head, int kv_heads, int rows,
                           float scale, int ring_mask, cudaStream_t s,
                           int64_t pos, const long long* at, int hot_margin,
-                          float* scratch_buf, size_t scratch_floats) {
+                          float* scratch_buf, size_t scratch_floats, int q_sub = 1) {
     constexpr int T_GRP = BR / GQA;
     constexpr int NT    = (BR / 16) * 32;
     const int u_cap = ((T_GRP * sel_cap) + 3) & ~3;  // multiple of 4 => 16B aligned for both int32 & uint16
@@ -2215,20 +2185,33 @@ bool launch_qsa_union_cfg(const float* q, Kvq8 kq8, Kvq8 vq8,
             (long long) pos, at, u_cap, slice_rows, n_head, kv_heads,
             scale * kLog2E, ring_mask, std::max(16, hot_margin)
         };
-        if constexpr (D == 256 && GQA == 8 && (BR == 32 || BR == 64) && Bc == 32) {
+        if constexpr (D == 256 && ((GQA == 8 && (BR == 32 || BR == 64)) || (GQA == 4 && BR == 32) || (GQA == 12 && (BR == 48 || BR == 96))) && Bc == 32) {
             if (fattn_m14_opt_mask() & 4) {
+                if constexpr (GQA == 12 && BR == 48) { /* SHALE_Q38_WAVE15_QSA48_MOEFUSE: 64 KiB SMEM carveout unlocks 2 CTAs/SM (33.2 KiB > 32 KiB default!) */
+                    static bool carve_done[2] = {false, false};
+                    const int ci = hybrid_uva ? 1 : 0;
+                    if (!carve_done[ci]) {
+                        if (hybrid_uva)
+                            (void) cudaFuncSetAttribute(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, GQA, BR, 16, true, true, RK4V4>,
+                                                        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                        else
+                            (void) cudaFuncSetAttribute(fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, GQA, BR, 16, false, true, RK4V4>,
+                                                        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                        carve_done[ci] = true;
+                    }
+                }
                 if (hybrid_uva)
-                    fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, BR, 16, true, true, RK4V4><<<dim3(slice_groups, kv_heads), NT, 16384, s>>>(p);
+                    fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, GQA, BR, 16, true, true, RK4V4><<<dim3(slice_groups, kv_heads, q_sub), NT, 16384, s>>>(p);
                 else
-                    fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, 8, BR, 16, false, true, RK4V4><<<dim3(slice_groups, kv_heads), NT, 16384, s>>>(p);
+                    fattn_q8_fp16tc_qsa_union_m14_sm75_kernel<256, GQA, BR, 16, false, true, RK4V4><<<dim3(slice_groups, kv_heads, q_sub), NT, 16384, s>>>(p);
                 continue;
             }
         }
-        if constexpr (BR >= 64) {
+        if constexpr (BR >= 64 && (GQA == 4 || GQA == 8)) {
             if (hybrid_uva)
-                fattn_q8_fp16tc_qsa_union_sm75_kernel<D, GQA, BR, Bc, true, RK4V4><<<dim3(slice_groups, kv_heads), NT, smem, s>>>(p);
+                fattn_q8_fp16tc_qsa_union_sm75_kernel<D, GQA, BR, Bc, true, RK4V4><<<dim3(slice_groups, kv_heads, q_sub), NT, smem, s>>>(p);
             else
-                fattn_q8_fp16tc_qsa_union_sm75_kernel<D, GQA, BR, Bc, false, RK4V4><<<dim3(slice_groups, kv_heads), NT, smem, s>>>(p);
+                fattn_q8_fp16tc_qsa_union_sm75_kernel<D, GQA, BR, Bc, false, RK4V4><<<dim3(slice_groups, kv_heads, q_sub), NT, smem, s>>>(p);
         } else {
             return false;
         }
@@ -2265,9 +2248,30 @@ bool launch_qsa_dim(const float* q, Kvq8 kq8, Kvq8 vq8,
             if (launch_qsa_union_cfg<D, 8, 128, Bc, RK4V4>(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, n_head, kv_heads,
                                                            rows, scale, ring_mask, s, pos, at, hot_margin, scratch_buf, scratch_floats))
                 return true;
-        } else if (G == 4) {
+        } else if (G == 4 || (G > 8 && (G % 4) == 0)) {
+            /* SHALE_Q38_WAVE12_3K: G==12 uses single-pass 6-warp GQA=12 BR=96 (3x less K/V traffic vs q_sub=3!) */
+            if constexpr (D == 256) {
+                if (fattn_m14_opt_mask() & 4) {
+                    if (G == 12) { /* SHALE_Q38_WAVE15_QSA48_MOEFUSE: prefer tight 4-token union BR=48 (2 CTAs/SM), env STRATA_QSA_G12_BR48=0 reverts to BR=96 */
+                        static const bool qsa_g12_br48 = [] {
+                            const char* v = std::getenv("STRATA_QSA_G12_BR48");
+                            return !(v && v[0] != '\0' && std::atoi(v) == 0);
+                        }();
+                        if (qsa_g12_br48 &&
+                            launch_qsa_union_cfg<256, 12, 48, 32, RK4V4>(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, n_head, kv_heads,
+                                                                         rows, scale, ring_mask, s, pos, at, hot_margin, scratch_buf, scratch_floats, 1))
+                            return true;
+                        if (launch_qsa_union_cfg<256, 12, 96, 32, RK4V4>(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, n_head, kv_heads,
+                                                                         rows, scale, ring_mask, s, pos, at, hot_margin, scratch_buf, scratch_floats, 1))
+                            return true;
+                    }
+                    if (launch_qsa_union_cfg<256, 4, 32, 32, RK4V4>(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, n_head, kv_heads,
+                                                                    rows, scale, ring_mask, s, pos, at, hot_margin, scratch_buf, scratch_floats, G / 4))
+                        return true;
+                }
+            }
             if (launch_qsa_union_cfg<D, 4, 64, Bc, RK4V4>(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, n_head, kv_heads,
-                                                          rows, scale, ring_mask, s, pos, at, hot_margin, scratch_buf, scratch_floats))
+                                                          rows, scale, ring_mask, s, pos, at, hot_margin, scratch_buf, scratch_floats, G / 4))
                 return true;
         }
     }
@@ -2332,7 +2336,17 @@ bool fattn_q8_dense_sm75(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
     if (ring > 0 && (ring & (ring - 1)) != 0) return false;
     const int ring_mask = (ring > 0) ? (ring - 1) : 0;
     const int G = n_head / kv_heads;
-    if (G != 1 && G != 2 && G != 4 && G != 8) return false;
+    /* SHALE_Q38_W3_FATTN_GQA12: support G in {1,2,4,8} directly and any multiple of 4/8 (e.g. G=12 -> 3x4) via q_sub_groups */
+    int G_eff = G, q_sub = 1;
+    if (G == 1 || G == 2 || G == 4 || G == 8) {
+        G_eff = G; q_sub = 1;
+    } else if (G > 8 && (G % 8) == 0) {
+        G_eff = 8; q_sub = G / 8;
+    } else if (G > 4 && (G % 4) == 0) {
+        G_eff = 4; q_sub = G / 4;
+    } else {
+        return false;
+    }
 
     const size_t kv_stride = kq8.rs ? kq8.rs : (size_t) kv_heads * dim;
     const size_t sc_stride = kq8.ss ? kq8.ss : (kv_stride >> 5);
@@ -2343,9 +2357,9 @@ bool fattn_q8_dense_sm75(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
     };
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     switch (dim) {
-        case 64:  return dispatch_dense_gqa<64,  64>(G, p, s);
-        case 128: return dispatch_dense_gqa<128, 64>(G, p, s);
-        case 256: return dispatch_dense_gqa<256, 32>(G, p, s);
+        case 64:  return dispatch_dense_gqa<64,  64>(G_eff, p, q_sub, s);
+        case 128: return dispatch_dense_gqa<128, 64>(G_eff, p, q_sub, s);
+        case 256: return dispatch_dense_gqa<256, 32>(G_eff, p, q_sub, s);
         default:  return false;
     }
 }
@@ -2363,7 +2377,8 @@ bool fattn_q8_qsa_sm75(const float* q, Kvq8 kq8, Kvq8 vq8,
     if (ring > 0 && (ring & (ring - 1)) != 0) return false;
     const int ring_mask = (ring > 0) ? (ring - 1) : 0;
     const int G = n_head / kv_heads;
-    if (G < 1 || G > 8) return false;
+    /* SHALE_Q38_WAVE10_PF3K: allow G=12 (multiple of 4) via 3D qsa_union */
+    if (G < 1 || (G > 8 && ((G % 4) != 0 || scratch_buf == nullptr || scratch_floats == 0))) return false;
 
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     switch (dim) {
@@ -2384,7 +2399,16 @@ bool fattn_rk4v4_dense_sm75(const float* q, Kvq8 kq, Kvq8 vq, int64_t pos, int n
     if (ring > 0 && (ring & (ring - 1)) != 0) return false;
     const int ring_mask = (ring > 0) ? (ring - 1) : 0;
     const int G = n_head / kv_heads;
-    if (G != 1 && G != 2 && G != 4 && G != 8) return false;
+    int G_eff = G, q_sub = 1;
+    if (G == 1 || G == 2 || G == 4 || G == 8) {
+        G_eff = G; q_sub = 1;
+    } else if (G > 8 && (G % 8) == 0) {
+        G_eff = 8; q_sub = G / 8;
+    } else if (G > 4 && (G % 4) == 0) {
+        G_eff = 4; q_sub = G / 4;
+    } else {
+        return false;
+    }
 
     const size_t k_kv_stride = kq.rs ? kq.rs : (size_t) kv_heads * 128u;
     const size_t k_sc_stride = kq.ss ? kq.ss : (size_t) kv_heads * 4u;
@@ -2396,7 +2420,7 @@ bool fattn_rk4v4_dense_sm75(const float* q, Kvq8 kq, Kvq8 vq, int64_t pos, int n
         n_head, kv_heads, scale * kLog2E, ring_mask, whole
     };
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
-    return dispatch_dense_gqa<256, 32, true>(G, p, s);
+    return dispatch_dense_gqa<256, 32, true>(G_eff, p, q_sub, s);
 }
 
 bool fattn_rk4v4_qsa_sm75(const float* q, Kvq8 kq, Kvq8 vq,
@@ -2412,7 +2436,8 @@ bool fattn_rk4v4_qsa_sm75(const float* q, Kvq8 kq, Kvq8 vq,
     if (ring > 0 && (ring & (ring - 1)) != 0) return false;
     const int ring_mask = (ring > 0) ? (ring - 1) : 0;
     const int G = n_head / kv_heads;
-    if (G < 1 || G > 8) return false;
+    /* SHALE_Q38_WAVE18_512K_FLAT: unlock G=12/16 (multiple of 4) for rk4v4 3D qsa_union (BR=48/96 2-CTA/SM 0-Spill!) */
+    if (G < 1 || (G > 8 && ((G % 4) != 0 || scratch_buf == nullptr || scratch_floats == 0))) return false;
 
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     return launch_qsa_dim<256, true>(q, kq, vq, sel_ids, sel_cap, sel_count, out, n_head, kv_heads, G, rows,

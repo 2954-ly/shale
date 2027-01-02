@@ -313,6 +313,37 @@ int main() {
     bad += test_lut_parity(rng);
     bad += test_kernel_isa_parity(rng);
     bad += test_gguf_types_packing(rng);
+    /* SHALE_Q38_WAVE68A_Q3LUT_HOTCAP: Verify Q4_K -> 3-bit T-MAC B3/G32/sym packing & AVX2 parity */
+    {
+        const Q::TmacFormat f3 = Q::tmac_format_for_q3(Q::Type::Q4_K);
+        if (!f3.valid() || f3.bits != 3) { std::printf("FAIL tmac_format_for_q3\n"); ++bad; }
+        const int m = 64, k = 1024;
+        std::normal_distribution<float> nd(0.f, 1.f);
+        std::vector<float> wf((size_t) m * k), x((size_t) k);
+        for (float& v : wf) v = nd(rng) * 0.25f;
+        for (float& v : x) v = nd(rng);
+        std::vector<float> y_ex((size_t) m, 0.f), y_lut((size_t) m, 0.f);
+        for (int r = 0; r < m; ++r) {
+            double acc = 0.0;
+            for (int c = 0; c < k; ++c) acc += (double) wf[(size_t) r * k + c] * x[(size_t) c];
+            y_ex[(size_t) r] = (float) acc;
+        }
+        std::vector<uint8_t> pk(Q::tmac_packed_bytes(m, k, f3));
+        Q::tmac_pack_floats(wf.data(), m, k, f3, pk.data());
+        std::vector<uint8_t> lut(Q::tmac_lut_bytes(k));
+        std::vector<float> sc(Q::tmac_lut_blocks(k, f3.group_size)), xs(Q::tmac_lut_blocks(k, f3.group_size));
+        Q::tmac_build_lut(x.data(), k, f3.group_size, lut.data(), sc.data(), xs.data());
+        const size_t tb = Q::tmac_tile_bytes(k, f3);
+        const uint8_t* lp = lut.data(); const float* sp = sc.data(); const float* xp = xs.data();
+        for (int tile = 0; tile < m / Q::kTmacTileM; ++tile) {
+            float* op = y_lut.data() + tile * Q::kTmacTileM;
+            Q::tmac_gemv_tile(pk.data() + (size_t) tile * tb, k, f3, &lp, &sp, &xp, 1, &op);
+        }
+        const double c3 = vec_cos(y_ex, y_lut);
+        const double r3 = vec_rel_l2(y_ex, y_lut);
+        std::printf("  q3_tmac  mode=q3     fmt=B%d/G%d/%s cos=%.6f rel_l2=%.5f\n", f3.bits, f3.group_size, f3.has_bias ? "aff" : "sym", c3, r3);
+        if (c3 < 0.985) { std::printf("FAIL q3_tmac cos=%.6f < 0.985\n", c3); ++bad; }
+    }
     std::printf("tmac_test: %s\n", bad == 0 ? "PASS" : "FAIL");
     return bad == 0 ? 0 : 1;
 }

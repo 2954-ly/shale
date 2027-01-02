@@ -338,7 +338,7 @@ fdec_int8tc_1tile_kernel(
     const int32_t* __restrict__ sel_ids, int sel_cap, const int32_t* __restrict__ sel_count,
     float* __restrict__ O_part, float* __restrict__ ML_part,
     int M, int n_head, int kv_heads, int G, int n_splits, float scale_log2e, bool whole, int ring,
-    int window = 0, UvaQsaDecParams uva = {}) {
+    int window = 0, UvaQsaDecParams uva = {}, int g_off = 0, int g_sub = 0) { /* SHALE_Q38_WAVE18_512K_FLAT */
     static_assert(D == 64 || D == 128 || D == 256);
     constexpr int SB   = D / 32;
     constexpr int DT   = D / 8;
@@ -371,7 +371,7 @@ fdec_int8tc_1tile_kernel(
     int nq = 0;
     if constexpr (SPARSE) {
         total_keys = sel_count[qi_sp];
-        nq = G;
+        nq = (g_sub > 0) ? g_sub : G;
     } else {
         const long long bp = at ? *at : pos;
         base_pos_i = (int) bp;
@@ -388,7 +388,7 @@ fdec_int8tc_1tile_kernel(
     if (r_begin >= r_end) {
         if (tid < nq) {
             const int tok = SPARSE ? qi_sp : (tid / G);
-            const int hd  = SPARSE ? tid   : (tid % G);
+            const int hd  = SPARSE ? (g_off + tid) : (tid % G);
             const size_t h_idx = ((size_t) split * M + tok) * n_head + (size_t) kv_h * G + hd;
             ML_part[h_idx * 2 + 0] = -INFINITY;
             ML_part[h_idx * 2 + 1] = 0.0f;
@@ -411,7 +411,7 @@ fdec_int8tc_1tile_kernel(
         float v = 0.0f;
         if (qr < nq) {
             const int tok = SPARSE ? qi_sp : (qr / G);
-            const int hd  = SPARSE ? qr    : (qr % G);
+            const int hd  = SPARSE ? (g_off + qr) : (qr % G);
             v = Q[((size_t) tok * n_head + (size_t) kv_h * G + hd) * D + sb * 32 + lane];
         }
         float amax = fabsf(v);
@@ -637,15 +637,19 @@ fdec_int8tc_1tile_kernel(
             m_loc = fmaxf(m_loc, __shfl_xor_sync(0xffffffffu, m_loc, 1));
             m_loc = fmaxf(m_loc, __shfl_xor_sync(0xffffffffu, m_loc, 2));
             const float m_new = fmaxf(m_acc, m_loc);
+            /* SHALE_Q38_W4_FDEC_SYNC_FIX: hoist full-warp shfl_xor_sync outside divergent per-row m_new check (fixes GQA=12 ITS deadlock) */
+            float l_loc = 0.0f;
             if (m_new > -1e30f) {
-                const float alpha = (m_acc > -1e30f) ? exp2f(m_acc - m_new) : 0.0f;
                 p00 = exp2f(s00 - m_new);
                 p01 = exp2f(s01 - m_new);
                 p10 = exp2f(s10 - m_new);
                 p11 = exp2f(s11 - m_new);
-                float l_loc = (p00 + p01) + (p10 + p11);
-                l_loc += __shfl_xor_sync(0xffffffffu, l_loc, 1);
-                l_loc += __shfl_xor_sync(0xffffffffu, l_loc, 2);
+                l_loc = (p00 + p01) + (p10 + p11);
+            }
+            l_loc += __shfl_xor_sync(0xffffffffu, l_loc, 1);
+            l_loc += __shfl_xor_sync(0xffffffffu, l_loc, 2);
+            if (m_new > -1e30f) {
+                const float alpha = (m_acc > -1e30f) ? exp2f(m_acc - m_new) : 0.0f;
                 l_acc = l_acc * alpha + l_loc;
                 m_acc = m_new;
 #pragma unroll
@@ -729,7 +733,7 @@ fdec_int8tc_1tile_kernel(
             const float sum = s_o[0 * 8 * HALF_D + i] + s_o[1 * 8 * HALF_D + i] +
                               s_o[2 * 8 * HALF_D + i] + s_o[3 * 8 * HALF_D + i];
             const int tok = SPARSE ? qi_sp : (qr / G);
-            const int hd  = SPARSE ? qr    : (qr % G);
+            const int hd  = SPARSE ? (g_off + qr) : (qr % G);
             const size_t h_idx = ((size_t) split * M + tok) * n_head + (size_t) kv_h * G + hd;
             O_part[h_idx * D + half * HALF_D + dc] = sum;
         }
@@ -743,7 +747,7 @@ fdec_int8tc_1tile_kernel(
         for (int w = 0; w < 4; ++w)
             if (s_wm[w][qr] > -1e30f && mt > -1e30f) lt += s_wl[w][qr] * exp2f(s_wm[w][qr] - mt);
         const int tok = SPARSE ? qi_sp : (qr / G);
-        const int hd  = SPARSE ? qr    : (qr % G);
+        const int hd  = SPARSE ? (g_off + qr) : (qr % G);
         const size_t h_idx = ((size_t) split * M + tok) * n_head + (size_t) kv_h * G + hd;
         ML_part[h_idx * 2 + 0] = mt;
         ML_part[h_idx * 2 + 1] = lt;
@@ -991,18 +995,21 @@ fdec_int8tc_multi_dense_kernel(
                 m_loc = fmaxf(m_loc, __shfl_xor_sync(0xffffffffu, m_loc, 1));
                 m_loc = fmaxf(m_loc, __shfl_xor_sync(0xffffffffu, m_loc, 2));
                 const float m_new = fmaxf(m_acc, m_loc);
+                /* SHALE_Q38_W4_FDEC_SYNC_FIX: hoist full-warp shfl_xor_sync outside divergent per-row m_new check */
                 float alpha = 1.0f;
+                float l_loc = 0.0f;
                 if (m_new > -1e30f) {
                     alpha = (m_acc > -1e30f) ? exp2f(m_acc - m_new) : 0.0f;
-                    float l_loc = 0.0f;
 #pragma unroll
                     for (int kt = 0; kt < 4; ++kt) {
                         p[kt][0] = exp2f(s[kt][0] - m_new);
                         p[kt][1] = exp2f(s[kt][1] - m_new);
                         l_loc += p[kt][0] + p[kt][1];
                     }
-                    l_loc += __shfl_xor_sync(0xffffffffu, l_loc, 1);
-                    l_loc += __shfl_xor_sync(0xffffffffu, l_loc, 2);
+                }
+                l_loc += __shfl_xor_sync(0xffffffffu, l_loc, 1);
+                l_loc += __shfl_xor_sync(0xffffffffu, l_loc, 2);
+                if (m_new > -1e30f) {
                     l_acc = l_acc * alpha + l_loc;
                     m_acc = m_new;
                 }
@@ -1047,17 +1054,20 @@ fdec_int8tc_multi_dense_kernel(
             m_loc = fmaxf(m_loc, __shfl_xor_sync(0xffffffffu, m_loc, 1));
             m_loc = fmaxf(m_loc, __shfl_xor_sync(0xffffffffu, m_loc, 2));
             const float m_new = fmaxf(m_acc, m_loc);
+            /* SHALE_Q38_W4_FDEC_SYNC_FIX: hoist full-warp shfl_xor_sync outside divergent per-row m_new check */
+            float l_loc = 0.0f;
             if (m_new > -1e30f) {
-                const float alpha = (m_acc > -1e30f) ? exp2f(m_acc - m_new) : 0.0f;
-                float l_loc = 0.0f;
 #pragma unroll
                 for (int kt = 0; kt < 4; ++kt) {
                     p[kt][0] = exp2f(s[kt][0] - m_new);
                     p[kt][1] = exp2f(s[kt][1] - m_new);
                     l_loc += p[kt][0] + p[kt][1];
                 }
-                l_loc += __shfl_xor_sync(0xffffffffu, l_loc, 1);
-                l_loc += __shfl_xor_sync(0xffffffffu, l_loc, 2);
+            }
+            l_loc += __shfl_xor_sync(0xffffffffu, l_loc, 1);
+            l_loc += __shfl_xor_sync(0xffffffffu, l_loc, 2);
+            if (m_new > -1e30f) {
+                const float alpha = (m_acc > -1e30f) ? exp2f(m_acc - m_new) : 0.0f;
                 l_acc = l_acc * alpha + l_loc;
                 m_acc = m_new;
 #pragma unroll
@@ -1398,15 +1408,21 @@ bool launch_sparse_dim(const float* q, Kvq8 kq8, Kvq8 vq8,
             kq8.c_codes, kq8.c_scales, vq8.c_codes, vq8.c_scales,
             h_k_kv_stride, h_k_sc_stride, h_v_kv_stride, h_v_sc_stride, ring - 1, std::max(16, hot_margin)
         };
-        fdec_int8tc_1tile_kernel<D, true, true, RK4V4><<<dim3(n_splits, kv_heads, rows), 128, 0, s>>>(
-            q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, k_kv_stride, k_sc_stride, v_kv_stride, v_sc_stride,
-            (long long) pos, at, sel_ids, sel_cap, sel_count,
-            O_part, ML_part, rows, n_head, kv_heads, G, n_splits, scale_log2e, true, ring, 0, uva);
+        for (int g_off = 0; g_off < G; g_off += 8) { /* SHALE_Q38_WAVE18_512K_FLAT: support G=12/16 via 8+4 1tile launches */
+            const int g_sub = std::min(8, G - g_off);
+            fdec_int8tc_1tile_kernel<D, true, true, RK4V4><<<dim3(n_splits, kv_heads, rows), 128, 0, s>>>(
+                q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, k_kv_stride, k_sc_stride, v_kv_stride, v_sc_stride,
+                (long long) pos, at, sel_ids, sel_cap, sel_count,
+                O_part, ML_part, rows, n_head, kv_heads, G, n_splits, scale_log2e, true, ring, 0, uva, g_off, g_sub);
+        }
     } else {
-        fdec_int8tc_1tile_kernel<D, true, false, RK4V4><<<dim3(n_splits, kv_heads, rows), 128, 0, s>>>(
-            q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, k_kv_stride, k_sc_stride, v_kv_stride, v_sc_stride,
-            0, nullptr, sel_ids, sel_cap, sel_count,
-            O_part, ML_part, rows, n_head, kv_heads, G, n_splits, scale_log2e, true, ring);
+        for (int g_off = 0; g_off < G; g_off += 8) {
+            const int g_sub = std::min(8, G - g_off);
+            fdec_int8tc_1tile_kernel<D, true, false, RK4V4><<<dim3(n_splits, kv_heads, rows), 128, 0, s>>>(
+                q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, k_kv_stride, k_sc_stride, v_kv_stride, v_sc_stride,
+                0, nullptr, sel_ids, sel_cap, sel_count,
+                O_part, ML_part, rows, n_head, kv_heads, G, n_splits, scale_log2e, true, ring, 0, {}, g_off, g_sub);
+        }
     }
     const bool fuse_q8 = (fdec_d6b_v05_mask() & 4) != 0 && q8_out != nullptr;
     if (fuse_q8) {
@@ -1455,10 +1471,11 @@ bool fdec_q8_int8tc_sm75(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
                          void* q8_out, const float* gate_qg, int window) {
     if (!fdec_int8tc_available()) return false;
     if (!q || !kq8.codes || !kq8.scales || !vq8.codes || !vq8.scales || (!out && !q8_out) || !scratch) return false;
-    if (n <= 0 || (n > 8 && (window <= 0 || at != nullptr)) || kv_heads <= 0 || n_head <= 0 || (n_head % kv_heads) != 0) return false;
+    /* SHALE_Q38_WAVE4_TURBO: unlock GQA=12/16 & W=1..16 on native sm_75 INT8 TC fdec_int8tc_multi_dense_kernel */
+    if (n <= 0 || (n > 16 && (window <= 0 || at != nullptr)) || kv_heads <= 0 || n_head <= 0 || (n_head % kv_heads) != 0) return false;
     if (kq8.rs != vq8.rs || kq8.ss != vq8.ss) return false;
     const int G = n_head / kv_heads;
-    if (G != 1 && G != 2 && G != 4 && G != 8) return false;
+    if (G != 1 && G != 2 && G != 4 && G != 8 && G != 12 && G != 16) return false;
     if (!at && pos + n <= 0) return false;
     const int64_t eff_len = at ? (int64_t) room : (pos + n);
     if (window <= 0 && n == 1 && eff_len <= 2048) return false;
@@ -1472,7 +1489,7 @@ bool fdec_q8_int8tc_sm75(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
             default:  return false;
         }
     };
-    if (n <= 8 || at != nullptr) {
+    if (n <= 16 || at != nullptr) {
         return dispatch_dim(q, pos, n, out, ml_out, q8_out, gate_qg, window);
     }
     if (dim != 64 && dim != 128 && dim != 256) return false;
@@ -1514,10 +1531,10 @@ bool fdec_qsa_q8_int8tc_sm75(const float* q, Kvq8 kq8, Kvq8 vq8,
     if (!fdec_int8tc_available()) return false;
     if (!q || !kq8.codes || !kq8.scales || !vq8.codes || !vq8.scales || !sel_ids || !sel_count || (!out && !q8_out) || !scratch) return false;
     if (rows <= 0 || rows > 16 || sel_cap <= 0 || kv_heads <= 0 || n_head <= 0 || (n_head % kv_heads) != 0) return false;
-    if (rows == 1) return false;
     if (kq8.rs != vq8.rs || kq8.ss != vq8.ss) return false;
     const int G = n_head / kv_heads;
-    if (G != 1 && G != 2 && G != 4 && G != 8) return false;
+    if (rows == 1 && G <= 8) return false; /* SHALE_Q38_WAVE18_512K_FLAT: unlock G=12/16 for rows=1..16 */
+    if (G != 1 && G != 2 && G != 4 && G != 8 && G != 12 && G != 16) return false;
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     switch (dim) {
         case 64:  return launch_sparse_dim<64> (q, kq8, vq8, sel_ids, sel_cap, sel_count, out, scratch, scratch_floats, n_head, kv_heads, G, rows, scale, ring, s, pos, at, hot_margin, q8_out, gate_qg);
@@ -1538,7 +1555,8 @@ bool fdec_rk4v4_int8tc_sm75(const float* q, Kvq8 kq, Kvq8 vq, int64_t pos, int n
     if (!q || !kq.codes || !kq.scales || !vq.codes || !vq.scales || (!out && !q8_out) || !scratch) return false;
     if (n <= 0 || kv_heads <= 0 || n_head <= 0 || (n_head % kv_heads) != 0) return false;
     const int G = n_head / kv_heads;
-    if (G != 1 && G != 2 && G != 4 && G != 8) return false;
+    /* SHALE_Q38_WAVE18_512K_FLAT: unlock G=12/16 in fdec_rk4v4_int8tc_sm75 (multi_dense already supports G=12/16!) */
+    if (G != 1 && G != 2 && G != 4 && G != 8 && G != 12 && G != 16) return false;
     if (!at && pos + n <= 0) return false;
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     const size_t row_floats = (size_t) n_head * (size_t) (256 + 2);
@@ -1586,7 +1604,8 @@ bool fdec_qsa_rk4v4_int8tc_sm75(const float* q, Kvq8 kq, Kvq8 vq,
     if (!q || !kq.codes || !kq.scales || !vq.codes || !vq.scales || !sel_ids || !sel_count || (!out && !q8_out) || !scratch) return false;
     if (rows <= 0 || rows > 16 || sel_cap <= 0 || kv_heads <= 0 || n_head <= 0 || (n_head % kv_heads) != 0) return false;
     const int G = n_head / kv_heads;
-    if (G != 1 && G != 2 && G != 4 && G != 8) return false;
+    /* SHALE_Q38_WAVE18_512K_FLAT: unlock G=12/16 in fdec_qsa_rk4v4_int8tc_sm75 */
+    if (G != 1 && G != 2 && G != 4 && G != 8 && G != 12 && G != 16) return false;
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     return launch_sparse_dim<256, true>(q, kq, vq, sel_ids, sel_cap, sel_count, out, scratch, scratch_floats,
                                         n_head, kv_heads, G, rows, scale, ring, s, pos, at, hot_margin, q8_out, gate_qg);

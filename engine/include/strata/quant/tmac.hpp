@@ -47,6 +47,8 @@ bool tmac_isa_ok(TmacIsa isa) noexcept;
 ///   force_q2 == false (Path A, --cold-lut): preserves each type's native bit tier.
 ///   force_q2 == true  (Path B, --cold-q2-lut): compacts RAM-resident cold experts into 2-bit bit-planes.
 TmacFormat tmac_format_for(Type t, bool force_q2) noexcept;
+/* SHALE_Q38_WAVE68A_Q3LUT_HOTCAP: Pure 3-bit T-MAC format selector (0 bytes 2-bit, honors STRATA_TMAC_Q3_MODE) */
+TmacFormat tmac_format_for_q3(Type t) noexcept;
 
 /// Packed byte geometry (every block and tile is an exact multiple of 64 bytes).
 size_t tmac_block_bytes(TmacFormat fmt) noexcept;
