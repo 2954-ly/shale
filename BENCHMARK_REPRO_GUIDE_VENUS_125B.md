@@ -1,6 +1,13 @@
 # Shale v0.9.0-venus-125b-tp2 — Agent-Venus-125BA6B (IQ4_XS) 双卡 NVLink 复测与调优说明
 
-本说明针对 **`venus-125b-tp2` 分支（`v0.9.0-venus-125b-tp2`）**，在 **`2× RTX 2080 Ti 22GB + NVLink NV2`（44 GiB VRAM，原厂 250W 功耗墙，94+ GiB 主机内存）** 上以 **0% 2-bit（Plan-A ColdQ3K SoA32）+ 零 CPU MoE + 512K UVA 混合 KV** 运行 **`Agent-Venus-125BA6B-IQ4_XS`（125B MoE，A6B 激活）**。
+本说明针对 **`venus-125b-tp2` 分支（`v0.9.0-venus-125b-tp2`）**，在 **`2× RTX 2080 Ti 22GB + NVLink NV2`（44 GiB VRAM，原厂 250W 功耗墙，94+ GiB 主机内存）** 上以 **0% 2-bit（Plan-A ColdQ3K SoA32）+ 零 CPU MoE + 512K UVA 混合 KV** 运行 **`Agent-Venus-125BA6B-IQ4_XS`**（蚂蚁集团 `inclusionAI / Venus` 团队基于 `Qwen3.8-Flash-Next` 125B-A6B 后训练强化的多模态 Agent 模型）。
+
+> **全套权重与组件直链（含 `hf-mirror.com` 一键下载脚本）**：见 **[`MODELS.md`](./MODELS.md)** 第 0 节与 **[`presets/models.json`](./presets/models.json)**：
+> - 主干 3 分片（`94.45 GiB`，内置 N-gram/PLE）：`bartowski/Agent-Venus-125BA6B-GGUF`（`Agent-Venus-125BA6B-IQ4_XS-00001..00003-of-00003.gguf`）
+> - 视觉权重（`862 MiB`）：`bartowski/Agent-Venus-125BA6B-GGUF`（`mmproj-Agent-Venus-125BA6B-f16.gguf`）
+> - 同源 125B DFlash2（`1.12 GiB`）：`incoai/Qwen3.8-Flash-Next-DFlash2`（`config.json` + `model.safetensors`）
+> - 官方 Tokenizer（5 文件）：`inclusionAI/Agent-Venus-125BA6B`
+> - 仓库自带：`presets/dual-gpu-tp2/draft_tile32_96k_v2.bin`、`presets/dual-gpu-tp2/agent_venus_profile_v1.txt`
 
 ---
 

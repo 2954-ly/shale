@@ -13,8 +13,9 @@
 
 ## 一、按硬件选模型总表（全量已适配模型 · 内置 vs 必下 vs 互斥）
 
-| 适用硬件 | 已适配模型（主干） | BF16 表格 / 外置 PLE | MTP 草稿权重 | DFlash2（日常加速） | 80512 草稿词表 | 视觉 `mmproj` |
+| 适用硬件 | 已适配模型（主干） | BF16 表格 / 外置 PLE | MTP 草稿权重 | DFlash2（日常加速） | 草稿词表 | 视觉 `mmproj` |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **🟣 双卡 2×22GB NVLink + ≥94G RAM**<br>(`v0.9.0-venus-125b-tp2` · 125B 旗舰) | **`Agent-Venus-125BA6B-IQ4_XS`**<br>(`94.45 GiB` 共 3 分片，蚂蚁 inclusionAI 基于千问 `Qwen3.8-Flash-Next` 后训练强化；3,617 PF / 142.5–176.2 DEC / 512K UVA) | **✅ 3 分片已内置**<br>（无需另下外部 PLE 表格） | ➖ 无需外挂 MTP（使用下方同源 125B DFlash2） | **⬇️ 必配同源 125B DFlash2**<br>`incoai/Qwen3.8-Flash-Next-DFlash2` (`1.12 GiB`, `--window 8`)，**严禁混用 35B DFlash2** | **✅ 仓库已内置**<br>`presets/dual-gpu-tp2/draft_tile32_96k_v2.bin` + `agent_venus_profile_v1.txt` | ⬇️ 可选 `mmproj-Agent-Venus-125BA6B-f16.gguf` (`862 MiB`，进程内流式 0 常驻显存) |
 | **🟢 单卡 22GB**<br>(`v0.6.1-single-gpu`) | **`GSQ-RCO IQ3_XXS`**<br>(`~15 GB`，单卡唯一已适配) | **📦 配套分片 `00002`**<br>（软链至下方 `39 GB` BF16 表格） | **✅ 已内置（`blk.40`）**<br>**严禁再下独立 MTP / 禁传 `--draft-model`** | ➖ 不必装（直接用内置 MTP `--window 8`） | 🛠️ 本地脚本生成（推荐） | ➖ 仅 CPU 视觉（`gpu: false`），22G 单卡勿开 GPU 视觉 |
 | **🔵 双卡 2×22GB NVLink**<br>(`v0.8.2-tp2` · 极速全能) | **`v4-Standard-Mixed-Q4_K_M`**<br>(`19.56 GB`，纯显存 1M / 峰值 `996.9`) | **⬇️ 必下** `39 GB` BF16 表格（小内存备选 `PLE-Q8_0`；**禁用 `PLE-Q4`**） | 🔀 **互斥二选一**：峰值模式用外挂 `mtp-Qwen4-35B-A3B-Q4_K.gguf` (`--window 16`) | **⬇️ 日常首选**<br>`DFlash2` (`754 MB`, `--window 8`)，与 MTP 互斥 | 🛠️ 本地脚本生成（必配） | ⬇️ 可选 `mmproj-Q8_0`（双卡原生 `"gpu": true`） |
 | **🔵 双卡 2×22GB NVLink**<br>(`v0.8.2-tp2` · 免外挂 MTP) | **`GSQ-RCO-Q4_K_S`**<br>(`20.92 GB`，39/40 `IQ4_XS` 0-Spill / 纯显存 1M / 峰值 `958.8`) | **📦 配套分片 `00002`**<br>（软链至下方 `39 GB` BF16 表格） | **✅ 已内置（`blk.40`）**<br>**无需另下外挂 MTP**；`DRAFT_MODE=mtp` 直接 `--window 16` | ⬇️ 日常可选 `DFlash2` (`--window 8`)，与内置 MTP 互斥 | 🛠️ 本地脚本生成（必配） | ⬇️ 可选 `mmproj-Q8_0`（双卡原生 `"gpu": true`） |
@@ -26,7 +27,20 @@
 
 ## 二、全套文件精确下载地址（已验证，全部为文件直链，含国内镜像 `hf-mirror.com`）
 
-### 1. 主干模型文件（按硬件严格对号入座）
+### 0. 双卡 125B 旗舰全套直链（`v0.9.0-venus-125b-tp2` · `Agent-Venus-125BA6B-IQ4_XS`）
+
+> 全部链接经 HuggingFace API 实测核验（2027-01-02）；主干 3 分片合计 `94.45 GiB`，已内置完整 N-gram / PLE 表，无需额外下载 35B 的 PLE 文件。配套的 `draft_tile32_96k_v2.bin` 与 `agent_venus_profile_v1.txt` 已随本分支仓库打包在 `presets/dual-gpu-tp2/` 中，克隆即可用。
+
+| 组件 | 文件名 / 大小 | 国内镜像直链（`hf-mirror.com`） | HuggingFace 原站 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| **主干分片 1/3** | `Agent-Venus-125BA6B-IQ4_XS-00001-of-00003.gguf` (`37.12 GiB`) | https://hf-mirror.com/bartowski/Agent-Venus-125BA6B-GGUF/resolve/main/Agent-Venus-125BA6B-IQ4_XS/Agent-Venus-125BA6B-IQ4_XS-00001-of-00003.gguf | [HF 直链](https://huggingface.co/bartowski/Agent-Venus-125BA6B-GGUF/resolve/main/Agent-Venus-125BA6B-IQ4_XS/Agent-Venus-125BA6B-IQ4_XS-00001-of-00003.gguf) | 必下；3 分片放同一目录，`--model` 指向 `00001` |
+| **主干分片 2/3** | `Agent-Venus-125BA6B-IQ4_XS-00002-of-00003.gguf` (`37.25 GiB`) | https://hf-mirror.com/bartowski/Agent-Venus-125BA6B-GGUF/resolve/main/Agent-Venus-125BA6B-IQ4_XS/Agent-Venus-125BA6B-IQ4_XS-00002-of-00003.gguf | [HF 直链](https://huggingface.co/bartowski/Agent-Venus-125BA6B-GGUF/resolve/main/Agent-Venus-125BA6B-IQ4_XS/Agent-Venus-125BA6B-IQ4_XS-00002-of-00003.gguf) | 必下 |
+| **主干分片 3/3** | `Agent-Venus-125BA6B-IQ4_XS-00003-of-00003.gguf` (`20.08 GiB`) | https://hf-mirror.com/bartowski/Agent-Venus-125BA6B-GGUF/resolve/main/Agent-Venus-125BA6B-IQ4_XS/Agent-Venus-125BA6B-IQ4_XS-00003-of-00003.gguf | [HF 直链](https://huggingface.co/bartowski/Agent-Venus-125BA6B-GGUF/resolve/main/Agent-Venus-125BA6B-IQ4_XS/Agent-Venus-125BA6B-IQ4_XS-00003-of-00003.gguf) | 必下 |
+| **同源 125B DFlash2 草稿器** | `config.json` + `model.safetensors` (`1.12 GiB`) | https://hf-mirror.com/incoai/Qwen3.8-Flash-Next-DFlash2/resolve/main/config.json <br> https://hf-mirror.com/incoai/Qwen3.8-Flash-Next-DFlash2/resolve/main/model.safetensors | [config.json](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2/resolve/main/config.json) / [model.safetensors](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2/resolve/main/model.safetensors) | 必下（48 层 2560 维，同源 `Qwen3.8-Flash-Next`）；放进同一 `Qwen3.8-Flash-Next-DFlash2/` 目录 |
+| **视觉多模态权重（可选）** | `mmproj-Agent-Venus-125BA6B-f16.gguf` (`862 MiB`) | https://hf-mirror.com/bartowski/Agent-Venus-125BA6B-GGUF/resolve/main/mmproj-Agent-Venus-125BA6B-f16.gguf | [HF 直链](https://huggingface.co/bartowski/Agent-Venus-125BA6B-GGUF/resolve/main/mmproj-Agent-Venus-125BA6B-f16.gguf) | 进程内流式视觉（`"gpu": false, "in_process": true`，0 常驻显存） |
+| **官方 Tokenizer（5 个文件）** | `tokenizer.json`<br>`tokenizer_config.json`<br>`vocab.json`<br>`merges.txt`<br>`chat_template.jinja` | https://hf-mirror.com/inclusionAI/Agent-Venus-125BA6B/resolve/main/tokenizer.json <br> https://hf-mirror.com/inclusionAI/Agent-Venus-125BA6B/resolve/main/tokenizer_config.json <br> https://hf-mirror.com/inclusionAI/Agent-Venus-125BA6B/resolve/main/vocab.json <br> https://hf-mirror.com/inclusionAI/Agent-Venus-125BA6B/resolve/main/merges.txt <br> https://hf-mirror.com/inclusionAI/Agent-Venus-125BA6B/resolve/main/chat_template.jinja | [HF 仓库](https://huggingface.co/inclusionAI/Agent-Venus-125BA6B/tree/main) | 必下；放进同一 `tokenizer/` 目录 |
+
+### 1. 35B 主干模型文件（按硬件严格对号入座）
 
 | 文件名 | 适用版本 | 大小 | 国内镜像直链（`hf-mirror.com`） | HuggingFace 原站 | 备注 |
 | :--- | :---: | :---: | :--- | :--- | :--- |
@@ -51,7 +65,40 @@
 
 ## 三、一键下载与本地生成草稿词表脚本（国内 `hf-mirror.com` 断点续传）
 
-### A. 双卡 2×22GB 共享底座 + 按需三选一（可全下共用同一份 BF16 表格！）
+### 0. 双卡 125B 旗舰一键下载脚本（`v0.9.0-venus-125b-tp2` · `Agent-Venus-125BA6B-IQ4_XS` 全套）
+
+```bash
+MODELS_DIR="${MODELS_DIR:-$HOME/venus-125b/models}"
+mkdir -p "$MODELS_DIR/Agent-Venus-125BA6B-IQ4_XS" \
+         "$MODELS_DIR/Qwen3.8-Flash-Next-DFlash2" \
+         "$MODELS_DIR/tokenizer"
+
+# 1. Agent-Venus-125BA6B-IQ4_XS 主干 3 分片（共 94.45 GiB，已内置 N-gram/PLE 表）
+for shard in 00001 00002 00003; do
+  curl -fL -C - -o "$MODELS_DIR/Agent-Venus-125BA6B-IQ4_XS/Agent-Venus-125BA6B-IQ4_XS-${shard}-of-00003.gguf" \
+    "https://hf-mirror.com/bartowski/Agent-Venus-125BA6B-GGUF/resolve/main/Agent-Venus-125BA6B-IQ4_XS/Agent-Venus-125BA6B-IQ4_XS-${shard}-of-00003.gguf"
+done
+
+# 2. 同源 125B DFlash2 草稿器（1.12 GiB）
+curl -fL -C - -o "$MODELS_DIR/Qwen3.8-Flash-Next-DFlash2/config.json" \
+  "https://hf-mirror.com/incoai/Qwen3.8-Flash-Next-DFlash2/resolve/main/config.json"
+curl -fL -C - -o "$MODELS_DIR/Qwen3.8-Flash-Next-DFlash2/model.safetensors" \
+  "https://hf-mirror.com/incoai/Qwen3.8-Flash-Next-DFlash2/resolve/main/model.safetensors"
+
+# 3. 视觉多模态权重（862 MiB，可选）
+curl -fL -C - -o "$MODELS_DIR/mmproj-Agent-Venus-125BA6B-f16.gguf" \
+  "https://hf-mirror.com/bartowski/Agent-Venus-125BA6B-GGUF/resolve/main/mmproj-Agent-Venus-125BA6B-f16.gguf"
+
+# 4. 官方 Tokenizer 5 个文件（inclusionAI/Agent-Venus-125BA6B）
+for f in tokenizer.json tokenizer_config.json vocab.json merges.txt chat_template.jinja; do
+  curl -fL -C - -o "$MODELS_DIR/tokenizer/$f" \
+    "https://hf-mirror.com/inclusionAI/Agent-Venus-125BA6B/resolve/main/$f"
+done
+```
+
+> 配套的 96K 草稿词表 `presets/dual-gpu-tp2/draft_tile32_96k_v2.bin` 与专家画像 `presets/dual-gpu-tp2/agent_venus_profile_v1.txt` 已随 `venus-125b-tp2` 分支打包，下载完上方文件后修改 `presets/dual-gpu-tp2/rtx2080ti-22gb-tp2-agent-venus-125b-iq4xs.json` 中的 `/path/to/...` 路径即可启动。
+
+### A. 双卡 2×22GB 35B 共享底座 + 按需三选一（可全下共用同一份 BF16 表格！）
 
 ```bash
 MODELS_DIR="${MODELS_DIR:-$HOME/qwen4/models}"

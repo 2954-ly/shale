@@ -74,14 +74,39 @@
   "models": [
     {
       "id": "agent_venus_125ba6b_iq4_xs",
-      "name": "Agent-Venus-125BA6B-IQ4_XS (Dual-GPU 125B-A6B MoE, 0% 2-bit Plan-A, 3,617 PF / 142.5-176.2 DEC, 512K UVA)",
+      "name": "Agent-Venus-125BA6B-IQ4_XS (Ant Group inclusionAI finetune of Qwen3.8-Flash-Next, Dual-GPU 125B-A6B MoE, 0% 2-bit Plan-A, 3,617 PF / 142.5-176.2 DEC, 512K UVA)",
+      "base_model": "Qwen/Qwen3.8-Flash-Next",
+      "official_repo": "https://huggingface.co/inclusionAI/Agent-Venus-125BA6B",
       "track": "venus_125b_tp2",
-      "filename": "Agent-Venus-125BA6B-IQ4_XS-00001-of-00003.gguf",
+      "filename": "Agent-Venus-125BA6B-IQ4_XS/Agent-Venus-125BA6B-IQ4_XS-00001-of-00003.gguf",
       "shards": 3,
-      "size_gb": 95.0,
+      "size_gb": 94.45,
+      "shard_files": [
+        {
+          "filename": "Agent-Venus-125BA6B-IQ4_XS/Agent-Venus-125BA6B-IQ4_XS-00001-of-00003.gguf",
+          "size_bytes": 39855087520,
+          "hf_url": "https://huggingface.co/bartowski/Agent-Venus-125BA6B-GGUF/resolve/main/Agent-Venus-125BA6B-IQ4_XS/Agent-Venus-125BA6B-IQ4_XS-00001-of-00003.gguf",
+          "mirror_url": "https://hf-mirror.com/bartowski/Agent-Venus-125BA6B-GGUF/resolve/main/Agent-Venus-125BA6B-IQ4_XS/Agent-Venus-125BA6B-IQ4_XS-00001-of-00003.gguf"
+        },
+        {
+          "filename": "Agent-Venus-125BA6B-IQ4_XS/Agent-Venus-125BA6B-IQ4_XS-00002-of-00003.gguf",
+          "size_bytes": 39999628864,
+          "hf_url": "https://huggingface.co/bartowski/Agent-Venus-125BA6B-GGUF/resolve/main/Agent-Venus-125BA6B-IQ4_XS/Agent-Venus-125BA6B-IQ4_XS-00002-of-00003.gguf",
+          "mirror_url": "https://hf-mirror.com/bartowski/Agent-Venus-125BA6B-GGUF/resolve/main/Agent-Venus-125BA6B-IQ4_XS/Agent-Venus-125BA6B-IQ4_XS-00002-of-00003.gguf"
+        },
+        {
+          "filename": "Agent-Venus-125BA6B-IQ4_XS/Agent-Venus-125BA6B-IQ4_XS-00003-of-00003.gguf",
+          "size_bytes": 21557847584,
+          "hf_url": "https://huggingface.co/bartowski/Agent-Venus-125BA6B-GGUF/resolve/main/Agent-Venus-125BA6B-IQ4_XS/Agent-Venus-125BA6B-IQ4_XS-00003-of-00003.gguf",
+          "mirror_url": "https://hf-mirror.com/bartowski/Agent-Venus-125BA6B-GGUF/resolve/main/Agent-Venus-125BA6B-IQ4_XS/Agent-Venus-125BA6B-IQ4_XS-00003-of-00003.gguf"
+        }
+      ],
       "mtp_builtin": false,
       "requires_external_ple": false,
+      "ple_note": "Full N-gram / PLE table is already bundled across the 3 GGUF shards; no separate PLE file needed.",
       "recommended_drafter": "dflash2_venus_125b",
+      "recommended_vision": "mmproj_venus_125b_f16",
+      "recommended_tokenizer": "tokenizer_venus_125b",
       "expert_profile": "presets/dual-gpu-tp2/agent_venus_profile_v1.txt",
       "draft_vocab_file": "presets/dual-gpu-tp2/draft_tile32_96k_v2.bin",
       "preset_json": "presets/dual-gpu-tp2/rtx2080ti-22gb-tp2-agent-venus-125b-iq4xs.json",
@@ -94,7 +119,8 @@
         "temperature": 1.0,
         "top_p": 0.95,
         "top_k": 20,
-        "presence_penalty": 0.15
+        "presence_penalty": 0.15,
+        "penalty_last_n": 512
       }
     },
     {
@@ -208,14 +234,55 @@
       "files": [
         {
           "filename": "config.json",
+          "size_bytes": 1236,
           "hf_url": "https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2/resolve/main/config.json",
           "mirror_url": "https://hf-mirror.com/incoai/Qwen3.8-Flash-Next-DFlash2/resolve/main/config.json"
         },
         {
           "filename": "model.safetensors",
-          "size_mb": 1200,
+          "size_bytes": 1206140008,
+          "size_mb": 1150,
           "hf_url": "https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2/resolve/main/model.safetensors",
           "mirror_url": "https://hf-mirror.com/incoai/Qwen3.8-Flash-Next-DFlash2/resolve/main/model.safetensors"
+        }
+      ]
+    },
+    "mmproj_venus_125b_f16": {
+      "filename": "mmproj-Agent-Venus-125BA6B-f16.gguf",
+      "size_bytes": 904004416,
+      "size_mb": 862,
+      "hf_url": "https://huggingface.co/bartowski/Agent-Venus-125BA6B-GGUF/resolve/main/mmproj-Agent-Venus-125BA6B-f16.gguf",
+      "mirror_url": "https://hf-mirror.com/bartowski/Agent-Venus-125BA6B-GGUF/resolve/main/mmproj-Agent-Venus-125BA6B-f16.gguf"
+    },
+    "tokenizer_venus_125b": {
+      "dir": "tokenizer-venus-125b",
+      "hf_repo": "https://huggingface.co/inclusionAI/Agent-Venus-125BA6B/tree/main",
+      "mirror_repo": "https://hf-mirror.com/inclusionAI/Agent-Venus-125BA6B/tree/main",
+      "files": [
+        {
+          "filename": "tokenizer.json",
+          "hf_url": "https://huggingface.co/inclusionAI/Agent-Venus-125BA6B/resolve/main/tokenizer.json",
+          "mirror_url": "https://hf-mirror.com/inclusionAI/Agent-Venus-125BA6B/resolve/main/tokenizer.json"
+        },
+        {
+          "filename": "tokenizer_config.json",
+          "hf_url": "https://huggingface.co/inclusionAI/Agent-Venus-125BA6B/resolve/main/tokenizer_config.json",
+          "mirror_url": "https://hf-mirror.com/inclusionAI/Agent-Venus-125BA6B/resolve/main/tokenizer_config.json"
+        },
+        {
+          "filename": "vocab.json",
+          "hf_url": "https://huggingface.co/inclusionAI/Agent-Venus-125BA6B/resolve/main/vocab.json",
+          "mirror_url": "https://hf-mirror.com/inclusionAI/Agent-Venus-125BA6B/resolve/main/vocab.json"
+        },
+        {
+          "filename": "merges.txt",
+          "hf_url": "https://huggingface.co/inclusionAI/Agent-Venus-125BA6B/resolve/main/merges.txt",
+          "mirror_url": "https://hf-mirror.com/inclusionAI/Agent-Venus-125BA6B/resolve/main/merges.txt"
+        },
+        {
+          "filename": "chat_template.jinja",
+          "hf_url": "https://huggingface.co/inclusionAI/Agent-Venus-125BA6B/resolve/main/chat_template.jinja",
+          "mirror_url": "https://hf-mirror.com/inclusionAI/Agent-Venus-125BA6B/resolve/main/chat_template.jinja"
         }
       ]
     },
